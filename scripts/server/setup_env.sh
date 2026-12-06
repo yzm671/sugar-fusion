@@ -85,10 +85,14 @@ else
 fi
 
 # 5. Install Isaac Sim 5.1.0 + build helpers
-# Note: use pip --no-cache-dir instead of uv here to avoid uv's range-request mmap bug on pypi.nvidia.cn
+# Note: use pip (cached in /tmp and purged on EXIT) to avoid uv's range-request mmap bug on pypi.nvidia.cn
+# First replace conda-forge's record-less packaging dist-info so pip can upgrade/downgrade it cleanly.
 if ! "${PY_BIN}" -c "import isaacsim" 2>/dev/null; then
-    echo "[3/6] Installing isaacsim[all,extscache]==5.1.0 (via pip --no-cache-dir)..."
-    "${PY_BIN}" -m pip install --no-cache-dir \
+    echo "[3/6] Installing isaacsim[all,extscache]==5.1.0 (via pip, /tmp cache)..."
+    "${PY_BIN}" -m pip install --ignore-installed --no-deps \
+        -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        "packaging==24.2"
+    "${PY_BIN}" -m pip install \
         -i https://pypi.tuna.tsinghua.edu.cn/simple \
         --extra-index-url https://pypi.nvidia.com \
         --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
