@@ -32,7 +32,9 @@ if [[ -z "${HF_TOKEN:-}" && -t 0 ]]; then
     printf 'HF_TOKEN: ' >/dev/tty
     read -rs HF_TOKEN </dev/tty
     printf '\n' >/dev/tty
+    HF_TOKEN="$(printf '%s' "${HF_TOKEN}" | tr -d '[:space:]')"
     export HF_TOKEN
+    python -c "from huggingface_hub import HfApi; print('[HF Auth OK] logged in as:', HfApi().whoami()['name'])"
 fi
 
 cd "${REPO_DIR}"
