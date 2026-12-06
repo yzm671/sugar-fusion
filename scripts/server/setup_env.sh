@@ -85,25 +85,30 @@ else
 fi
 
 # 5. Install Isaac Sim 5.1.0 + build helpers
+# Note: use pip --no-cache-dir instead of uv here to avoid uv's range-request mmap bug on pypi.nvidia.cn
 if ! "${PY_BIN}" -c "import isaacsim" 2>/dev/null; then
-    echo "[3/6] Installing isaacsim[all,extscache]==5.1.0..."
-    UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple" \
-    UV_INDEX_STRATEGY="unsafe-best-match" \
-    "${UV_BIN}" pip install --python "${PY_BIN}" \
+    echo "[3/6] Installing isaacsim[all,extscache]==5.1.0 (via pip --no-cache-dir)..."
+    "${PY_BIN}" -m pip install --no-cache-dir \
+        -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        --extra-index-url https://pypi.nvidia.com \
+        --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
         -c "${CONSTRAINTS}" \
-        "isaacsim[all,extscache]==5.1.0" \
-        --extra-index-url https://pypi.nvidia.com
+        "isaacsim[all,extscache]==5.1.0"
 else
     echo "[3/6] isaacsim already installed"
 fi
 
 echo "[4/6] Installing setuptools<75, wheel, flatdict==4.0.1 & IsaacLab v2.3.0..."
+export UV_LINK_MODE=copy
+export UV_INDEX_STRATEGY=unsafe-best-match
 "${UV_BIN}" pip install --python "${PY_BIN}" \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
     -c "${CONSTRAINTS}" \
     "setuptools<75" wheel
 "${UV_BIN}" pip install --python "${PY_BIN}" \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
     -c "${CONSTRAINTS}" \
     --no-build-isolation "flatdict==4.0.1"
 
@@ -116,6 +121,7 @@ if ! "${PY_BIN}" -c "import isaaclab, rsl_rl" 2>/dev/null; then
         if [[ -d "${ISAACLAB_DIR}/source/${pkg}" ]]; then
             "${UV_BIN}" pip install --python "${PY_BIN}" \
                 -i https://pypi.tuna.tsinghua.edu.cn/simple \
+                --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
                 -c "${CONSTRAINTS}" \
                 --no-build-isolation \
                 -e "${ISAACLAB_DIR}/source/${pkg}"
@@ -123,6 +129,7 @@ if ! "${PY_BIN}" -c "import isaaclab, rsl_rl" 2>/dev/null; then
     done
     "${UV_BIN}" pip install --python "${PY_BIN}" \
         -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
         -c "${CONSTRAINTS}" \
         "rsl-rl-lib==3.0.1"
 else
@@ -133,6 +140,7 @@ fi
 echo "[5/6] Installing fusion runtime dependencies (constrained to torch 2.7.0+cu128 & numpy 1.26.0)..."
 "${UV_BIN}" pip install --python "${PY_BIN}" \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --extra-index-url https://mirror.nju.edu.cn/pytorch/whl/cu128 \
     -c "${CONSTRAINTS}" \
     "tensordict>=0.7,<0.9" tensorboard packaging accelerate diffusers \
     "zarr>=2.16,<3.0" "numcodecs<0.16" hydra-core omegaconf \
