@@ -22,6 +22,7 @@ CONSTRAINTS="${RUNTIME_DIR}/constraints.txt"
 CONDA_SH="${CONDA_SH:-/home/xiaoji/miniconda3/etc/profile.d/conda.sh}"
 
 export TMPDIR="/tmp"
+export PYTHONNOUSERSITE=1
 export UV_CACHE_DIR="/tmp/sugar_fusion_uv_cache_${USER:-xiaoji}"
 export PIP_CACHE_DIR="/tmp/sugar_fusion_pip_cache_${USER:-xiaoji}"
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
