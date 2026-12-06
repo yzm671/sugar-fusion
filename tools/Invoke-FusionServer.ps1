@@ -67,57 +67,57 @@ Write-Host "SSH exit code $LASTEXITCODE"
 
 $body = switch ($Mode) {
     'Status' {
-        @"
+        @'
 date '+%Y-%m-%d %H:%M:%S %z'
 echo "=== Repo ==="
-if [ -d '$repoDir/.git' ]; then
-    git -C '$repoDir' log -1 --format='%h %ci %s'
-    git -C '$repoDir' status --short
+if [ -d '__REPO_DIR__/.git' ]; then
+    git -C '__REPO_DIR__' log -1 --format='%h %ci %s'
+    git -C '__REPO_DIR__' status --short
 else
     echo 'Repo not cloned yet.'
 fi
 echo "=== Env & Data ==="
-if [ -x '$sugarRoot/runtime/env/bin/python' ]; then
-    '$sugarRoot/runtime/env/bin/python' --version
+if [ -x '__SUGAR_ROOT__/runtime/env/bin/python' ]; then
+    '__SUGAR_ROOT__/runtime/env/bin/python' --version
 else
     echo 'runtime/env not installed yet.'
 fi
-if [ -d '$repoDir/data/OmniCarryBox' ]; then
-    echo "OmniCarryBox clips: \$(find '$repoDir/data/OmniCarryBox' -maxdepth 1 -type d -name 'data_*' | wc -l)"
+if [ -d '__REPO_DIR__/data/OmniCarryBox' ]; then
+    echo "OmniCarryBox clips: $(find '__REPO_DIR__/data/OmniCarryBox' -maxdepth 1 -type d -name 'data_*' | wc -l)"
 else
     echo 'OmniCarryBox not built yet.'
 fi
 echo "=== Disk ==="
-df -h '$sugarRoot' /tmp
+df -h '__SUGAR_ROOT__' /tmp
 echo "=== GPUs ==="
 nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader
 echo "=== Active sugar-fusion tmux sessions ==="
 tmux list-sessions 2>/dev/null | grep -i 'sugar-fusion' || echo '(none)'
-"@
+'@.Replace('__SUGAR_ROOT__', $sugarRoot).Replace('__REPO_DIR__', $repoDir)
     }
     'Sync' {
-        @"
-cd '$repoDir'
+        @'
+cd '__REPO_DIR__'
 git -c http.version=HTTP/1.1 fetch origin
 git -c http.version=HTTP/1.1 pull --ff-only origin v2-speed-opt
 git log -1 --oneline
-"@
+'@.Replace('__REPO_DIR__', $repoDir)
     }
     'Logs' {
         if ($RemoteLog) {
             "tail -n $Tail '$RemoteLog'"
         } else {
-            @"
-latest=\$(ls -1dt '$sugarRoot'/logs/*/run.log 2>/dev/null | head -n 1 || true)
-if [ -n "\$latest" ]; then
-    echo "=== \$latest ==="
-    tail -n $Tail "\$latest"
-    rc_file="\$(dirname "\$latest")/exit_code"
-    [ -f "\$rc_file" ] && echo "=== exit_code: \$(cat "\$rc_file") ==="
+            @'
+latest=$(ls -1dt '__SUGAR_ROOT__'/logs/*/run.log 2>/dev/null | head -n 1 || true)
+if [ -n "$latest" ]; then
+    echo "=== $latest ==="
+    tail -n __TAIL__ "$latest"
+    rc_file="$(dirname "$latest")/exit_code"
+    [ -f "$rc_file" ] && echo "=== exit_code: $(cat "$rc_file") ==="
 else
     echo 'No run logs found yet.'
 fi
-"@
+'@.Replace('__SUGAR_ROOT__', $sugarRoot).Replace('__TAIL__', "$Tail")
         }
     }
     'RunScript' {
