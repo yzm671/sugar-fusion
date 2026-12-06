@@ -11,6 +11,7 @@ Usage (Windows PowerShell):
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -21,7 +22,8 @@ if str(_FUSION_ROOT) not in sys.path:
 
 from scripts.sugar_rl.download_omniretarget import _download_file
 
-HF_LAFAN1_G1_BASE = "https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/resolve/main/g1"
+_HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+HF_LAFAN1_G1_BASE = f"{_HF_ENDPOINT}/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/resolve/main/g1"
 
 LAFAN1_WALK_FILES: tuple[str, ...] = (
     "walk1_subject1.csv",

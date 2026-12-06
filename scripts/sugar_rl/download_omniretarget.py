@@ -11,13 +11,15 @@ Usage (Windows PowerShell):
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import urllib.request
 import zipfile
 
-HF_BASE_URL = "https://huggingface.co/datasets/omniretarget/OmniRetarget_Dataset/resolve/main"
+_HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+HF_BASE_URL = f"{_HF_ENDPOINT}/datasets/omniretarget/OmniRetarget_Dataset/resolve/main"
 FILES_TO_FETCH = (
     "robot-object.zip",
     "models/largebox/largebox.obj",
