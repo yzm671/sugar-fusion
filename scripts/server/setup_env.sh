@@ -86,12 +86,11 @@ fi
 
 # 5. Install Isaac Sim 5.1.0 + build helpers
 # Note: use pip (cached in /tmp and purged on EXIT) to avoid uv's range-request mmap bug on pypi.nvidia.cn
-# First replace conda-forge's record-less packaging dist-info so pip can upgrade/downgrade it cleanly.
+# First remove any conda-forge packaging/setuptools/wheel dist-info lacking a pip RECORD file.
 if ! "${PY_BIN}" -c "import isaacsim" 2>/dev/null; then
     echo "[3/6] Installing isaacsim[all,extscache]==5.1.0 (via pip, /tmp cache)..."
-    "${PY_BIN}" -m pip install --ignore-installed --no-deps \
-        -i https://pypi.tuna.tsinghua.edu.cn/simple \
-        "packaging==24.2"
+    rm -rf "${ENV_PATH}/lib/python3.11/site-packages/packaging" \
+           "${ENV_PATH}/lib/python3.11/site-packages"/packaging-*.dist-info
     "${PY_BIN}" -m pip install \
         -i https://pypi.tuna.tsinghua.edu.cn/simple \
         --extra-index-url https://pypi.nvidia.com \
