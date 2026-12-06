@@ -97,8 +97,8 @@ tmux list-sessions 2>/dev/null | grep -i 'sugar-fusion' || echo '(none)'
     'Sync' {
         @"
 cd '$repoDir'
-git fetch origin
-git pull --ff-only origin v2-speed-opt
+git -c http.version=HTTP/1.1 fetch origin
+git -c http.version=HTTP/1.1 pull --ff-only origin v2-speed-opt
 git log -1 --oneline
 "@
     }

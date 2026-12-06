@@ -117,7 +117,7 @@ export UV_INDEX_STRATEGY=unsafe-best-match
     --no-build-isolation "flatdict==4.0.1"
 
 if [[ ! -d "${ISAACLAB_DIR}/.git" ]]; then
-    git clone --branch v2.3.0 --depth 1 https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_DIR}"
+    git -c http.version=HTTP/1.1 clone --branch v2.3.0 --depth 1 https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_DIR}"
 fi
 
 if ! "${PY_BIN}" -c "import isaaclab, rsl_rl" 2>/dev/null; then
