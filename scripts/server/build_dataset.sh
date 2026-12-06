@@ -14,8 +14,26 @@ KEEP_RAW="${KEEP_RAW:-0}"
 source "${SUGAR_ROOT}/env.sh"
 export CUDA_VISIBLE_DEVICES=""
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-export HF_HUB_CACHE="/tmp/sugar_hf_cache_${USER:-xiaoji}"
+export HF_HOME="/tmp/sugar_hf_home_${USER:-xiaoji}_$$"
+export HF_HUB_CACHE="${HF_HOME}/hub"
 mkdir -p "${HF_HUB_CACHE}"
+
+cleanup_hf() {
+    rm -rf "${HF_HOME}" 2>/dev/null || true
+}
+trap cleanup_hf EXIT
+
+if [[ -z "${HF_TOKEN:-}" && -t 0 ]]; then
+    echo "================================================================"
+    echo "Atarilab/diplo-dataset is a gated HuggingFace dataset."
+    echo "1) First accept access at: https://huggingface.co/datasets/Atarilab/diplo-dataset"
+    echo "2) Paste your read-only HF token below (input is hidden & never saved):"
+    echo "================================================================"
+    printf 'HF_TOKEN: ' >/dev/tty
+    read -rs HF_TOKEN </dev/tty
+    printf '\n' >/dev/tty
+    export HF_TOKEN
+fi
 
 cd "${REPO_DIR}"
 

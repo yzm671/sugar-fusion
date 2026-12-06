@@ -186,16 +186,18 @@ fi
 EOF
 chmod +x "${SUGAR_ROOT}/env.sh"
 
-# 8. Final import verification (CPU-safe, no GPU allocation)
+# 8. Final import verification (CPU-safe, no GPU/Kit bootstrap)
 echo "[6/6] Verifying core imports..."
 OMNI_KIT_ACCEPT_EULA=YES ACCEPT_EULA=Y PRIVACY_CONSENT=Y \
 CUDA_VISIBLE_DEVICES="" \
 PYTHONPATH="${REPO_DIR}:${REPO_DIR}/source/sugar_rl:${REPO_DIR}/source/sugar_il" \
 "${PY_BIN}" -c "
-import torch, torchvision, numpy, isaacsim, isaaclab, rsl_rl
+import importlib.metadata as m
+import torch, torchvision, numpy, isaaclab, rsl_rl
 import sugar_rl.supermimic as sm, sugar_il
 import mujoco, zarr, diffusers, accelerate, numba, trimesh, huggingface_hub
 print('[OK] torch:', torch.__version__, '| numpy:', numpy.__version__, '| mujoco:', mujoco.__version__)
+print('[OK] isaacsim:', m.version('isaacsim'), '| isaaclab:', m.version('isaaclab'), '| rsl-rl-lib:', m.version('rsl-rl-lib'))
 print('[OK] zarr:', zarr.__version__, '| diffusers:', diffusers.__version__, '| accelerate:', accelerate.__version__)
 print('[OK] supermimic:', sm.__file__)
 print('[OK] sugar_il:', sugar_il.__file__)

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Status','Sync','Logs','RunScript','Shell','Balance','Launch','Pull')]
+    [ValidateSet('Status','Sync','Logs','RunScript','Shell','Balance','BuildDataset','Launch','Pull')]
     [string]$Mode = 'Status',
     [string]$ScriptPath,
     [string]$RemoteLog,
@@ -38,11 +38,12 @@ if ($Mode -eq 'Pull') {
     exit $LASTEXITCODE
 }
 
-if ($Mode -in 'Shell','Balance','Launch') {
+if ($Mode -in 'Shell','Balance','BuildDataset','Launch') {
     $command = switch ($Mode) {
-        'Shell'   { "cd '$repoDir' && exec bash -i" }
-        'Balance' { "cd '$sugarRoot' && exec trainreg balance" }
-        'Launch'  {
+        'Shell'        { "cd '$repoDir' && exec bash -i" }
+        'Balance'      { "cd '$sugarRoot' && exec trainreg balance" }
+        'BuildDataset' { "cd '$repoDir' && bash scripts/server/build_dataset.sh 2>&1 | tee '$sugarRoot/logs/build_dataset.log'; echo 'Press Enter to close or stay in shell...'; exec bash -i" }
+        'Launch'       {
             if (-not $RemoteCommand) { throw 'Launch requires -RemoteCommand' }
             "cd '$repoDir' && exec bash scripts/server/launch_trainreg_stage.sh $Gpu '$StageName' '$SessionName' -- $RemoteCommand"
         }
