@@ -13,6 +13,9 @@ KEEP_RAW="${KEEP_RAW:-0}"
 
 source "${SUGAR_ROOT}/env.sh"
 export CUDA_VISIBLE_DEVICES=""
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export HF_HOME="/tmp/sugar_hf_home_${USER:-xiaoji}_$$"
 export HF_HUB_CACHE="${HF_HOME}/hub"
