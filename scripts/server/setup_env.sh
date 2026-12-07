@@ -172,6 +172,8 @@ export OMNI_KIT_ACCEPT_EULA=YES
 export ACCEPT_EULA=Y
 export PRIVACY_CONSENT=Y
 export HF_ENDPOINT="https://hf-mirror.com"
+export TMPDIR="/tmp/sugar_fusion_tmp_\${USER:-xiaoji}"
+mkdir -p "\$TMPDIR"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 if [[ -n "\${1:-}" ]]; then
     _gpu_uuid=\$(nvidia-smi -i "\$1" --query-gpu=uuid --format=csv,noheader 2>/dev/null || true)

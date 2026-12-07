@@ -39,6 +39,6 @@ fi
 if [[ ${rc} -eq 0 && -f "${OUT_DIR}/model_$((MAX_ITERS - 1)).pt" ]]; then
     echo "[SMOKE PASS] Checkpoint verified: ${OUT_DIR}/model_$((MAX_ITERS - 1)).pt"
 else
-    echo "[SMOKE FAIL] rc=${rc}"
-    exit "${rc:-1}"
+    echo "[SMOKE FAIL] rc=${rc} (checkpoint missing: ${OUT_DIR}/model_$((MAX_ITERS - 1)).pt)"
+    if [[ ${rc} -ne 0 ]]; then exit "${rc}"; else exit 1; fi
 fi
