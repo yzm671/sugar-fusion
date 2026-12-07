@@ -120,6 +120,18 @@ if [[ ! -d "${ISAACLAB_DIR}/.git" ]]; then
     git -c http.version=HTTP/1.1 clone --branch v2.3.0 --depth 1 https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_DIR}"
 fi
 
+# Patch IsaacLab's hardcoded /tmp/IsaacLab so multi-user servers respect TMPDIR
+"${PY_BIN}" -c "
+from pathlib import Path
+p = Path('${ISAACLAB_DIR}/source/isaaclab/isaaclab/sim/converters/asset_converter_base.py')
+s = p.read_text(encoding='utf-8')
+old = 'self._usd_dir = f\"/tmp/IsaacLab/usd_{time_tag}_{random.randrange(10000)}\"'
+new = 'self._usd_dir = os.path.join(os.environ.get(\"TMPDIR\", \"/tmp\"), \"IsaacLab\", f\"usd_{time_tag}_{random.randrange(10000)}\")'
+if old in s:
+    p.write_text(s.replace(old, new, 1), encoding='utf-8')
+    print('[Patch] IsaacLab AssetConverterBase now respects TMPDIR')
+"
+
 if ! "${PY_BIN}" -c "import isaaclab, rsl_rl" 2>/dev/null; then
     for pkg in isaaclab isaaclab_assets isaaclab_tasks isaaclab_rl isaaclab_mimic; do
         if [[ -d "${ISAACLAB_DIR}/source/${pkg}" ]]; then
