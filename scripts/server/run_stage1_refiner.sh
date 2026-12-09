@@ -22,6 +22,8 @@ RL_ITERS="${RL_ITERS:-5001}"
 NUM_ENVS="${NUM_ENVS:-4096}"
 WM_BATCH="${WM_BATCH:-2048}"
 POLICY_BATCH="${POLICY_BATCH:-2048}"
+TORSO_SWAY_WEIGHT="${TORSO_SWAY_WEIGHT:-0.0}"
+STAND_STILL_WEIGHT="${STAND_STILL_WEIGHT:-0.0}"
 LAST_ITER=$((RL_ITERS - 1))
 
 OUT_DIR="outputs/${TASK_NAME}_${EXP_NAME}"
@@ -45,6 +47,8 @@ python -u scripts/supermimic/train.py \
     --log_dir "${LOG_DIR}" \
     --max_iterations "${RL_ITERS}" \
     --motion_folder "${MOTION_DIR}" \
+    --torso_sway_weight "${TORSO_SWAY_WEIGHT}" \
+    --stand_still_weight "${STAND_STILL_WEIGHT}" \
     --compile \
     --compile_mode default \
     --auto_resume \

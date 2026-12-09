@@ -33,7 +33,7 @@ DEFAULT_SEEDS: list[int] = [0, 1, 2, 3, 4]
 DEFAULT_OBLIQUE_ANGLES_DEG: list[int] = [0, 15, 30, 45, 90, 135]
 DEFAULT_OBLIQUE_DIST_M: float = 1.15
 DEFAULT_OBLIQUE_TARGET_POS: tuple[float, float, float] = (1.85, 0.0, 0.17)
-FALL_PELVIS_Z_THRESH: float = 0.45
+FALL_PELVIS_Z_THRESH: float = 0.35
 
 
 def _yaw_deg_to_wxyz(yaw_deg: float) -> tuple[float, float, float, float]:
@@ -278,8 +278,9 @@ def run_clips_benchmark(
     rows: list[dict[str, Any]] = []
     for idx in indices:
         runner.clip = load_single_motion_clip(motion_folder, motion_index=idx, device=runner.device)
+        ep_max_steps = max(max_steps, int(runner.clip.length) + 80)
         for seed in seeds:
-            ep = _run_single_autonomous_episode(runner, max_steps=max_steps, seed=seed)
+            ep = _run_single_autonomous_episode(runner, max_steps=ep_max_steps, seed=seed)
             ep["clip_index"] = idx
             ep["clip_name"] = runner.clip.clip_name
             ep["seed"] = seed
