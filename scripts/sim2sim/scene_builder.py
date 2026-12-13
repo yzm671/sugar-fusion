@@ -562,16 +562,17 @@ def _append_mesh_link_geoms(body_el: ET.Element, link_name: str) -> None:
             friction="1.0 0.005 0.0001", rgba="0.2 0.2 0.2 0.0",
         )
     elif link_name in ("left_rubber_hand", "right_rubber_hand"):
-        # CRITICAL FIX over mocap XML: enable rubber hand collision mesh + high-friction inner palm pad!
+        # CRITICAL FIX over mocap XML: enable rubber hand collision mesh + high-friction inner palm pad
+        # with condim="4" torsional friction matching flat-pad surface contact (mu_t ≈ 0.05 for 8.4x6.8cm pad)!
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_col_mesh", type="mesh", mesh=link_name,
-            friction="1.2 0.02 0.001", rgba="0.22 0.23 0.25 1",
+            condim="4", friction="1.2 0.05 0.002", rgba="0.22 0.23 0.25 1",
         )
         sign = 1.0 if "left" in link_name else -1.0
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm_pad", type="box",
             size="0.042 0.012 0.034", pos=f"0.048 {0.005 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", rgba="0.2 0.2 0.2 0.0",
+            condim="4", friction="1.2 0.05 0.002", rgba="0.2 0.2 0.2 0.0",
         )
     elif mesh_key is not None and link_name not in ("waist_yaw_link", "waist_roll_link", "pelvis_contour_link"):
         ET.SubElement(body_el, "geom", type="mesh", mesh=mesh_key, rgba="0.72 0.74 0.76 1")
