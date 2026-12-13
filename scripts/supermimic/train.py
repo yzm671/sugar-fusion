@@ -107,6 +107,18 @@ parser.add_argument(
     help="Static stance anti-tiptoe foot-grounding penalty weight when reference motion is stationary (e.g. 0.8).",
 )
 parser.add_argument(
+    "--obj_level_weight",
+    type=float,
+    default=0.0,
+    help="Sharp box level-orientation & tight palm-clamp weight during contact (e.g. 1.2 for Stage 8E).",
+)
+parser.add_argument(
+    "--soft_place_weight",
+    type=float,
+    default=0.0,
+    help="Soft vertical landing & anti-drop-slam penalty weight during contact (e.g. 1.0 for Stage 8E).",
+)
+parser.add_argument(
     "--stand_still_ratio",
     type=float,
     default=0.0,
@@ -293,6 +305,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         ),
         torso_sway_weight=args_cli.torso_sway_weight,
         stand_still_weight=args_cli.stand_still_weight,
+        obj_level_weight=args_cli.obj_level_weight,
+        soft_place_weight=args_cli.soft_place_weight,
         cmd_noise_scale=args_cli.cmd_noise_scale,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,

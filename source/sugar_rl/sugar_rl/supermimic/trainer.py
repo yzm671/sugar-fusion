@@ -79,6 +79,8 @@ class SuperMimicTrainCfg:
     residual_jerk_weight: float = 0.25               # 2nd-order residual jerk penalty (suppresses high-freq chatter)
     torso_sway_weight: float = 0.0                   # Extra local roll/pitch sway penalty in BPTT imagination
     stand_still_weight: float = 0.0                  # Anti-tiptoe foot-grounding & zero-vel stance penalty during static refs
+    obj_level_weight: float = 0.0                    # Sharp box level-orientation & tight palm-clamp shaping during contact
+    soft_place_weight: float = 0.0                   # Soft vertical velocity tracking & anti-drop-slam penalty during contact
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier (e.g. 2.5 for Generator robustness)
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
@@ -203,6 +205,8 @@ class SuperMimicTrainer:
         self.cfg = cfg or SuperMimicTrainCfg()
         self.task.torso_sway_weight = float(self.cfg.torso_sway_weight)
         self.task.stand_still_weight = float(self.cfg.stand_still_weight)
+        self.task.obj_level_weight = float(self.cfg.obj_level_weight)
+        self.task.soft_place_weight = float(self.cfg.soft_place_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension

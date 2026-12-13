@@ -266,6 +266,8 @@ class SugarHOITask:
         stage: str | None = None,
         torso_sway_weight: float = 0.0,
         stand_still_weight: float = 0.0,
+        obj_level_weight: float = 0.0,
+        soft_place_weight: float = 0.0,
         cmd_noise_scale: float = 1.0,
     ) -> None:
         self.fk = fk
@@ -275,6 +277,8 @@ class SugarHOITask:
         self.ori_term_temp = ori_term_temp
         self.torso_sway_weight = float(torso_sway_weight)
         self.stand_still_weight = float(stand_still_weight)
+        self.obj_level_weight = float(obj_level_weight)
+        self.soft_place_weight = float(soft_place_weight)
         self.cmd_noise_scale = float(cmd_noise_scale)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
@@ -1131,6 +1135,25 @@ class SugarHOITask:
                 unscaled_reward = unscaled_reward + c_label * (
                     0.55 * torch.exp(-err_palm_p / (0.07**2)) + 0.25 * torch.exp(-err_palm_q / (0.35**2))
                 )
+                if self.obj_level_weight > 0.0:
+                    # Sharp box orientation alignment (std=0.12 rad ~ 6.9 deg) + tight palm lock (3.5 cm)
+                    # + direct up-axis tilt penalty to prevent lift nose-dive and pre-touchdown pitch slant
+                    z_tilt_err = ((R_obj_w[:, :, 2] - R_ref_obj_w[:, :, 2]) ** 2).sum(dim=-1)
+                    unscaled_reward = unscaled_reward + c_label * self.obj_level_weight * (
+                        0.65 * torch.exp(-err_oq / (0.12**2))
+                        + 0.35 * torch.exp(-err_palm_p / (0.035**2))
+                        - 1.5 * z_tilt_err
+                    )
+                if self.soft_place_weight > 0.0:
+                    # Sharp vertical speed tracking (std=0.15 m/s) + quadratic anti-drop-slam penalty
+                    # whenever box slips downward faster than reference during lowering
+                    dvz = obj_v_w[:, 2] - ref_target.obj_lin_vel_w[:, 2]
+                    excess_drop = (ref_target.obj_lin_vel_w[:, 2] - obj_v_w[:, 2]).clamp_min(0.0)
+                    lowering_gate = (ref_target.obj_lin_vel_w[:, 2] < -0.05).float()
+                    unscaled_reward = unscaled_reward + c_label * self.soft_place_weight * (
+                        0.50 * torch.exp(-(dvz ** 2) / (0.15**2))
+                        - 2.0 * (excess_drop ** 2) * (0.4 + 0.6 * lowering_gate)
+                    )
         step_reward = unscaled_reward * self.step_dt
 
         # ---- F. Smooth Sigmoid Soft Terminations (5 terms from BaseTerminationsCfg) ----
