@@ -107,9 +107,21 @@ class GeneratorDataset(BaseLowdimDataset):
         self.samplers = []
         self.sampler_lens = []
         
+        # Determine which observation keys are actually consumed by `_sample_to_data`
+        self._active_obs_keys = ['obj_pos_b', 'obj_ori_b']
+        if use_last_action:
+            self._active_obs_keys.append('last_action')
+            if bool(use_proprio):
+                self._active_obs_keys.extend(['joint_pos', 'project_gravity'])
+        else:
+            self._active_obs_keys.extend(['joint_pos', 'project_gravity'])
+        if use_target:
+            self._active_obs_keys.extend(['target_obj_pos_b', 'target_obj_ori_b'])
+        self._sampler_keys = list(self._active_obs_keys) + ['action']
+
         # Process each zarr file
         for zarr_path in zarr_paths:
-            # Create replay buffer
+            # Create replay buffer and pre-cast arrays to contiguous float32 once in RAM
             replay_buffer = StreamingReplayBuffer.copy_from_path(
                 zarr_path, keys=[
                     'obj_pos_b',
@@ -121,6 +133,9 @@ class GeneratorDataset(BaseLowdimDataset):
                     'action',
                     'last_action',
                     ])
+            for k, arr in list(replay_buffer._data.items()):
+                if isinstance(arr, np.ndarray) and (arr.dtype != np.float32 or not arr.flags['C_CONTIGUOUS']):
+                    replay_buffer._data[k] = np.ascontiguousarray(arr, dtype=np.float32)
             self.replay_buffers.append(replay_buffer)
             
             # Create train mask (group by parent motion_id when available to avoid sliding-window leakage)
@@ -136,12 +151,13 @@ class GeneratorDataset(BaseLowdimDataset):
                 max_n=max_train_episodes,
                 seed=seed)
             self.train_masks.append(train_mask)
-            # Create sampler
+            # Create sampler (only active keys needed during training)
             sampler = SequenceSampler(
                 replay_buffer=replay_buffer,
                 sequence_length=horizon,
                 pad_before=pad_before,
                 pad_after=pad_after,
+                keys=self._sampler_keys,
                 episode_mask=train_mask,
                 # key_first_k=dict(right_cam_img=n_obs_steps, rgbm=n_obs_steps)
                 )
@@ -188,6 +204,7 @@ class GeneratorDataset(BaseLowdimDataset):
                 sequence_length=self.horizon,
                 pad_before=self.pad_before,
                 pad_after=self.pad_after,
+                keys=self._sampler_keys,
                 episode_mask=~self.train_masks[i],
                 # key_first_k=dict(right_cam_img=self.n_obs_steps, rgbm=self.n_obs_steps)
                 )
@@ -200,44 +217,12 @@ class GeneratorDataset(BaseLowdimDataset):
 
     def _sample_to_data(self, sample):
         T_slice = slice(self.n_obs_steps)
-
-        # obs
-        obj_pos_b = sample['obj_pos_b'].astype(np.float32)
-        obj_ori_b = sample['obj_ori_b'].astype(np.float32)
-        last_action = sample['last_action'].astype(np.float32)
-        joint_pos = sample['joint_pos'].astype(np.float32)
-        project_gravity = sample['project_gravity'].astype(np.float32)
-
-        # command
-        target_obj_pos_b = sample['target_obj_pos_b'].astype(np.float32)
-        target_obj_ori_b = sample['target_obj_ori_b'].astype(np.float32)
-
-
-        # action
-        action = sample['action'].astype(np.float32)
-
-        data = {
-            'obs': {
-                'obj_pos_b': obj_pos_b[T_slice],
-                'obj_ori_b': obj_ori_b[T_slice],
-            },
-            'action': action
+        obs = {k: np.asarray(sample[k][T_slice], dtype=np.float32) for k in self._active_obs_keys}
+        action = np.asarray(sample['action'], dtype=np.float32)
+        return {
+            'obs': obs,
+            'action': action,
         }
-        if self.use_last_action:
-            data['obs']['last_action'] = last_action[T_slice]
-            if self.use_proprio:
-                data['obs']['joint_pos'] = joint_pos[T_slice]
-                data['obs']['project_gravity'] = project_gravity[T_slice]
-        else:
-            data['obs']['joint_pos'] = joint_pos[T_slice]
-            data['obs']['project_gravity'] = project_gravity[T_slice]
-
-        if self.use_target:
-            data['obs']['target_obj_pos_b'] = target_obj_pos_b[T_slice]
-            data['obs']['target_obj_ori_b'] = target_obj_ori_b[T_slice]
-
-
-        return data
 
     def get_normalizer(self, mode='limits', **kwargs):
         # Merge all data
@@ -286,6 +271,36 @@ class GeneratorDataset(BaseLowdimDataset):
         data = self._sample_to_data(sample)
         torch_data = dict_apply(data, torch.from_numpy)
         return torch_data
+
+    def get_batch(self, indices) -> Dict[str, torch.Tensor]:
+        """Vectorized batch gather equivalent to stacking `[self[i] for i in indices]`."""
+        if len(self.samplers) != 1:
+            items = [self[int(i)] for i in indices]
+            return {
+                'obs': {
+                    k: torch.stack([it['obs'][k] for it in items], dim=0)
+                    for k in self._active_obs_keys
+                },
+                'action': torch.stack([it['action'] for it in items], dim=0),
+            }
+        sampler = self.samplers[0]
+        rb = sampler.replay_buffer
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        rows = sampler.indices[idx_arr]  # (B, 4): [bs, be, ss, se]
+        bs = rows[:, 0:1]
+        be = rows[:, 1:2]
+        ss = rows[:, 2:3]
+
+        t_act = np.arange(self.horizon, dtype=np.int64)[None, :]
+        pos_act = np.clip(bs + (t_act - ss), bs, be - 1)  # (B, horizon)
+        pos_obs = pos_act[:, : self.n_obs_steps]          # (B, n_obs_steps)
+
+        obs = {
+            k: torch.from_numpy(np.ascontiguousarray(rb[k][pos_obs]))
+            for k in self._active_obs_keys
+        }
+        action = torch.from_numpy(np.ascontiguousarray(rb['action'][pos_act]))
+        return {'obs': obs, 'action': action}
 
     def __len__(self):
         return sum(self.sampler_lens)

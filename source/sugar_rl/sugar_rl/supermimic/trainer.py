@@ -995,6 +995,7 @@ class SuperMimicTrainer:
                 step_obj_rew_sum = torch.zeros((), dtype=torch.float32, device=self.device)
                 prev_res = torch.zeros_like(prev_a)
                 prev2_res = torch.zeros_like(prev_a)
+                done_records: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor, RefFutureWindow]] = []
 
                 fk_tpos = fk_cur.tracked_pos_w
                 fk_tmat = fk_cur.tracked_rotmat_w
@@ -1184,63 +1185,97 @@ class SuperMimicTrainer:
                     if ref_slice is not None:
                         if tau in done_taus:
                             traj_done = ref_slice.traj_done[:, tau]
+                            done_idx = torch.nonzero(traj_done, as_tuple=False).flatten()
                             ref_fut_done = RefFutureWindow(
-                                joint_pos=ref_slice.fut_joint_pos[:, tau + 1 : tau + 1 + K],
-                                joint_vel=ref_slice.fut_joint_vel[:, tau + 1 : tau + 1 + K],
-                                anchor_pos_w=ref_slice.fut_anchor_pos_w[:, tau + 1 : tau + 1 + K],
-                                anchor_quat_w=ref_slice.fut_anchor_quat_w[:, tau + 1 : tau + 1 + K],
-                                obj_pos_w=ref_slice.fut_obj_pos_w[:, tau + 1 : tau + 1 + K],
-                                obj_quat_w=ref_slice.fut_obj_quat_w[:, tau + 1 : tau + 1 + K],
-                                obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau + 1 : tau + 1 + K],
-                                obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau + 1 : tau + 1 + K],
+                                joint_pos=ref_slice.fut_joint_pos[done_idx, tau + 1 : tau + 1 + K],
+                                joint_vel=ref_slice.fut_joint_vel[done_idx, tau + 1 : tau + 1 + K],
+                                anchor_pos_w=ref_slice.fut_anchor_pos_w[done_idx, tau + 1 : tau + 1 + K],
+                                anchor_quat_w=ref_slice.fut_anchor_quat_w[done_idx, tau + 1 : tau + 1 + K],
+                                obj_pos_w=ref_slice.fut_obj_pos_w[done_idx, tau + 1 : tau + 1 + K],
+                                obj_quat_w=ref_slice.fut_obj_quat_w[done_idx, tau + 1 : tau + 1 + K],
+                                obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[done_idx, tau + 1 : tau + 1 + K],
+                                obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[done_idx, tau + 1 : tau + 1 + K],
                                 anchor_rotmat_w=(
-                                    ref_slice.fut_anchor_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                    ref_slice.fut_anchor_rotmat_w[done_idx, tau + 1 : tau + 1 + K]
                                     if ref_slice.fut_anchor_rotmat_w is not None
                                     else None
                                 ),
                                 obj_rotmat_w=(
-                                    ref_slice.fut_obj_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                    ref_slice.fut_obj_rotmat_w[done_idx, tau + 1 : tau + 1 + K]
                                     if ref_slice.fut_obj_rotmat_w is not None
                                     else None
                                 ),
                             )
-                            fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
-                            obs_crit_done = self.task.build_privileged_obs(
-                                s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                            step_disc = discount_weight * self.cfg.gamma * (1.0 - p_term)
+                            done_records.append(
+                                (
+                                    done_idx,
+                                    s_next_raw[done_idx],
+                                    prev_a[done_idx],
+                                    xi[done_idx],
+                                    step_disc[done_idx],
+                                    ref_fut_done,
+                                )
                             )
-                            v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
-                            imagined_return = (
-                                imagined_return
-                                + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
-                            )
-                            discount_weight = (
-                                discount_weight
-                                * self.cfg.gamma
-                                * (1.0 - p_term)
-                                * (~traj_done).float()
-                            )
+                            discount_weight = step_disc * (~traj_done).float()
                         else:
                             discount_weight = discount_weight * self.cfg.gamma * (1.0 - p_term)
                     else:
                         t_next = t_cur + 1
                         traj_done = self.bridge.motion_ref.is_done(m_ids, t_next)
+                        step_disc = discount_weight * self.cfg.gamma * (1.0 - p_term)
                         if traj_done.any():
-                            ref_fut_done = self.bridge.motion_ref.get_future_window(m_ids, t_next)
-                            fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
-                            obs_crit_done = self.task.build_privileged_obs(
-                                s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                            done_idx = torch.nonzero(traj_done, as_tuple=False).flatten()
+                            ref_fut_done = self.bridge.motion_ref.get_future_window(
+                                m_ids[done_idx], t_next[done_idx]
                             )
-                            v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
-                            imagined_return = (
-                                imagined_return
-                                + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
+                            done_records.append(
+                                (
+                                    done_idx,
+                                    s_next_raw[done_idx],
+                                    prev_a[done_idx],
+                                    xi[done_idx],
+                                    step_disc[done_idx],
+                                    ref_fut_done,
+                                )
                             )
-                        discount_weight = (
-                            discount_weight
-                            * self.cfg.gamma
-                            * (1.0 - p_term)
-                            * (~traj_done).float()
-                        )
+                        discount_weight = step_disc * (~traj_done).float()
+
+                # Batched trajectory-end bootstrap V(s_done) once across all H steps (only on sparse done rows)
+                if done_records:
+                    done_b_cat = torch.cat([r[0] for r in done_records], dim=0)
+                    done_s_cat = torch.cat([r[1] for r in done_records], dim=0)
+                    done_a_cat = torch.cat([r[2] for r in done_records], dim=0)
+                    done_xi_cat = torch.cat([r[3] for r in done_records], dim=0)
+                    done_w_cat = torch.cat([r[4] for r in done_records], dim=0)
+                    has_done_anc_rot = all(r[5].anchor_rotmat_w is not None for r in done_records)
+                    has_done_obj_rot = all(r[5].obj_rotmat_w is not None for r in done_records)
+                    ref_fut_done_cat = RefFutureWindow(
+                        joint_pos=torch.cat([r[5].joint_pos for r in done_records], dim=0),
+                        joint_vel=torch.cat([r[5].joint_vel for r in done_records], dim=0),
+                        anchor_pos_w=torch.cat([r[5].anchor_pos_w for r in done_records], dim=0),
+                        anchor_quat_w=torch.cat([r[5].anchor_quat_w for r in done_records], dim=0),
+                        obj_pos_w=torch.cat([r[5].obj_pos_w for r in done_records], dim=0),
+                        obj_quat_w=torch.cat([r[5].obj_quat_w for r in done_records], dim=0),
+                        obj_lin_vel_w=torch.cat([r[5].obj_lin_vel_w for r in done_records], dim=0),
+                        obj_ang_vel_w=torch.cat([r[5].obj_ang_vel_w for r in done_records], dim=0),
+                        anchor_rotmat_w=(
+                            torch.cat([r[5].anchor_rotmat_w for r in done_records], dim=0)
+                            if has_done_anc_rot
+                            else None
+                        ),
+                        obj_rotmat_w=(
+                            torch.cat([r[5].obj_rotmat_w for r in done_records], dim=0)
+                            if has_done_obj_rot
+                            else None
+                        ),
+                    )
+                    fk_done = self.task.run_fk(done_s_cat, with_quat=False, with_anchor_quat=False)
+                    obs_crit_done = self.task.build_privileged_obs(
+                        done_s_cat, done_a_cat, ref_fut_done_cat, fk_res=fk_done, xi=done_xi_cat
+                    )
+                    v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                    imagined_return = imagined_return.scatter_add(0, done_b_cat, done_w_cat * v_done)
 
                 # Value-clipped tail bootstrap V(s_H) via frozen ensemble Critic
                 anc_i = self.fk.anchor_tracked_idx

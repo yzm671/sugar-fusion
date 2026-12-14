@@ -13,6 +13,7 @@ import torch
 from omegaconf import OmegaConf
 import pathlib
 from torch.utils.data import DataLoader
+from torch.utils.data._utils.collate import default_collate
 import copy
 import random
 import tqdm
@@ -32,6 +33,28 @@ from sugar_il.model.common.lr_scheduler import get_scheduler
 from accelerate import Accelerator
 from accelerate.utils import ProjectConfiguration
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+class _VectorizedBatchDataset:
+    """Thin picklable adapter exposing `__getitems__` -> `dataset.get_batch` for PyTorch 2.x DataLoader."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, idx):
+        return self.dataset[idx]
+
+    def __getitems__(self, indices):
+        return self.dataset.get_batch(indices)
+
+
+def _fast_batch_collate(batch):
+    if isinstance(batch, dict):
+        return batch
+    return default_collate(batch)
 
 class TrainGeneratorWorkspace(BaseWorkspace):
     include_keys = ['global_step', 'epoch']
@@ -105,7 +128,11 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         
         # Set GPU device before initializing accelerator
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        torch.cuda.set_device(local_rank)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         project_config = ProjectConfiguration(
             project_dir=self.output_dir,
             logging_dir=os.path.join(self.output_dir,"tb")
@@ -143,7 +170,14 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         # configure dataset
         dataset: BaseLowdimDataset
         dataset = hydra.utils.instantiate(cfg.task.dataset)
-        train_dataloader = DataLoader(dataset, **cfg.dataloader)
+        if hasattr(dataset, "get_batch"):
+            train_dataloader = DataLoader(
+                _VectorizedBatchDataset(dataset),
+                collate_fn=_fast_batch_collate,
+                **cfg.dataloader,
+            )
+        else:
+            train_dataloader = DataLoader(dataset, **cfg.dataloader)
 
         # compute normalizer on the main process and save to disk (or reuse pre-exported union normalizer)
         normalizer_path = os.path.join(self.output_dir, 'normalizer.pkl')
@@ -193,7 +227,14 @@ class TrainGeneratorWorkspace(BaseWorkspace):
 
         # configure validation dataset
         val_dataset = dataset.get_validation_dataset()
-        val_dataloader = DataLoader(val_dataset, **cfg.val_dataloader)
+        if hasattr(val_dataset, "get_batch"):
+            val_dataloader = DataLoader(
+                _VectorizedBatchDataset(val_dataset),
+                collate_fn=_fast_batch_collate,
+                **cfg.val_dataloader,
+            )
+        else:
+            val_dataloader = DataLoader(val_dataset, **cfg.val_dataloader)
 
         self.model.set_normalizer(normalizer)
         if cfg.training.use_ema:

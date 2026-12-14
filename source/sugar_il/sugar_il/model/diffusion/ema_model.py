@@ -40,6 +40,41 @@ class EMAModel:
 
         self.decay = 0.0
         self.optimization_step = 0
+        self._cache_key: tuple | None = None
+        self._bn_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._same_dtype_src: list[torch.Tensor] = []
+        self._same_dtype_ema: list[torch.Tensor] = []
+        self._diff_dtype_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _compute_cache_key(self, new_model) -> tuple:
+        p_src = next(new_model.parameters(), None)
+        p_ema = next(self.averaged_model.parameters(), None)
+        return (
+            id(new_model),
+            (p_src.data_ptr(), p_src.device, p_src.dtype) if p_src is not None else None,
+            (p_ema.data_ptr(), p_ema.device, p_ema.dtype) if p_ema is not None else None,
+        )
+
+    def _rebuild_param_cache(self, new_model) -> None:
+        self._bn_pairs = []
+        self._same_dtype_src = []
+        self._same_dtype_ema = []
+        self._diff_dtype_pairs = []
+        for module, ema_module in zip(new_model.modules(), self.averaged_model.modules()):
+            is_bn = isinstance(module, _BatchNorm)
+            for param, ema_param in zip(module.parameters(recurse=False), ema_module.parameters(recurse=False)):
+                if isinstance(param, dict):
+                    raise RuntimeError('Dict parameter not supported')
+                if is_bn:
+                    self._bn_pairs.append((param, ema_param))
+                elif not param.requires_grad:
+                    continue
+                elif param.dtype == ema_param.dtype and param.device == ema_param.device:
+                    self._same_dtype_src.append(param.data)
+                    self._same_dtype_ema.append(ema_param.data)
+                else:
+                    self._diff_dtype_pairs.append((param, ema_param))
+        self._cache_key = self._compute_cache_key(new_model)
 
     def get_decay(self, optimization_step):
         """
@@ -56,34 +91,19 @@ class EMAModel:
     @torch.no_grad()
     def step(self, new_model):
         self.decay = self.get_decay(self.optimization_step)
+        if self._cache_key != self._compute_cache_key(new_model):
+            self._rebuild_param_cache(new_model)
 
-        # old_all_dataptrs = set()
-        # for param in new_model.parameters():
-        #     data_ptr = param.data_ptr()
-        #     if data_ptr != 0:
-        #         old_all_dataptrs.add(data_ptr)
+        one_minus_decay = 1.0 - self.decay
+        if self._same_dtype_ema:
+            # Single fused multi-tensor CUDA kernel instead of ~400 per-param Python launches
+            torch._foreach_lerp_(self._same_dtype_ema, self._same_dtype_src, one_minus_decay)
 
-        all_dataptrs = set()
-        for module, ema_module in zip(new_model.modules(), self.averaged_model.modules()):            
-            for param, ema_param in zip(module.parameters(recurse=False), ema_module.parameters(recurse=False)):
-                # iterative over immediate parameters only.
-                if isinstance(param, dict):
-                    raise RuntimeError('Dict parameter not supported')
-                
-                # data_ptr = param.data_ptr()
-                # if data_ptr != 0:
-                #     all_dataptrs.add(data_ptr)
+        for param, ema_param in self._diff_dtype_pairs:
+            ema_param.mul_(self.decay)
+            ema_param.add_(param.data.to(dtype=ema_param.dtype), alpha=one_minus_decay)
 
-                if isinstance(module, _BatchNorm):
-                    # skip batchnorms
-                    ema_param.copy_(param.to(dtype=ema_param.dtype).data)
-                elif not param.requires_grad:
-                    # ema_param.copy_(param.to(dtype=ema_param.dtype).data)
-                    continue
-                else:
-                    ema_param.mul_(self.decay)
-                    ema_param.add_(param.data.to(dtype=ema_param.dtype), alpha=1 - self.decay)
+        for param, ema_param in self._bn_pairs:
+            ema_param.copy_(param.to(dtype=ema_param.dtype).data)
 
-        # verify that iterating over module and then parameters is identical to parameters recursively.
-        # assert old_all_dataptrs == all_dataptrs
         self.optimization_step += 1
