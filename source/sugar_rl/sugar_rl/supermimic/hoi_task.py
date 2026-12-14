@@ -57,11 +57,12 @@ ROBOT_SDIM = 71        # pos(3) + quat(4) + q(29) + lin_vel(3) + ang_vel(3) + qd
 OBJ_SDIM = 13          # obj_pos(3) + obj_quat(4) + obj_lin_vel(3) + obj_ang_vel(3)
 SDIM = ROBOT_SDIM + OBJ_SDIM  # 84
 
-ROBOT_DELTA_DIM = 70   # dp_h(3) + dtheta_local(3) + dq(29) + dv_h(3) + dw_h(3) + dqd(29)
-OBJ_DELTA_DIM = 12     # dobj_p_h(3) + dobj_theta_local(3) + dobj_v_h(3) + dobj_w_h(3)
+ROBOT_DELTA_DIM = 70   # dp_h_res(3) + dtheta_b_res(3) + dq_res(29) + dv_h(3) + dw_b(3) + dqd(29)
+OBJ_DELTA_DIM = 12     # dobj_p_h_res(3) + dobj_theta_b_res(3) + dobj_v_h(3) + dobj_w_b(3)
 DELTA_DIM = ROBOT_DELTA_DIM + OBJ_DELTA_DIM  # 82
 
 WM_STATE_FEAT_DIM = 123  # robot(71) + obj_rel(16) + contact_pts_in_obj(21) + anticol_pts_in_obj(15)
+TERM_FEAT_DIM = 9        # [d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]
 CONTACT_DIM = 5          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired]
 
 # Indices inside `SUGAR_TRACKED_BODY_NAMES` for key anti-collision links:
@@ -73,6 +74,9 @@ TRACKER_OBS_DIM = 510
 TRACKER_CMD_DIM = 36
 HISTORY_LEN = 5
 FUTURE_FRAMES = 8
+# 4-substep (200Hz physics / 50Hz control) trapezoidal drift weight `(n + 1) / (2n) = 5/8 = 0.625`:
+# reduces 1-step position integration residual std by ~35% vs pure 1.0*v_next while keeping zero-delta == v_0*dt.
+SUBSTEP_DRIFT_W: float = 0.625
 
 # Exact 18-term layout of SUGAR's 890-D `PrivilegedCfg` / `TeacherCfg` for startup verification
 PRIVILEGED_OBS_SLICES: tuple[tuple[str, int, int], ...] = (
@@ -266,9 +270,11 @@ class SugarHOITask:
         stage: str | None = None,
         torso_sway_weight: float = 0.0,
         stand_still_weight: float = 0.0,
+        flat_feet_weight: float = 0.0,
         obj_level_weight: float = 0.0,
         soft_place_weight: float = 0.0,
         cmd_noise_scale: float = 1.0,
+        palm_slip_weight: float = 0.35,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -277,17 +283,42 @@ class SugarHOITask:
         self.ori_term_temp = ori_term_temp
         self.torso_sway_weight = float(torso_sway_weight)
         self.stand_still_weight = float(stand_still_weight)
+        self.flat_feet_weight = float(flat_feet_weight)
         self.obj_level_weight = float(obj_level_weight)
         self.soft_place_weight = float(soft_place_weight)
         self.cmd_noise_scale = float(cmd_noise_scale)
+        self.palm_slip_weight = float(palm_slip_weight)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
+        dev = fk.default_joint_pos.device
         # Left / right inner rubber-palm contact centers relative to wrist_yaw_link (tracked indices [10, 13])
         self._palm_local_offset_from_wrist = torch.tensor(
             [[0.1065, -0.019, 0.0], [0.1065, 0.019, 0.0]],
             dtype=torch.float32,
-            device=fk.default_joint_pos.device,
+            device=dev,
         )
+        # Calibrated box-center offset from bilateral palm midpoint in box local frame `(-x_off, 0, -z_off)`
+        self._box_center_from_palm_mid = torch.tensor([0.112, 0.0, 0.020], dtype=torch.float32, device=dev)
+        # Extra Sim2Real hardware protection weights on G1 parallel `ankle_roll` & 5 N*m `4010` wrist pitch/yaw motors
+        extra_tau_w = [
+            3.0 if ("ankle_roll" in jn or "wrist_pitch" in jn or "wrist_yaw" in jn) else 0.0
+            for jn in fk.env_joint_names
+        ]
+        extra_rate_w = [
+            1.2 if ("ankle_roll" in jn) else (1.5 if ("wrist_pitch" in jn or "wrist_yaw" in jn) else 0.0)
+            for jn in fk.env_joint_names
+        ]
+        self._extra_torque_weights = torch.tensor(extra_tau_w, dtype=torch.float32, device=dev).unsqueeze(0)
+        self._extra_rate_weights = torch.tensor(extra_rate_w, dtype=torch.float32, device=dev).unsqueeze(0)
+
+    def to(self, device: torch.device | str) -> "SugarHOITask":
+        """Move all internal task constant buffers onto `device` (used by 2-GPU async pipeline)."""
+        dev = torch.device(device)
+        self._palm_local_offset_from_wrist = self._palm_local_offset_from_wrist.to(dev)
+        self._box_center_from_palm_mid = self._box_center_from_palm_mid.to(dev)
+        self._extra_torque_weights = self._extra_torque_weights.to(dev)
+        self._extra_rate_weights = self._extra_rate_weights.to(dev)
+        return self
 
     # ------------------------------------------------------------------
     # 1. State packing / unpacking & kinematics
@@ -443,8 +474,16 @@ class SugarHOITask:
         )
 
     @staticmethod
-    def compute_state_delta(s_prev: Tensor, s_next: Tensor) -> Tensor:
-        """Exact inverse of `apply_delta`: compute 82-D local-frame state delta from `(s_prev, s_next)`."""
+    def compute_state_delta(
+        s_prev: Tensor, s_next: Tensor, dt: float = 0.02, drift_w: float = SUBSTEP_DRIFT_W
+    ) -> Tensor:
+        """Exact inverse of 4-substep trapezoidal semi-implicit `apply_delta` (`drift_w = 0.625`).
+
+        Velocity residuals live in SE(2)/SO(3)-invariant frames (heading frame for linear velocity,
+        body-local frame for angular velocity). Position and orientation residuals capture only the
+        post-integration correction beyond `dt * ((1 - w) * v_prev + w * v_next)`, so zero output
+        corresponds to exact first-order constant-velocity rigid-body + joint kinematics extrapolation.
+        """
         lead_shape = s_prev.shape[:-1]
         sp = s_prev.reshape(-1, SDIM)
         sn = s_next.reshape(-1, SDIM)
@@ -458,27 +497,48 @@ class SugarHOITask:
         ) = SugarHOITask.unpack_state(sn)
 
         R_h_inv = heading_inv_rotmat(q0)
-        dp_h = mat_vec(R_h_inv, p1 - p0)
-        dtheta = quat_to_axis_angle(quat_mul(quat_conj(q0), q1))
-        dq = j1 - j0
+        R_r0 = quat_to_rotmat(q0)
+        R_o0 = quat_to_rotmat(oq0)
+
         dv_h = mat_vec(R_h_inv, v1 - v0)
-        dw_h = mat_vec(R_h_inv, w1 - w0)
+        w_r_b0 = mat_t_vec(R_r0, w0)
+        w_r_b1 = mat_t_vec(R_r0, w1)
+        dw_b = w_r_b1 - w_r_b0
         dqd = jd1 - jd0
 
-        dobj_p_h = mat_vec(R_h_inv, op1 - op0)
-        dobj_theta = quat_to_axis_angle(quat_mul(quat_conj(oq0), oq1))
         dobj_v_h = mat_vec(R_h_inv, ov1 - ov0)
-        dobj_w_h = mat_vec(R_h_inv, ow1 - ow0)
+        w_o_b0 = mat_t_vec(R_o0, ow0)
+        w_o_b1 = mat_t_vec(R_o0, ow1)
+        dobj_w_b = w_o_b1 - w_o_b0
+
+        w0_c = 1.0 - drift_w
+        v_drift = w0_c * v0 + drift_w * v1
+        w_r_drift = w0_c * w_r_b0 + drift_w * w_r_b1
+        jd_drift = w0_c * jd0 + drift_w * jd1
+        ov_drift = w0_c * ov0 + drift_w * ov1
+        w_o_drift = w0_c * w_o_b0 + drift_w * w_o_b1
+
+        dp_h = mat_vec(R_h_inv, p1 - p0 - dt * v_drift)
+        dtheta_b = quat_to_axis_angle(quat_mul(quat_conj(q0), q1)) - dt * w_r_drift
+        dq = j1 - j0 - dt * jd_drift
+
+        dobj_p_h = mat_vec(R_h_inv, op1 - op0 - dt * ov_drift)
+        dobj_theta_b = quat_to_axis_angle(quat_mul(quat_conj(oq0), oq1)) - dt * w_o_drift
 
         delta = torch.cat(
-            [dp_h, dtheta, dq, dv_h, dw_h, dqd, dobj_p_h, dobj_theta, dobj_v_h, dobj_w_h],
+            [dp_h, dtheta_b, dq, dv_h, dw_b, dqd, dobj_p_h, dobj_theta_b, dobj_v_h, dobj_w_b],
             dim=-1,
         )
         return delta.reshape(*lead_shape, DELTA_DIM)
 
     @staticmethod
-    def apply_delta(s_flat: Tensor, delta: Tensor) -> Tensor:
-        """Integrate 82-D local state delta into next 84-D joint world state."""
+    def apply_delta(
+        s_flat: Tensor, delta: Tensor, dt: float = 0.02, drift_w: float = SUBSTEP_DRIFT_W
+    ) -> Tensor:
+        """4-substep trapezoidal semi-implicit integration (`0.375*v_0 + 0.625*v_1`) into next 84-D state."""
+        lead_shape = s_flat.shape[:-1]
+        sf = s_flat.reshape(-1, SDIM)
+        df = delta.reshape(-1, DELTA_DIM)
         (
             root_pos,
             root_quat,
@@ -490,35 +550,50 @@ class SugarHOITask:
             obj_quat,
             obj_v,
             obj_w,
-        ) = SugarHOITask.unpack_state(s_flat)
+        ) = SugarHOITask.unpack_state(sf)
 
         R_h = heading_rotmat(root_quat)
+        R_r0 = quat_to_rotmat(root_quat)
+        R_o0 = quat_to_rotmat(obj_quat)
 
-        dp_h = delta[..., 0:3]
-        dtheta = delta[..., 3:6]
-        dq = delta[..., 6:35]
-        dv_h = delta[..., 35:38]
-        dw_h = delta[..., 38:41]
-        dqd = delta[..., 41:70]
+        dp_h = df[:, 0:3]
+        dtheta_b = df[:, 3:6]
+        dq = df[:, 6:35]
+        dv_h = df[:, 35:38]
+        dw_b = df[:, 38:41]
+        dqd = df[:, 41:70]
 
-        dobj_p_h = delta[..., 70:73]
-        dobj_theta = delta[..., 73:76]
-        dobj_v_h = delta[..., 76:79]
-        dobj_w_h = delta[..., 79:82]
+        dobj_p_h = df[:, 70:73]
+        dobj_theta_b = df[:, 73:76]
+        dobj_v_h = df[:, 76:79]
+        dobj_w_b = df[:, 79:82]
 
-        next_root_pos = root_pos + mat_vec(R_h, dp_h)
-        next_root_quat = quat_normalize(quat_mul(root_quat, axis_angle_to_quat(dtheta)))
-        next_q = q + dq
         next_root_v = root_v + mat_vec(R_h, dv_h)
-        next_root_w = root_w + mat_vec(R_h, dw_h)
+        w_r_b0 = mat_t_vec(R_r0, root_w)
+        w_r_b1 = w_r_b0 + dw_b
+        next_root_w = mat_vec(R_r0, w_r_b1)
         next_qd = qd + dqd
 
-        next_obj_pos = obj_pos + mat_vec(R_h, dobj_p_h)
-        next_obj_quat = quat_normalize(quat_mul(obj_quat, axis_angle_to_quat(dobj_theta)))
         next_obj_v = obj_v + mat_vec(R_h, dobj_v_h)
-        next_obj_w = obj_w + mat_vec(R_h, dobj_w_h)
+        w_o_b0 = mat_t_vec(R_o0, obj_w)
+        w_o_b1 = w_o_b0 + dobj_w_b
+        next_obj_w = mat_vec(R_o0, w_o_b1)
 
-        return SugarHOITask.pack_state(
+        w0_c = 1.0 - drift_w
+        v_drift = w0_c * root_v + drift_w * next_root_v
+        w_r_drift = w0_c * w_r_b0 + drift_w * w_r_b1
+        qd_drift = w0_c * qd + drift_w * next_qd
+        ov_drift = w0_c * obj_v + drift_w * next_obj_v
+        w_o_drift = w0_c * w_o_b0 + drift_w * w_o_b1
+
+        next_root_pos = root_pos + dt * v_drift + mat_vec(R_h, dp_h)
+        next_root_quat = quat_normalize(quat_mul(root_quat, axis_angle_to_quat(dt * w_r_drift + dtheta_b)))
+        next_q = q + dt * qd_drift + dq
+
+        next_obj_pos = obj_pos + dt * ov_drift + mat_vec(R_h, dobj_p_h)
+        next_obj_quat = quat_normalize(quat_mul(obj_quat, axis_angle_to_quat(dt * w_o_drift + dobj_theta_b)))
+
+        out = SugarHOITask.pack_state(
             next_root_pos,
             next_root_quat,
             next_q,
@@ -530,6 +605,97 @@ class SugarHOITask:
             next_obj_v,
             next_obj_w,
         )
+        return out.reshape(*lead_shape, SDIM)
+
+    @staticmethod
+    def compute_state_error(s_pred: Tensor, s_true: Tensor) -> Tensor:
+        """Compute 82-D SE(2)-invariant local-frame state error `e(s_pred, s_true)`.
+
+        When evaluated as `compute_state_error(s_next, s_prev)` on real rollouts, this yields the
+        nominal per-step change vector whose per-dimension standard deviation `sigma_nom` normalizes
+        the dimensionless world-model state MSE loss.
+        """
+        lead_shape = s_true.shape[:-1]
+        sp = s_pred.reshape(-1, SDIM)
+        st = s_true.reshape(-1, SDIM)
+        (
+            p_hat, q_hat_rot, j_hat, v_hat, w_hat, jd_hat,
+            op_hat, oq_hat, ov_hat, ow_hat,
+        ) = SugarHOITask.unpack_state(sp)
+        (
+            p_gt, q_gt_rot, j_gt, v_gt, w_gt, jd_gt,
+            op_gt, oq_gt, ov_gt, ow_gt,
+        ) = SugarHOITask.unpack_state(st)
+
+        R_h_inv = heading_inv_rotmat(q_gt_rot)
+        R_r_gt = quat_to_rotmat(q_gt_rot)
+        R_o_gt = quat_to_rotmat(oq_gt)
+
+        err_p = mat_vec(R_h_inv, p_hat - p_gt)
+        err_rot = quat_to_axis_angle(quat_mul(quat_conj(q_gt_rot), q_hat_rot))
+        err_j = j_hat - j_gt
+        err_v = mat_vec(R_h_inv, v_hat - v_gt)
+        err_w = mat_t_vec(R_r_gt, w_hat - w_gt)
+        err_jd = jd_hat - jd_gt
+
+        err_op = mat_vec(R_h_inv, op_hat - op_gt)
+        err_orot = quat_to_axis_angle(quat_mul(quat_conj(oq_gt), oq_hat))
+        err_ov = mat_vec(R_h_inv, ov_hat - ov_gt)
+        err_ow = mat_t_vec(R_o_gt, ow_hat - ow_gt)
+
+        err = torch.cat(
+            [err_p, err_rot, err_j, err_v, err_w, err_jd, err_op, err_orot, err_ov, err_ow],
+            dim=-1,
+        )
+        return err.reshape(*lead_shape, DELTA_DIM)
+
+    @staticmethod
+    def world_model_normalized_state_loss(
+        s_pred: Tensor,
+        s_true: Tensor,
+        nom_std: Tensor,
+        mask: Tensor | None = None,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Dimensionless MSE state loss `mean((e(s_pred, s_true) / sigma_nom)^2)` with mask isolation."""
+        if mask is not None:
+            valid = (mask > 0.5).unsqueeze(-1)
+            s_pred_safe = torch.where(valid, s_pred, s_true.detach())
+        else:
+            s_pred_safe = s_pred
+
+        err = SugarHOITask.compute_state_error(s_pred_safe, s_true)
+        scale = nom_std.detach().clamp_min(1e-3).view(*([1] * (err.ndim - 1)), DELTA_DIM)
+        sq = (err / scale) ** 2
+
+        per_sample_rob = sq[..., :ROBOT_DELTA_DIM].mean(dim=-1)
+        per_sample_obj = sq[..., ROBOT_DELTA_DIM:].mean(dim=-1)
+        per_sample_all = sq.mean(dim=-1)
+
+        p_err = (s_pred_safe[..., 0:3] - s_true[..., 0:3]).detach().norm(dim=-1) * 1000.0
+        op_err = (s_pred_safe[..., 71:74] - s_true[..., 71:74]).detach().norm(dim=-1) * 1000.0
+
+        if mask is not None:
+            m_f = mask.to(dtype=sq.dtype)
+            denom = m_f.sum().clamp_min(1.0)
+            total = (per_sample_all * m_f).sum() / denom
+            loss_rob = (per_sample_rob.detach() * m_f).sum() / denom
+            loss_obj = (per_sample_obj.detach() * m_f).sum() / denom
+            pos_mm = (p_err * m_f).sum() / denom
+            obj_mm = (op_err * m_f).sum() / denom
+        else:
+            total = per_sample_all.mean()
+            loss_rob = per_sample_rob.detach().mean()
+            loss_obj = per_sample_obj.detach().mean()
+            pos_mm = p_err.mean()
+            obj_mm = op_err.mean()
+
+        metrics = {
+            "wm/loss_robot": loss_rob,
+            "wm/loss_obj": loss_obj,
+            "wm/pos_err_mm": pos_mm,
+            "wm/obj_err_mm": obj_mm,
+        }
+        return total, metrics
 
     @staticmethod
     def world_model_state_loss(
@@ -705,15 +871,69 @@ class SugarHOITask:
 
     @classmethod
     def _corrupt_proprio(
-        cls, ang_w: Tensor, q_rel: Tensor, qd_rel: Tensor, p_grav: Tensor
+        cls,
+        ang_w: Tensor,
+        q_rel: Tensor,
+        qd_rel: Tensor,
+        p_grav: Tensor,
+        grav_bias: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Apply IsaacLab `TrackerCfg` proprioception sensor noise once upon history push."""
+        """Apply IsaacLab `TrackerCfg` proprioception sensor noise (plus optional episodic IMU tilt bias)."""
+        if grav_bias is not None:
+            p_grav_noisy = cls._uniform_noise(p_grav + grav_bias, 0.06)
+        else:
+            p_grav_noisy = cls._uniform_noise(p_grav, 0.08)
         return (
             cls._uniform_noise(ang_w, 0.20),
             cls._uniform_noise(q_rel, 0.01),
             cls._uniform_noise(qd_rel, 0.50),
-            cls._uniform_noise(p_grav, 0.20),
+            p_grav_noisy,
         )
+
+    def estimate_box_pose_b_from_palms(self, fk_res: FKResult) -> tuple[Tensor, Tensor]:
+        """Zero-blindspot onboard fallback: estimate `(obj_pos_b, obj_ori_6d)` from bilateral palm FK when box is held close to chest."""
+        palm_off = self._palm_local_offset_from_wrist.unsqueeze(0)
+        R_wrists = fk_res.tracked_rotmat_w[:, [10, 13]]
+        palm_w = fk_res.tracked_pos_w[:, [10, 13]] + mat_vec(R_wrists, palm_off)
+        p_mid_w = 0.5 * (palm_w[:, 0] + palm_w[:, 1])
+        y_axis = palm_w[:, 0] - palm_w[:, 1]
+        y_axis = y_axis / y_axis.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        f_mid = 0.5 * (R_wrists[:, 0, :, 0] + R_wrists[:, 1, :, 0])
+        z_axis = torch.linalg.cross(f_mid, y_axis, dim=-1)
+        z_axis = z_axis / z_axis.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        x_axis = torch.linalg.cross(y_axis, z_axis, dim=-1)
+        R_box_est_w = torch.stack([x_axis, y_axis, z_axis], dim=-1)
+        p_box_est_w = p_mid_w + mat_vec(R_box_est_w, self._box_center_from_palm_mid.unsqueeze(0))
+        pos_b = mat_t_vec(fk_res.anchor_rotmat_w, p_box_est_w - fk_res.anchor_pos_w)
+        ori_6d = sugar_rot6d_from_mat(mat_t_mul(fk_res.anchor_rotmat_w, R_box_est_w))
+        return pos_b, ori_6d
+
+    def raw_camera_obj_9(
+        self,
+        s_flat: Tensor,
+        fk_res: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
+        cam_bias_9: Tensor | None = None,
+        add_jitter: bool = True,
+    ) -> Tensor:
+        """Compute 9-D `[obj_pos_b(3), obj_ori_6d(6)]` camera reading with optional extrinsic bias & frame jitter."""
+        if fk_res is None:
+            fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
+        obj_pos_w = s_flat[..., 71:74]
+        R_obj_w = (
+            obj_rotmat_w
+            if obj_rotmat_w is not None
+            else quat_to_rotmat(quat_normalize(s_flat[..., 74:78]))
+        )
+        pos_b = mat_t_vec(fk_res.anchor_rotmat_w, obj_pos_w - fk_res.anchor_pos_w)
+        ori_6d = sugar_rot6d_from_mat(mat_t_mul(fk_res.anchor_rotmat_w, R_obj_w))
+        if add_jitter:
+            pos_b = self._uniform_noise(pos_b, 0.015)
+            ori_6d = self._uniform_noise(ori_6d, 0.04)
+        obs_9 = torch.cat([pos_b, ori_6d], dim=-1)
+        if cam_bias_9 is not None:
+            obs_9 = obs_9 + cam_bias_9
+        return obs_9
 
     def single_step_proprio(
         self,
@@ -737,6 +957,7 @@ class SugarHOITask:
         last_action_seq: Tensor,
         xi: Tensor | None = None,
         add_noise: bool = False,
+        grav_bias: Tensor | None = None,
     ) -> TrackerHistoryState:
         """Build 5-frame `TrackerHistoryState` from state history `(B, 5, 84)` and actions `(B, 5, 29)`."""
         B, L, _ = s_seq.shape
@@ -750,7 +971,14 @@ class SugarHOITask:
             s_seq.reshape(B * L, SDIM), last_action_seq.reshape(B * L, 29), xi=xi_flat
         )
         if add_noise:
-            ang_w, q_rel, qd_rel, p_grav = self._corrupt_proprio(ang_w, q_rel, qd_rel, p_grav)
+            gb_flat = (
+                grav_bias.unsqueeze(1).expand(-1, L, -1).reshape(B * L, 3)
+                if grav_bias is not None
+                else None
+            )
+            ang_w, q_rel, qd_rel, p_grav = self._corrupt_proprio(
+                ang_w, q_rel, qd_rel, p_grav, grav_bias=gb_flat
+            )
         return TrackerHistoryState(
             base_ang_vel=ang_w.reshape(B, L, 3),
             joint_pos_rel=q_rel.reshape(B, L, 29),
@@ -768,13 +996,16 @@ class SugarHOITask:
         xi: Tensor | None = None,
         root_rotmat_w: Tensor | None = None,
         add_noise: bool = False,
+        grav_bias: Tensor | None = None,
     ) -> TrackerHistoryState:
         """Differentiably shift 5-step history left and append new state `s_next` + `action_taken`."""
         ang_w, q_rel, qd_rel, act_t, p_grav = self.single_step_proprio(
             s_next, action_taken, xi=xi, root_rotmat_w=root_rotmat_w
         )
         if add_noise:
-            ang_w, q_rel, qd_rel, p_grav = self._corrupt_proprio(ang_w, q_rel, qd_rel, p_grav)
+            ang_w, q_rel, qd_rel, p_grav = self._corrupt_proprio(
+                ang_w, q_rel, qd_rel, p_grav, grav_bias=grav_bias
+            )
         return TrackerHistoryState(
             base_ang_vel=torch.cat([hist.base_ang_vel[:, 1:], ang_w.unsqueeze(1)], dim=1),
             joint_pos_rel=torch.cat([hist.joint_pos_rel[:, 1:], q_rel.unsqueeze(1)], dim=1),
@@ -784,19 +1015,50 @@ class SugarHOITask:
             is_noisy=bool(add_noise or hist.is_noisy),
         )
 
-    def build_tracker_obs(
+    def corrupt_tracker_cmd(self, ref_cmd_36: Tensor, add_noise: bool = False) -> Tensor:
+        """Apply Tracker 36-D command observation noise (supports arbitrary `(..., 36)` batch shapes)."""
+        if not add_noise:
+            return ref_cmd_36
+        _u = self._uniform_noise
+        c_scale = self.cmd_noise_scale
+        return torch.cat(
+            [
+                _u(ref_cmd_36[..., 0:29], 0.01 * c_scale),
+                _u(ref_cmd_36[..., 29:32], 0.05 * c_scale),
+                _u(ref_cmd_36[..., 32:35], 0.10 * c_scale),
+                ref_cmd_36[..., 35:36],
+            ],
+            dim=-1,
+        )
+
+    def build_tracker_state_obs(
         self,
         s_flat: Tensor,
-        ref_cmd_36: Tensor,
         hist: TrackerHistoryState,
         fk_res: FKResult | None = None,
         add_noise: bool = False,
         obj_rotmat_w: Tensor | None = None,
+        override_obj_9: Tensor | None = None,
     ) -> Tensor:
-        """Construct 510-D `TrackerCfg` observation vector matching SUGAR Tracker & Inference."""
+        """Construct the 474-D state suffix `[proprio_hist(465) || obj_in_anchor(9)]` of `TrackerCfg`."""
+        B = s_flat.shape[0]
+        b_ang = hist.base_ang_vel.reshape(B, -1)
+        j_pos = hist.joint_pos_rel.reshape(B, -1)
+        j_vel = hist.joint_vel_rel.reshape(B, -1)
+        acts = hist.actions.reshape(B, -1)
+        p_grav = hist.project_gravity.reshape(B, -1)
+
+        if override_obj_9 is not None:
+            if add_noise and not hist.is_noisy:
+                _u = self._uniform_noise
+                b_ang = _u(b_ang, 0.20)
+                j_pos = _u(j_pos, 0.01)
+                j_vel = _u(j_vel, 0.50)
+                p_grav = _u(p_grav, 0.08)
+            return torch.cat([b_ang, j_pos, j_vel, acts, p_grav, override_obj_9], dim=-1)
+
         if fk_res is None:
             fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
-        B = s_flat.shape[0]
         obj_pos_w = s_flat[..., 71:74]
         R_obj_w = (
             obj_rotmat_w
@@ -807,34 +1069,39 @@ class SugarHOITask:
         cur_obj_pos_b = mat_t_vec(fk_res.anchor_rotmat_w, obj_pos_w - fk_res.anchor_pos_w)
         cur_obj_ori_b = sugar_rot6d_from_mat(mat_t_mul(fk_res.anchor_rotmat_w, R_obj_w))
 
-        cmd = ref_cmd_36
-        b_ang = hist.base_ang_vel.reshape(B, -1)
-        j_pos = hist.joint_pos_rel.reshape(B, -1)
-        j_vel = hist.joint_vel_rel.reshape(B, -1)
-        acts = hist.actions.reshape(B, -1)
-        p_grav = hist.project_gravity.reshape(B, -1)
-
         if add_noise:
             _u = self._uniform_noise
-            c_scale = self.cmd_noise_scale
-            cmd = torch.cat(
-                [
-                    _u(cmd[:, 0:29], 0.01 * c_scale),
-                    _u(cmd[:, 29:32], 0.05 * c_scale),
-                    _u(cmd[:, 32:35], 0.10 * c_scale),
-                    cmd[:, 35:36],
-                ],
-                dim=-1,
-            )
             if not hist.is_noisy:
                 b_ang = _u(b_ang, 0.20)
                 j_pos = _u(j_pos, 0.01)
                 j_vel = _u(j_vel, 0.50)
-                p_grav = _u(p_grav, 0.20)
-            cur_obj_pos_b = _u(cur_obj_pos_b, 0.05)
-            cur_obj_ori_b = _u(cur_obj_ori_b, 0.10)
+                p_grav = _u(p_grav, 0.08)
+            cur_obj_pos_b = _u(cur_obj_pos_b, 0.04)
+            cur_obj_ori_b = _u(cur_obj_ori_b, 0.08)
 
-        return torch.cat([cmd, b_ang, j_pos, j_vel, acts, p_grav, cur_obj_pos_b, cur_obj_ori_b], dim=-1)
+        return torch.cat([b_ang, j_pos, j_vel, acts, p_grav, cur_obj_pos_b, cur_obj_ori_b], dim=-1)
+
+    def build_tracker_obs(
+        self,
+        s_flat: Tensor,
+        ref_cmd_36: Tensor,
+        hist: TrackerHistoryState,
+        fk_res: FKResult | None = None,
+        add_noise: bool = False,
+        obj_rotmat_w: Tensor | None = None,
+        override_obj_9: Tensor | None = None,
+    ) -> Tensor:
+        """Construct 510-D `TrackerCfg` observation vector matching SUGAR Tracker & Inference."""
+        cmd = self.corrupt_tracker_cmd(ref_cmd_36, add_noise=add_noise)
+        state_474 = self.build_tracker_state_obs(
+            s_flat,
+            hist,
+            fk_res=fk_res,
+            add_noise=add_noise,
+            obj_rotmat_w=obj_rotmat_w,
+            override_obj_9=override_obj_9,
+        )
+        return torch.cat([cmd, state_474], dim=-1)
 
     # ------------------------------------------------------------------
     # 4. Differentiable SUGAR Rewards & Soft Terminations
@@ -1051,7 +1318,13 @@ class SugarHOITask:
             )
 
         # ---- E. Regularization rewards (action rate, joint limits, joint acc, PD torque) ----
-        r_act_rate = -0.18 * ((raw_action - prev_raw_action) ** 2).sum(dim=-1)
+        if imagination_shaping:
+            # PartyMimic `rate_ref`: only penalize setpoint changes BEYOND the reference joint velocity!
+            act_scale_safe = self.fk.action_scale.clamp_min(1e-4).unsqueeze(0)
+            ref_da = (ref_target.joint_vel * self.step_dt) / act_scale_safe
+            r_act_rate = -0.18 * (((raw_action - prev_raw_action) - ref_da) ** 2).sum(dim=-1)
+        else:
+            r_act_rate = -0.18 * ((raw_action - prev_raw_action) ** 2).sum(dim=-1)
 
         out_low = (self.fk.soft_joint_lower.unsqueeze(0) - q_next).clamp_min(0.0)
         out_high = (q_next - self.fk.soft_joint_upper.unsqueeze(0)).clamp_min(0.0)
@@ -1092,6 +1365,13 @@ class SugarHOITask:
             + r_jtorque
         )
         if imagination_shaping:
+            # Sim2Real actuator protection on G1 parallel `ankle_roll` & 5 N*m `4010` wrist pitch/yaw motors
+            act_scale_safe = self.fk.action_scale.clamp_min(1e-4).unsqueeze(0)
+            ref_da_sh = (ref_target.joint_vel * self.step_dt) / act_scale_safe
+            extra_tau_pen = -1.0e-5 * (self._extra_torque_weights * (tau_pd**2)).sum(dim=-1)
+            extra_rate_pen = -0.18 * (self._extra_rate_weights * (((raw_action - prev_raw_action) - ref_da_sh) ** 2)).sum(dim=-1)
+            unscaled_reward = unscaled_reward + extra_tau_pen + extra_rate_pen
+
             # Fine-grained ankle clearance Z tracking (indices [3, 6] = left/right ankle_roll_link)
             err_fz = ((body_pos_rel_w[:, [3, 6], 2] - fk_next.tracked_pos_w[:, [3, 6], 2]) ** 2).sum(dim=-1)
             unscaled_reward = unscaled_reward + 0.25 * torch.exp(-err_fz / (0.06**2))
@@ -1101,43 +1381,96 @@ class SugarHOITask:
                 w_ref_loc = mat_t_vec(ref_anc_rotmat, ref_target.body_ang_vel_w[:, self.anchor_idx])
                 err_sway_xy = ((w_anc_loc[:, :2] - w_ref_loc[:, :2]) ** 2).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.torso_sway_weight * err_sway_xy
+            if self.flat_feet_weight > 0.0:
+                # Match stance foot sole gravity projection (roll/pitch) against reference (preserves natural heel/toe gait)
+                R_ref_feet = (
+                    ref_target.body_rotmat_w[:, [3, 6]]
+                    if ref_target.body_rotmat_w is not None
+                    else quat_to_rotmat(ref_target.body_quat_w[:, [3, 6]])
+                )
+                g_foot_xy = fk_next.tracked_rotmat_w[:, [3, 6], 2, :2]
+                g_ref_foot_xy = R_ref_feet[:, :, 2, :2]
+                err_flat = ((g_foot_xy - g_ref_foot_xy) ** 2).sum(dim=-1)
+                pen_stance_flat = (err_flat * curr_feet_gnd.detach()).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.flat_feet_weight * pen_stance_flat
             if self.stand_still_weight > 0.0:
-                # Anti-tiptoe static stance constraint: active ONLY when both reference feet & joints are stationary
+                # Anti-tiptoe static stance constraint: active ONLY when reference feet & joints are stationary
+                # AND reference pelvis is upright (keeps low-crouch box placement free for small recovery steps)
                 ref_f_vxy = torch.sqrt(
                     (ref_target.body_lin_vel_w[:, [3, 6], :2] ** 2).sum(dim=-1) + 1e-8
                 ).max(dim=-1)[0]
                 ref_q_vel = torch.sqrt((ref_target.joint_vel ** 2).sum(dim=-1) + 1e-8)
+                ref_pel_z = ref_target.body_pos_w[:, 0, 2]
+                upright_gate = ((ref_pel_z - 0.58) / 0.08).clamp(0.0, 1.0)
                 still_gate = (
                     (1.0 - ((ref_f_vxy - 0.02) / 0.04).clamp(0.0, 1.0))
                     * (1.0 - ((ref_q_vel - 0.15) / 0.25).clamp(0.0, 1.0))
+                    * upright_gate
                 )
                 ankle_lift = (fk_next.contact_pos_w[:, 2:4, 2] - 0.036).clamp_min(0.0)
                 pen_lift = (1.0 - p_lf_gnd) + (1.0 - p_rf_gnd) + (ankle_lift * 20.0).pow(2).sum(dim=-1)
+                # Close the tilted toe-tip loophole (e.g. 8-deg tilt with p_gnd=1 & ankle_z=3.86cm)
+                pen_flat = 25.0 * (fk_next.tracked_rotmat_w[:, [3, 6], 2, :2] ** 2).sum(dim=(-1, -2))
                 pen_fvel = (fk_next.contact_lin_vel_w[:, 2:4] ** 2).sum(dim=(-1, -2))
                 pen_qd = 0.02 * (qd_next ** 2).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.stand_still_weight * still_gate * (
-                    1.2 * pen_lift + 1.5 * pen_fvel + pen_qd
+                    1.2 * pen_lift + pen_flat + 1.5 * pen_fvel + pen_qd
                 )
             if self.profile.hoi_mode == "hands":
-                # Focused inner rubber-palm position & orientation alignment in object frame
+                # PartyMimic pelvis-frame 5cm wrist kernel + 0.30rad orientation kernel (decouples leg/root errors from hands)
+                R_ref_pelvis = (
+                    ref_target.body_rotmat_w[:, 0]
+                    if ref_target.body_rotmat_w is not None
+                    else quat_to_rotmat(ref_target.body_quat_w[:, 0])
+                )
                 R_ref_wrists = (
                     ref_target.body_rotmat_w[:, [10, 13]]
                     if ref_target.body_rotmat_w is not None
                     else quat_to_rotmat(ref_target.body_quat_w[:, [10, 13]])
                 )
+                R_rob_pelvis = fk_next.tracked_rotmat_w[:, 0]
+                wp_rob_pel = mat_t_vec(
+                    R_rob_pelvis.unsqueeze(1),
+                    fk_next.tracked_pos_w[:, [10, 13]] - fk_next.tracked_pos_w[:, 0:1],
+                )
+                wp_ref_pel = mat_t_vec(
+                    R_ref_pelvis.unsqueeze(1),
+                    ref_target.body_pos_w[:, [10, 13]] - ref_target.body_pos_w[:, 0:1],
+                )
+                wR_rob_pel = mat_t_mul(R_rob_pelvis.unsqueeze(1), fk_next.tracked_rotmat_w[:, [10, 13]])
+                wR_ref_pel = mat_t_mul(R_ref_pelvis.unsqueeze(1), R_ref_wrists)
+                err_wrist_pel_p = ((wp_rob_pel - wp_ref_pel) ** 2).sum(dim=-1).mean(dim=-1)
+                err_wrist_pel_q = (rotmat_error_magnitude(wR_rob_pel, wR_ref_pel) ** 2).mean(dim=-1)
+                unscaled_reward = unscaled_reward + (
+                    0.30 * torch.exp(-err_wrist_pel_p / (0.05**2))
+                    + 0.15 * torch.exp(-err_wrist_pel_q / (0.30**2))
+                )
+
+                # Focused inner rubber-palm position, orientation & zero-slip locking in object frame during contact
                 palm_off = self._palm_local_offset_from_wrist.unsqueeze(0)
-                palm_w = fk_next.tracked_pos_w[:, [10, 13]] + mat_vec(fk_next.tracked_rotmat_w[:, [10, 13]], palm_off)
+                wrist_r_w = mat_vec(fk_next.tracked_rotmat_w[:, [10, 13]], palm_off)
+                palm_w = fk_next.tracked_pos_w[:, [10, 13]] + wrist_r_w
                 ref_palm_w = ref_target.body_pos_w[:, [10, 13]] + mat_vec(R_ref_wrists, palm_off)
                 palm_in_obj = mat_t_vec(R_obj_w.unsqueeze(1), palm_w - obj_pos_w.unsqueeze(1))
                 ref_palm_in_obj = mat_t_vec(R_ref_obj_w.unsqueeze(1), ref_palm_w - ref_target.obj_pos_w.unsqueeze(1))
                 err_palm_p = ((palm_in_obj - ref_palm_in_obj) ** 2).sum(dim=-1).mean(dim=-1)
                 err_palm_q = (rotmat_error_magnitude(o2b_R[:, [10, 13]], ref_o2b_R[:, [10, 13]]) ** 2).mean(dim=-1)
                 unscaled_reward = unscaled_reward + c_label * (
-                    0.55 * torch.exp(-err_palm_p / (0.07**2)) + 0.25 * torch.exp(-err_palm_q / (0.35**2))
+                    0.65 * torch.exp(-err_palm_p / (0.045**2)) + 0.25 * torch.exp(-err_palm_q / (0.32**2))
                 )
+                if self.palm_slip_weight > 0.0:
+                    # Penalize tangential palm-on-box slip velocity (especially vertical Z slip/re-grasping chatter!)
+                    v_palm_w = fk_next.tracked_lin_vel_w[:, [10, 13]] + torch.linalg.cross(
+                        fk_next.tracked_ang_vel_w[:, [10, 13]], wrist_r_w, dim=-1
+                    )
+                    v_box_pt_w = obj_v_w.unsqueeze(1) + torch.linalg.cross(
+                        obj_w_w.unsqueeze(1), palm_w - obj_pos_w.unsqueeze(1), dim=-1
+                    )
+                    v_slip_obj = mat_t_vec(R_obj_w.unsqueeze(1), v_palm_w - v_box_pt_w)
+                    slip_xz_sq = (v_slip_obj[..., 0] ** 2 + 1.5 * (v_slip_obj[..., 2] ** 2)).mean(dim=-1)
+                    unscaled_reward = unscaled_reward - self.palm_slip_weight * c_label * slip_xz_sq
                 if self.obj_level_weight > 0.0:
-                    # Sharp box orientation alignment (std=0.12 rad ~ 6.9 deg) + tight palm lock (3.5 cm)
-                    # + direct up-axis tilt penalty to prevent lift nose-dive and pre-touchdown pitch slant
+                    # Sharp box level-orientation alignment & tight palm clamp to prevent lift tilt / slanted placement
                     z_tilt_err = ((R_obj_w[:, :, 2] - R_ref_obj_w[:, :, 2]) ** 2).sum(dim=-1)
                     unscaled_reward = unscaled_reward + c_label * self.obj_level_weight * (
                         0.65 * torch.exp(-err_oq / (0.12**2))
@@ -1145,8 +1478,7 @@ class SugarHOITask:
                         - 1.5 * z_tilt_err
                     )
                 if self.soft_place_weight > 0.0:
-                    # Sharp vertical speed tracking (std=0.15 m/s) + quadratic anti-drop-slam penalty
-                    # whenever box slips downward faster than reference during lowering
+                    # Soft vertical speed tracking & quadratic anti-drop-slam penalty during lowering
                     dvz = obj_v_w[:, 2] - ref_target.obj_lin_vel_w[:, 2]
                     excess_drop = (ref_target.obj_lin_vel_w[:, 2] - obj_v_w[:, 2]).clamp_min(0.0)
                     lowering_gate = (ref_target.obj_lin_vel_w[:, 2] < -0.05).float()
@@ -1202,3 +1534,69 @@ class SugarHOITask:
             "curr_feet_gnd": curr_feet_gnd,
         }
         return step_reward, p_term, info
+
+    def compute_termination_features(
+        self,
+        s_next: Tensor,
+        ref_cur: RefFrame,
+        fk_next: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
+    ) -> Tensor:
+        """Compute 9-D analytical geometric termination features for `JointWorldModel.term_head`.
+
+        Layout: `[d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]`,
+        matching all 5 criteria in SUGAR's `BaseTerminationsCfg`.
+        """
+        if fk_next is None:
+            fk_next = self.run_fk(s_next, with_quat=False, with_anchor_quat=False)
+        obj_pos_w = s_next[:, 71:74]
+        R_obj_w = (
+            obj_rotmat_w
+            if obj_rotmat_w is not None
+            else quat_to_rotmat(quat_normalize(s_next[:, 74:78]))
+        )
+
+        ref_anc_pos = ref_cur.body_pos_w[:, self.anchor_idx]
+        ref_anc_quat = ref_cur.body_quat_w[:, self.anchor_idx]
+        R_ref_obj_w = (
+            ref_cur.obj_rotmat_w
+            if ref_cur.obj_rotmat_w is not None
+            else quat_to_rotmat(ref_cur.obj_quat_w)
+        )
+        body_pos_rel_w, _ = self._compute_relative_ref_bodies_mat(fk_next, ref_cur)
+
+        d_anc_pos = torch.sqrt(((ref_anc_pos - fk_next.anchor_pos_w) ** 2).sum(dim=-1, keepdim=True) + 1e-10)
+        if ref_cur.anc_pg_z_ref is not None:
+            pg_ref_z = ref_cur.anc_pg_z_ref
+        else:
+            q_anc_n = quat_normalize(ref_anc_quat)
+            pg_ref_z = 2.0 * (q_anc_n[:, 1] ** 2 + q_anc_n[:, 2] ** 2) - 1.0
+        pg_rob_z = -fk_next.anchor_rotmat_w[:, 2, 2]
+        d_anc_ori = torch.sqrt((pg_ref_z - pg_rob_z) ** 2 + 1e-10).unsqueeze(-1)
+
+        ee_err = torch.sqrt(
+            ((body_pos_rel_w[:, self.ee_indices] - fk_next.tracked_pos_w[:, self.ee_indices]) ** 2).sum(dim=-1)
+            + 1e-10
+        )  # (B, 4)
+
+        d_obj_pos = torch.sqrt(((ref_cur.obj_pos_w - obj_pos_w) ** 2).sum(dim=-1, keepdim=True) + 1e-10)
+        d_obj_ori = rotmat_error_magnitude(R_ref_obj_w, R_obj_w).unsqueeze(-1)
+        ref_anc_z = ref_anc_pos[:, 2:3]
+
+        return torch.cat([d_anc_pos, d_anc_ori, ee_err, d_obj_pos, d_obj_ori, ref_anc_z], dim=-1)
+
+    def compute_hard_termination(
+        self,
+        s_next: Tensor,
+        ref_cur: RefFrame,
+        fk_next: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
+    ) -> Tensor:
+        """Exact boolean reproduction of SUGAR's 5 `BaseTerminationsCfg` failure checks."""
+        tf = self.compute_termination_features(s_next, ref_cur, fk_next=fk_next, obj_rotmat_w=obj_rotmat_w)
+        bad_anc_pos = tf[:, 0] > 0.30
+        bad_anc_ori = tf[:, 1] > 0.80
+        bad_ee = (tf[:, 2:6] > 0.30).any(dim=-1)
+        bad_obj_pos = tf[:, 6] > 0.30
+        bad_obj_ori = tf[:, 7] > 0.80
+        return bad_anc_pos | bad_anc_ori | bad_ee | bad_obj_pos | bad_obj_ori

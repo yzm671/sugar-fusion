@@ -26,6 +26,7 @@ _FUSION_ROOT = Path(__file__).resolve().parents[2]
 if str(_FUSION_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUSION_ROOT))
 
+from scripts.sim2sim.carry_stage_metrics import CarryStageTracker, summarize_stage_failures  # noqa: E402
 from scripts.sim2sim.policy_runner import MuJoCoSim2SimRunner, load_single_motion_clip  # noqa: E402
 
 
@@ -33,6 +34,7 @@ DEFAULT_SEEDS: list[int] = [0, 1, 2, 3, 4]
 DEFAULT_OBLIQUE_ANGLES_DEG: list[int] = [0, 15, 30, 45, 90, 135]
 DEFAULT_OBLIQUE_DIST_M: float = 1.15
 DEFAULT_OBLIQUE_TARGET_POS: tuple[float, float, float] = (1.85, 0.0, 0.17)
+# Deep squats for 28cm boxes reach pelvis_z ~ 0.42-0.44m cleanly; 0.35m isolates genuine falls
 FALL_PELVIS_Z_THRESH: float = 0.35
 
 
@@ -178,6 +180,20 @@ def _run_single_autonomous_episode(
     post_qvels: list[float] = []
     qvels_tail: list[float] = []
 
+    if runner.target_mocap_id >= 0:
+        goal_xyz = np.asarray(runner.mj_data.mocap_pos[runner.target_mocap_id], dtype=np.float64)
+    elif custom_target_pos is not None:
+        goal_xyz = np.asarray(custom_target_pos, dtype=np.float64)
+    else:
+        goal_xyz = np.array([DEFAULT_OBLIQUE_TARGET_POS[0], DEFAULT_OBLIQUE_TARGET_POS[1], runner.rest_obj_z], dtype=np.float64)
+    stage_trk = CarryStageTracker(
+        rest_obj_z=runner.rest_obj_z,
+        goal_xy=goal_xyz[:2],
+        goal_z=float(goal_xyz[2]),
+        fall_pelvis_z=FALL_PELVIS_Z_THRESH,
+    )
+    o_adr, ov_adr = runner.obj_qpos_adr, runner.obj_dof_adr
+
     info: dict[str, float] = {}
     fell = False
     for s in range(max_steps):
@@ -185,6 +201,13 @@ def _run_single_autonomous_episode(
         was_escapes = runner.deadlock_escapes
         info = runner.step()
         min_pz = min(min_pz, info["pelvis_z"])
+        stage_trk.update(
+            pelvis_z=info["pelvis_z"],
+            pelvis_tilt_deg=info["pelvis_tilt_deg"],
+            obj_pos=runner.mj_data.qpos[o_adr : o_adr + 3],
+            obj_quat_wxyz=runner.mj_data.qpos[o_adr + 3 : o_adr + 7],
+            obj_lin_vel=runner.mj_data.qvel[ov_adr : ov_adr + 3],
+        )
         if info["pelvis_z"] < FALL_PELVIS_Z_THRESH:
             fell = True
             break
@@ -213,10 +236,14 @@ def _run_single_autonomous_episode(
         pre_latch_err = float(info.get("goal_dist_xy_m", float("nan")))
 
     post_qvel_med = _nanmedian(post_qvels) if post_qvels else float("nan")
-    deadlocked = (not fell) and (not runner.has_lifted_box) and (runner.deadlock_escapes > 0 or _nanmedian(qvels_tail) < 0.35)
+    stage_info = stage_trk.finalize()
+    end_upright_ok = bool(stage_info["end_upright_ok"])
+    no_fall = (not fell) and end_upright_ok
+    deadlocked = no_fall and (not runner.has_lifted_box) and (runner.deadlock_escapes > 0 or _nanmedian(qvels_tail) < 0.35)
 
     return {
         "fell": fell,
+        "no_fall": no_fall,
         "min_pelvis_z": min_pz,
         "has_lifted_box": bool(runner.has_lifted_box),
         "has_settled": bool(runner.first_settle_step >= 0),
@@ -229,18 +256,21 @@ def _run_single_autonomous_episode(
         "final_xy_err_m": float(info.get("goal_dist_xy_m", float("nan"))),
         "post_qvel_med_rads": post_qvel_med,
         "carry_pitch_rms_rads": float(np.sqrt(np.mean(np.square(carry_pitch_rates)))) if carry_pitch_rates else float("nan"),
+        **stage_info,
     }
 
 
-def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, float]:
+def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     n = max(1, len(episodes))
-    non_fall = [e for e in episodes if not e["fell"]]
+    non_fall = [e for e in episodes if bool(e.get("no_fall", not e["fell"]))]
     b_jump = _nanmean([e["boundary_jump_mean_rad"] for e in non_fall])
     i_jump = _nanmean([e["inner_jump_mean_rad"] for e in non_fall])
     ratio = (b_jump / i_jump) if (np.isfinite(b_jump) and np.isfinite(i_jump) and i_jump > 1e-6) else float("nan")
+    stage_summary = summarize_stage_failures(episodes)
     return {
         "n_runs": float(len(episodes)),
         "no_fall_rate": len(non_fall) / float(n),
+        "full_success_rate": float(stage_summary["stage_release_pass_rate"]),
         "lift_rate": sum(int(e["has_lifted_box"]) for e in episodes) / float(n),
         "settle_rate": sum(int(e.get("has_settled", False)) for e in episodes) / float(n),
         "latch_rate": sum(int(e["is_latched"]) for e in episodes) / float(n),
@@ -251,6 +281,7 @@ def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, float]:
         "p3_post_qvel_med_rads": _nanmedian([e["post_qvel_med_rads"] for e in non_fall]),
         "p3_deadlock_rate": sum(int(e["deadlocked"]) for e in episodes) / float(n),
         "p5_carry_pitch_rms_rads": _nanmedian([e["carry_pitch_rms_rads"] for e in non_fall]),
+        **stage_summary,
     }
 
 
@@ -278,8 +309,8 @@ def run_clips_benchmark(
     rows: list[dict[str, Any]] = []
     for idx in indices:
         runner.clip = load_single_motion_clip(motion_folder, motion_index=idx, device=runner.device)
-        ep_max_steps = max(max_steps, int(runner.clip.length) + 80)
         for seed in seeds:
+            ep_max_steps = max(max_steps, int(runner.clip.length) + 80) if runner.clip is not None else max_steps
             ep = _run_single_autonomous_episode(runner, max_steps=ep_max_steps, seed=seed)
             ep["clip_index"] = idx
             ep["clip_name"] = runner.clip.clip_name
@@ -367,6 +398,13 @@ def main() -> None:
     ap.add_argument("--n_clips", type=int, default=10)
     ap.add_argument("--max_steps", type=int, default=600)
     ap.add_argument("--oblique_dist", type=float, default=DEFAULT_OBLIQUE_DIST_M)
+    ap.add_argument("--action_delay_steps", type=int, default=0, help="Simulated control delay in 50Hz steps (e.g. 1 = 20ms).")
+    ap.add_argument("--action_ema_alpha", type=float, default=1.0, help="Deployment EMA smoothing factor in (0, 1] (1.0 disables).")
+    ap.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target across 500Hz substeps.")
+    ap.add_argument("--obj_mass_kg", type=float, default=None, help="Optional object mass override (kg) for stress testing (e.g. 0.3 or 1.2).")
+    ap.add_argument("--obj_pos_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (m) on observed `obj_pos_b`.")
+    ap.add_argument("--obj_ori_noise_deg", type=float, default=0.0, help="Optional Gaussian angle noise std (deg) on observed `obj_ori_b`.")
+    ap.add_argument("--imu_ang_vel_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (rad/s) on observed IMU angular velocity.")
     ap.add_argument("--quick", action="store_true", help="Fast smoke subset (4 clips x 2 seeds, 3 angles).")
     ap.add_argument("--compare_isaac_json", type=str, default=None, help="Optional Isaac replay JSON for Sim-to-Sim gap check.")
     ap.add_argument("--out_json", type=str, default=None, help="Optional path to save JSON benchmark report.")
@@ -420,6 +458,13 @@ def main() -> None:
                 "crossfade_steps": 4,
                 "enable_settle_latch": True,
                 "enable_deadlock_escape": True,
+                "action_delay_steps": args.action_delay_steps,
+                "action_ema_alpha": args.action_ema_alpha,
+                "substep_interp": args.substep_interp,
+                "obj_mass_kg": args.obj_mass_kg,
+                "obj_pos_noise_std": args.obj_pos_noise_std,
+                "obj_ori_noise_deg": args.obj_ori_noise_deg,
+                "imu_ang_vel_noise_std": args.imu_ang_vel_noise_std,
             },
         )
         report["clips"] = res
@@ -440,6 +485,13 @@ def main() -> None:
                 "crossfade_steps": 4,
                 "enable_settle_latch": True,
                 "enable_deadlock_escape": True,
+                "action_delay_steps": args.action_delay_steps,
+                "action_ema_alpha": args.action_ema_alpha,
+                "substep_interp": args.substep_interp,
+                "obj_mass_kg": args.obj_mass_kg,
+                "obj_pos_noise_std": args.obj_pos_noise_std,
+                "obj_ori_noise_deg": args.obj_ori_noise_deg,
+                "imu_ang_vel_noise_std": args.imu_ang_vel_noise_std,
             },
         )
         report["oblique"] = res_ob

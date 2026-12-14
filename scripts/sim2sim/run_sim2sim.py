@@ -66,9 +66,23 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--cmd_lag_steps", type=int, default=5, help="Autoregressive `last_command` lag in 50Hz steps (default: 5 = 10Hz stride).")
     p.add_argument("--crossfade_steps", type=int, default=4, help="Short-window cross-fade steps on block boundaries (default: 4; 0 disables).")
     p.add_argument("--init_cmd_mode", type=str, choices=["auto", "walk_guide", "zero_stand"], default="auto", help="Autonomous nominal-stand start `last_command` init mode.")
+    p.add_argument("--start_blend_steps", type=int, default=10, help="Linearly blend initial walk_guide command from static stand over N steps (default: 10 = 0.2s; 0 disables).")
+    p.add_argument("--settle_latch_xy_thresh", type=float, default=0.55, help="Post-place steady-state latch XY distance threshold in meters (default: 0.55).")
     p.add_argument("--no_settle_latch", action="store_true", help="Disable Phase I steady-state placement latch.")
     p.add_argument("--no_deadlock_escape", action="store_true", help="Disable Phase I pre-pickup deadlock escape.")
     p.add_argument("--canonicalize_box_c4", action="store_true", help="Optional static initial C4 box yaw canonicalization (default: off).")
+    p.add_argument("--action_delay_steps", type=int, default=0, help="Optional simulated control delay in 50Hz steps (e.g. 1 = 20ms; default: 0).")
+    p.add_argument("--cam_delay_steps", type=int, default=0, help="Optional simulated camera pose delay in 50Hz steps (e.g. 2 = 40ms; default: 0).")
+    p.add_argument("--cam_zoh_period", type=int, default=1, help="Optional camera Zero-Order-Hold period in 50Hz steps (e.g. 2 = 25Hz; default: 1).")
+    p.add_argument("--gen_async_delay_steps", type=int, default=0, help="Optional simulated async Generator inference delay in 50Hz steps (e.g. 3 = 60ms; default: 0).")
+    p.add_argument("--onboard_depth_sim", action="store_true", help="Stage-0 full onboard sensor simulation: render virtual D435i depth + pure-depth geometry + blind-zone palm FK + 10Hz LIO ZOH.")
+    p.add_argument("--lio_zoh_period", type=int, default=5, help="Simulated FAST-LIO2 odometry ZOH period in 50Hz steps when `--onboard_depth_sim` is active (default: 5 = 10Hz).")
+    p.add_argument("--action_ema_alpha", type=float, default=1.0, help="Optional deployment EMA smoothing factor in (0, 1] (1.0 disables).")
+    p.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target `q_target` across 500Hz physics substeps.")
+    p.add_argument("--obj_mass_kg", type=float, default=None, help="Optional object mass override (kg) for stress testing (e.g. 0.3 or 1.2).")
+    p.add_argument("--obj_pos_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (m) on observed `obj_pos_b`.")
+    p.add_argument("--obj_ori_noise_deg", type=float, default=0.0, help="Optional Gaussian angle noise std (deg) on observed `obj_ori_b`.")
+    p.add_argument("--imu_ang_vel_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (rad/s) on observed IMU angular velocity.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="PyTorch inference device.")
 
     p.add_argument("--steps", type=int, default=None, help="Max 50Hz control steps to run (default: unlimited in viewer, 500 in headless/video).")
@@ -101,10 +115,24 @@ def main() -> None:
         device=args.device,
         cmd_lag_steps=args.cmd_lag_steps,
         init_cmd_mode=args.init_cmd_mode,
+        start_blend_steps=args.start_blend_steps,
         crossfade_steps=args.crossfade_steps,
         enable_settle_latch=not args.no_settle_latch,
+        settle_latch_xy_thresh=args.settle_latch_xy_thresh,
         enable_deadlock_escape=not args.no_deadlock_escape,
         canonicalize_box_c4=args.canonicalize_box_c4,
+        action_delay_steps=args.action_delay_steps,
+        cam_delay_steps=args.cam_delay_steps,
+        cam_zoh_period=args.cam_zoh_period,
+        gen_async_delay_steps=args.gen_async_delay_steps,
+        onboard_depth_sim=args.onboard_depth_sim,
+        lio_zoh_period=args.lio_zoh_period,
+        action_ema_alpha=args.action_ema_alpha,
+        substep_interp=args.substep_interp,
+        obj_mass_kg=args.obj_mass_kg,
+        obj_pos_noise_std=args.obj_pos_noise_std,
+        obj_ori_noise_deg=args.obj_ori_noise_deg,
+        imu_ang_vel_noise_std=args.imu_ang_vel_noise_std,
         seed=args.seed,
     )
 
@@ -261,6 +289,7 @@ def main() -> None:
             mp4_writer.close()
         if offscreen_renderer is not None:
             offscreen_renderer.close()
+        runner.close()
 
     total_elapsed = max(1e-6, (time.perf_counter() - t_wall_start) - paused_accum_s)
     if total_steps > 0:

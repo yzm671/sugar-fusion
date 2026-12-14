@@ -131,6 +131,34 @@ def collect_npz_files(input_dir: str) -> list[str]:
     return files
 
 
+def check_terminal_robot_upright(data: Any) -> tuple[bool, str]:
+    """Verify the robot finishes a terminal rollout window upright and stable (not crouched or falling)."""
+    pg_z_seq = np.asarray(data["project_gravity"], dtype=np.float64)[:, 2]
+    pg_z = float(pg_z_seq[-1])
+    if pg_z >= -0.90:
+        return False, f"robot_tilted(pg_z={pg_z:.3f})"
+    w_pg = min(10, pg_z_seq.size)
+    if w_pg >= 2:
+        tail_max_pg_z = float(np.max(pg_z_seq[-w_pg:]))
+        if tail_max_pg_z >= -0.86:
+            return False, f"robot_unstable_tail(max_pg_z={tail_max_pg_z:.3f})"
+
+    if "root_pos_w" in data:
+        rz = np.asarray(data["root_pos_w"], dtype=np.float64)[:, 2]
+        if float(rz[-1]) < 0.58:
+            return False, f"robot_not_upright(end_z={float(rz[-1]):.3f})"
+        w_rz = min(10, rz.size)
+        if float(np.min(rz[-w_rz:])) < 0.52:
+            return False, f"robot_crouched_tail(min_z={float(np.min(rz[-w_rz:])):.3f})"
+
+    if "root_lin_vel_w" in data:
+        end_vz = float(np.asarray(data["root_lin_vel_w"], dtype=np.float64)[-1, 2])
+        if end_vz < -0.35:
+            return False, f"robot_falling_end(vz={end_vz:.3f})"
+
+    return True, "ok"
+
+
 def check_terminal_physics_gate(data: Any) -> tuple[bool, str]:
     """Physics-only completion gate for terminal rollout windows (`rollout_end >= max_t - 1`)."""
     has_anchor_goal = all(k in data for k in ("anchor_pos_w", "anchor_quat_w", "target_obj_pos_b"))
@@ -167,11 +195,7 @@ def check_terminal_physics_gate(data: Any) -> tuple[bool, str]:
     if hands_c:
         return False, "hands_still_in_contact"
 
-    pg_z = float(data["project_gravity"][-1, 2])
-    if pg_z >= -0.90:
-        return False, f"robot_tilted(pg_z={pg_z:.3f})"
-
-    return True, "ok"
+    return check_terminal_robot_upright(data)
 
 
 def process_data_to_dict(
@@ -181,6 +205,7 @@ def process_data_to_dict(
     prepend_stand_start: bool = False,
     q_stand_bfs: np.ndarray | None = None,
     fk_stand: FastTreeKinematics | None = None,
+    upright_filter: bool = True,
 ) -> tuple[dict[str, np.ndarray] | None, bool, bool, str]:
     """Convert one 50 Hz rollout `.npz` to 10 Hz `sugar_il` episode dict."""
     with np.load(npz_path, allow_pickle=True) as data:
@@ -191,10 +216,15 @@ def process_data_to_dict(
         original_max_timestep = int(data["original_max_timestep"])
         is_terminal = rollout_end >= (original_max_timestep - 1)
 
-        if hindsight_relabel and is_terminal:
-            ok_phys, gate_reason = check_terminal_physics_gate(data)
-            if not ok_phys:
-                return None, False, False, gate_reason
+        if is_terminal:
+            if hindsight_relabel:
+                ok_phys, gate_reason = check_terminal_physics_gate(data)
+                if not ok_phys:
+                    return None, False, False, gate_reason
+            elif upright_filter:
+                ok_up, up_reason = check_terminal_robot_upright(data)
+                if not ok_up:
+                    return None, False, False, up_reason
 
         action_full = np.concatenate(
             [
@@ -367,8 +397,14 @@ def export_union_normalizer(
     combined_by_key: dict[str, np.ndarray],
     base_ckpt_path: str | Path,
     out_normalizer_path: str | Path,
+    quantile_clip: float = 1.0,
 ) -> Any:
-    """Build & save a `LinearNormalizer` whose `[min, max]` is the union of base ckpt & new dataset."""
+    """Build & save a `LinearNormalizer` whose `[min, max]` is the union of base ckpt & new dataset.
+
+    When `0.5 < quantile_clip < 1.0` (e.g. `0.999`), new-dataset extremes are computed via
+    `[1 - q, q]` quantiles before taking the union with the base checkpoint so single outlier spikes
+    (such as transient yaw-rate bursts) do not blow up normalization scales.
+    """
     import dill
     from sugar_il.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
 
@@ -393,11 +429,21 @@ def export_union_normalizer(
     union_norm = LinearNormalizer()
     output_min, output_max, range_eps = -1.0, 1.0, 1e-4
 
-    print("\n[Normalizer Union Protection] Comparing base ckpt vs new dataset ranges:")
+    use_q = 0.5 < float(quantile_clip) < 1.0
+    q_hi = float(quantile_clip)
+    q_lo = 1.0 - q_hi
+    tag = f"quantile=[{q_lo:.4g}, {q_hi:.4g}]" if use_q else "exact min/max"
+    print(f"\n[Normalizer Union Protection] Comparing base ckpt vs new dataset ranges ({tag}):")
     for field, arr in combined_by_key.items():
-        t_arr = torch.from_numpy(arr.reshape(-1, arr.shape[-1])).float()
-        new_min = t_arr.min(dim=0).values
-        new_max = t_arr.max(dim=0).values
+        arr_2d = np.asarray(arr, dtype=np.float32).reshape(-1, arr.shape[-1])
+        t_arr = torch.from_numpy(arr_2d)
+        if use_q and arr_2d.shape[0] >= 16:
+            qs = np.quantile(arr_2d, [q_lo, q_hi], axis=0).astype(np.float32)
+            new_min = torch.from_numpy(qs[0])
+            new_max = torch.from_numpy(qs[1])
+        else:
+            new_min = t_arr.min(dim=0).values
+            new_max = t_arr.max(dim=0).values
         new_mean = t_arr.mean(dim=0)
         new_std = t_arr.std(dim=0)
 
@@ -484,7 +530,18 @@ def main() -> None:
     parser.add_argument("--prepend_stand_start", action="store_true", help="M2.1: Prepend 3 static-stand ramp frames on t=0 windows.")
     parser.add_argument("--base_generator_ckpt", type=str, default=None, help="M2.2: Base generator.ckpt for union normalizer.")
     parser.add_argument("--export_union_normalizer", type=str, default=None, help="M2.2: Output path for union normalizer.pkl.")
+    parser.add_argument(
+        "--normalizer_quantile",
+        type=float,
+        default=1.0,
+        help="Optional quantile clip in (0.5, 1.0) (e.g. 0.999) on new-dataset bounds before union normalizer (1.0 = exact min/max).",
+    )
     parser.add_argument("--rl_dataset_dir", type=str, default=None, help="Optional Stage 2 `rl_dataset` dir to map re-indexed `motion_id` back to root motion ID.")
+    parser.add_argument(
+        "--no_upright_filter",
+        action="store_true",
+        help="Disable default terminal upright stand-up filtering when `--hindsight_relabel` is not set.",
+    )
     args = parser.parse_args()
 
     npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
@@ -542,6 +599,7 @@ def main() -> None:
             prepend_stand_start=args.prepend_stand_start,
             q_stand_bfs=q_stand_bfs,
             fk_stand=fk_stand,
+            upright_filter=not args.no_upright_filter,
         )
         if e_data is None:
             rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
@@ -574,6 +632,7 @@ def main() -> None:
             combined_by_key=combined_by_key,
             base_ckpt_path=args.base_generator_ckpt,
             out_normalizer_path=args.export_union_normalizer,
+            quantile_clip=float(args.normalizer_quantile),
         )
 
     import zarr

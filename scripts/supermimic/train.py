@@ -77,8 +77,77 @@ parser.add_argument("--policy_updates", type=int, default=8, help="Policy BPTT u
 parser.add_argument("--wm_batch_size", type=int, default=2048, help="Minibatch size for world-model updates.")
 parser.add_argument("--policy_batch_size", type=int, default=2048, help="Batch size of 32-step imagination rollouts.")
 parser.add_argument("--replay_capacity", type=int, default=256, help="Ring replay buffer steps per environment.")
-parser.add_argument("--wm_hidden", type=str, default="1024,1024,1024", help="World model hidden widths.")
-parser.add_argument("--policy_hidden", type=str, default="512,256,128", help="Policy hidden widths.")
+parser.add_argument(
+    "--policy_arch",
+    type=str,
+    default="enc_dec",
+    choices=["enc_dec", "mlp"],
+    help="Actor architecture: 'enc_dec' (paper dual-stream 2048..256 + 32D latent) or 'mlp' (legacy v2).",
+)
+parser.add_argument("--actor_latent_dim", type=int, default=32, help="MotionEncoder tanh latent dimension.")
+parser.add_argument(
+    "--wm_hidden",
+    type=str,
+    default="1024,1024,1024",
+    help="World model hidden widths (PartyMimic 1024x3 with 0.625 4-substep trapezoidal integration).",
+)
+parser.add_argument(
+    "--policy_hidden",
+    type=str,
+    default="2048,1024,512,256",
+    help="Policy hidden widths (applied to MotionEncoder & Decoder when --policy_arch=enc_dec).",
+)
+parser.add_argument(
+    "--optimizer",
+    type=str,
+    default="muon",
+    choices=["muon", "adamw"],
+    help="Optimizer for WM & Policy ('muon': Newton-Schulz on internal 2D weights + AdamW; or pure 'adamw').",
+)
+parser.add_argument("--muon_wd", type=float, default=0.10, help="Decoupled weight decay for Muon 2D matrices.")
+parser.add_argument(
+    "--policy_ema_decay",
+    type=float,
+    default=0.995,
+    help="Polyak EMA decay for deterministic eval/rollout/exported policy weights (<=0 disables EMA).",
+)
+parser.add_argument(
+    "--term_mode",
+    type=str,
+    default="hybrid",
+    choices=["hybrid", "learned", "analytic"],
+    help="Imagination termination probability mode ('hybrid' = max(learned term_head, analytic OOD envelope)).",
+)
+parser.add_argument(
+    "--wm_loss_guard",
+    type=float,
+    default=5.0,
+    help="Skip single WM step when total loss exceeds guard * running_ema (<=0 disables spike guard).",
+)
+parser.add_argument(
+    "--critic_loss_guard",
+    type=float,
+    default=5.0,
+    help="Skip single Critic minibatch step when loss exceeds guard * running_ema (<=0 disables spike guard).",
+)
+parser.add_argument(
+    "--imag_microbatches",
+    type=int,
+    default=1,
+    help="Split --policy_batch_size into M gradient-accumulated imagination microbatches to save VRAM.",
+)
+parser.add_argument(
+    "--freeze_wm_norm_iters",
+    type=int,
+    default=1000,
+    help="Freeze World Model running normalizers after N iterations (<=0 keeps updating).",
+)
+parser.add_argument(
+    "--no_init_wm_from_teacher",
+    action="store_true",
+    default=False,
+    help="Disable Stage 1 -> Stage 3 JointWorldModel warm-start from --teacher_ckpt.",
+)
 parser.add_argument("--wm_lr", type=float, default=1e-3, help="World model learning rate.")
 parser.add_argument("--policy_lr", type=float, default=3e-4, help="Policy BPTT learning rate.")
 parser.add_argument("--critic_lr", type=float, default=5e-4, help="Critic learning rate.")
@@ -107,22 +176,46 @@ parser.add_argument(
     help="Static stance anti-tiptoe foot-grounding penalty weight when reference motion is stationary (e.g. 0.8).",
 )
 parser.add_argument(
+    "--stand_still_ratio",
+    type=float,
+    default=0.0,
+    help="Fraction of synthetic zero-velocity upright standing clips appended in-memory during training (e.g. 0.18).",
+)
+parser.add_argument(
+    "--flat_feet_weight",
+    type=float,
+    default=0.0,
+    help="Stance foot sole roll/pitch alignment penalty weight against reference during BPTT (e.g. 12.0).",
+)
+parser.add_argument(
     "--obj_level_weight",
     type=float,
     default=0.0,
-    help="Sharp box level-orientation & tight palm-clamp weight during contact (e.g. 1.2 for Stage 8E).",
+    help="Sharp box level-orientation & tight palm-clamp weight during contact (e.g. 1.2).",
 )
 parser.add_argument(
     "--soft_place_weight",
     type=float,
     default=0.0,
-    help="Soft vertical landing & anti-drop-slam penalty weight during contact (e.g. 1.0 for Stage 8E).",
+    help="Soft vertical landing & anti-drop-slam penalty weight during contact (e.g. 1.0).",
 )
 parser.add_argument(
-    "--stand_still_ratio",
+    "--action_delay_prob",
     type=float,
     default=0.0,
-    help="Fraction of synthetic zero-velocity upright standing clips appended in-memory during training (e.g. 0.18).",
+    help="Per-rollout probability of 1-step (20ms) causal action delay in Tracker BPTT (e.g. 0.50 for 0~1 step DR).",
+)
+parser.add_argument(
+    "--action_delay2_prob",
+    type=float,
+    default=0.0,
+    help="Per-rollout probability of 2-step (40ms) causal action delay in Tracker BPTT (must satisfy p1 + p2 <= 1.0).",
+)
+parser.add_argument(
+    "--delay_warmup_iters",
+    type=int,
+    default=None,
+    help="Iterations to linearly ramp causal delay probs from 0 (defaults to 400 on long runs >=500 iters, else 0).",
 )
 parser.add_argument(
     "--cmd_noise_scale",
@@ -131,10 +224,40 @@ parser.add_argument(
     help="Multiplier on Tracker 36-D command observation noise during imagination (e.g. 2.5 for Generator robustness).",
 )
 parser.add_argument(
+    "--palm_slip_weight",
+    type=float,
+    default=0.35,
+    help="Tangential palm-on-box zero-slip penalty weight during contact in BPTT (eliminates stick-slip re-grasping).",
+)
+parser.add_argument(
+    "--cam_delay2_prob",
+    type=float,
+    default=0.0,
+    help="Optional prob of 2-step (40ms) onboard camera pose delay in Tracker BPTT (0.0 = disabled).",
+)
+parser.add_argument(
+    "--cam_delay3_prob",
+    type=float,
+    default=0.0,
+    help="Optional prob of 3-step (60ms) onboard camera pose delay in Tracker BPTT (0.0 = disabled).",
+)
+parser.add_argument(
+    "--cam_zoh_period",
+    type=int,
+    default=1,
+    help="Optional camera refresh period in 50Hz steps (1 = refresh every step, no ZOH lag).",
+)
+parser.add_argument(
+    "--cam_occlusion_prob",
+    type=float,
+    default=0.0,
+    help="Optional near-chest camera blindspot fallback prob (0.0 = disabled).",
+)
+parser.add_argument(
     "--wm_warmup_iters",
     type=int,
-    default=8,
-    help="Initial iterations before enabling BPTT policy updates (use 2~3 for warm-start fine-tuning).",
+    default=None,
+    help="Initial iterations before enabling BPTT (defaults to 32 for scratch Refiner >=200 iters, else 8).",
 )
 parser.add_argument(
     "--explore_std_scale",
@@ -150,26 +273,44 @@ parser.add_argument(
 )
 parser.add_argument("--bc_coef", type=float, default=1.0, help="Initial Teacher BC weight in Tracker mode.")
 parser.add_argument(
+    "--bc_min_coef",
+    type=float,
+    default=0.0,
+    help="Minimum Teacher BC weight floor after annealing (default 0.0 unshackles physical balance).",
+)
+parser.add_argument(
     "--bc_anneal_iters",
     type=int,
     default=None,
     help="Iterations to anneal Teacher BC weight (defaults to 70%% of --max_iterations, e.g. 3500 for 5001).",
 )
 parser.add_argument("--save_interval", type=int, default=500, help="Checkpoint save interval (iterations).")
+parser.add_argument(
+    "--ref_residual",
+    action="store_true",
+    default=False,
+    help="Enable reference joint feed-forward residual bias (disabled by default for enc_dec).",
+)
 parser.add_argument("--no_ref_residual", action="store_true", default=False, help="Disable reference joint residual bias.")
 parser.add_argument(
     "--legs_residual",
     action="store_true",
     default=False,
-    help="Deprecated compatibility flag (leg reference residual is now enabled by default).",
+    help="Enable reference joint residual bias on leg joints (disabled by default).",
 )
 parser.add_argument(
     "--no_legs_residual",
     action="store_true",
     default=False,
-    help="Disable reference joint residual bias on leg joints (default: False).",
+    help="Disable reference joint residual bias on leg joints.",
 )
 parser.add_argument("--no_verify_obs", action="store_true", default=False, help="Skip startup obs alignment assertion.")
+parser.add_argument(
+    "--no_verify_reward",
+    action="store_true",
+    default=False,
+    help="Skip startup analytical reward & hard termination parity assertion.",
+)
 parser.add_argument(
     "--obs_verify_atol",
     type=float,
@@ -182,6 +323,18 @@ parser.add_argument(
     type=str,
     default="default",
     help="torch.compile inductor mode ('default' is safe with IsaacLab; 'reduce-overhead' enables CUDA Graphs).",
+)
+parser.add_argument(
+    "--pipeline",
+    action="store_true",
+    default=False,
+    help="Enable 2-GPU async Actor-Learner pipeline (Actor+WM on cuda:0 || 32-step BPTT+Critic on cuda:1).",
+)
+parser.add_argument(
+    "--learner_device",
+    type=str,
+    default=None,
+    help="Optional explicit PyTorch device for async Learner worker when --pipeline is enabled (defaults to cuda:1).",
 )
 
 AppLauncher.add_app_launcher_args(parser)
@@ -280,6 +433,28 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         return tuple(int(x) for x in text.split(",") if x.strip())
 
     default_sm_cfg = SuperMimicTrainCfg()
+    pol_dims = _dims(args_cli.policy_hidden)
+    if args_cli.policy_arch == "enc_dec":
+        use_ref_res = bool(args_cli.ref_residual and not args_cli.no_ref_residual)
+        use_legs_res = bool(args_cli.legs_residual and not args_cli.no_legs_residual)
+    else:
+        use_ref_res = not bool(args_cli.no_ref_residual)
+        use_legs_res = bool(args_cli.legs_residual and not args_cli.no_legs_residual)
+
+    if args_cli.wm_warmup_iters is not None:
+        wm_warmup_iters = int(args_cli.wm_warmup_iters)
+    elif args_cli.teacher_ckpt is None and args_cli.resume_ckpt is None and args_cli.max_iterations >= 200:
+        wm_warmup_iters = 32  # 512 WM updates before 32-step BPTT when training Stage 1 Refiner from scratch
+    else:
+        wm_warmup_iters = 8
+
+    if args_cli.delay_warmup_iters is not None:
+        delay_warmup_iters = int(args_cli.delay_warmup_iters)
+    elif args_cli.max_iterations >= 500 and (args_cli.action_delay_prob > 0.0 or args_cli.action_delay2_prob > 0.0):
+        delay_warmup_iters = 400  # Let early Teacher BC run unmasked before ramping up 20/40ms causal lag
+    else:
+        delay_warmup_iters = 0
+
     sm_cfg = SuperMimicTrainCfg(
         replay_capacity=args_cli.replay_capacity,
         wm_hidden_dims=_dims(args_cli.wm_hidden),
@@ -287,10 +462,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         wm_updates_per_iter=args_cli.wm_updates,
         wm_batch_size=wm_bs,
         wm_lr=args_cli.wm_lr,
-        wm_warmup_iters=args_cli.wm_warmup_iters,
-        policy_hidden_dims=_dims(args_cli.policy_hidden),
+        wm_loss_guard=args_cli.wm_loss_guard,
+        freeze_wm_norm_iters=args_cli.freeze_wm_norm_iters,
+        term_mode=args_cli.term_mode,
+        use_learned_termination=(args_cli.term_mode != "analytic"),
+        init_wm_from_teacher=not args_cli.no_init_wm_from_teacher,
+        wm_warmup_iters=wm_warmup_iters,
+        policy_arch=args_cli.policy_arch,
+        actor_latent_dim=args_cli.actor_latent_dim,
+        actor_hidden_dims=pol_dims,
+        policy_hidden_dims=pol_dims,
         explore_std_scale=args_cli.explore_std_scale,
         imagination_horizon=args_cli.horizon,
+        imag_microbatches=max(1, int(args_cli.imag_microbatches)),
         policy_updates_per_iter=args_cli.policy_updates,
         policy_batch_size=pol_bs,
         residual_rate_weight=(
@@ -305,18 +489,34 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         ),
         torso_sway_weight=args_cli.torso_sway_weight,
         stand_still_weight=args_cli.stand_still_weight,
+        flat_feet_weight=args_cli.flat_feet_weight,
         obj_level_weight=args_cli.obj_level_weight,
         soft_place_weight=args_cli.soft_place_weight,
+        action_delay_prob=max(0.0, min(1.0, float(args_cli.action_delay_prob))),
+        action_delay2_prob=max(0.0, min(1.0, float(args_cli.action_delay2_prob))),
+        delay_warmup_iters=delay_warmup_iters,
         cmd_noise_scale=args_cli.cmd_noise_scale,
+        palm_slip_weight=args_cli.palm_slip_weight,
+        cam_delay2_prob=args_cli.cam_delay2_prob,
+        cam_delay3_prob=args_cli.cam_delay3_prob,
+        cam_zoh_period=args_cli.cam_zoh_period,
+        cam_occlusion_prob=args_cli.cam_occlusion_prob,
+        optimizer=args_cli.optimizer,
+        muon_wd=args_cli.muon_wd,
+        policy_ema_decay=args_cli.policy_ema_decay,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,
-        use_ref_residual=not args_cli.no_ref_residual,
-        legs_use_residual=not args_cli.no_legs_residual,
+        critic_loss_guard=args_cli.critic_loss_guard,
+        use_ref_residual=use_ref_res,
+        legs_use_residual=use_legs_res,
         bc_init_coef=args_cli.bc_coef,
+        bc_min_coef=args_cli.bc_min_coef,
         bc_anneal_iters=bc_anneal_iters,
         save_interval=args_cli.save_interval,
         compile_models=args_cli.compile,
         compile_mode=args_cli.compile_mode,
+        pipeline=bool(args_cli.pipeline),
+        learner_device=args_cli.learner_device,
     )
 
     bridge = SugarEnvBridge(
@@ -324,6 +524,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         task_name_or_id=args_cli.task,
         verify_obs_on_init=not args_cli.no_verify_obs,
         obs_verify_atol=args_cli.obs_verify_atol,
+        verify_reward_on_init=not args_cli.no_verify_reward,
     )
     trainer = SuperMimicTrainer(
         bridge=bridge,
