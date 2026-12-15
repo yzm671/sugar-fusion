@@ -52,19 +52,26 @@ from .scene_builder import (  # noqa: E402
     Sim2SimTaskSpec,
     build_mujoco_scene_xml,
 )
-from scripts.sim2real.depth_box_perception import (  # noqa: E402
-    BoxDetectionResult,
-    DepthBoxEstimator,
-    DepthIntrinsics,
-)
-from scripts.sim2real.kinematics_np import (  # noqa: E402
-    G1NumpyKinematics,
-    build_joint_permutation,
-    make_se3,
-    quat_to_rotmat_np,
-    rotmat_to_quat_np as _np_rotmat_to_quat,
-)
-from scripts.sim2real.pose_fusion_fsm import BoxPoseFusionFSM  # noqa: E402
+try:
+    from scripts.sim2real.depth_box_perception import (  # noqa: E402
+        BoxDetectionResult,
+        DepthBoxEstimator,
+        DepthIntrinsics,
+    )
+    from scripts.sim2real.kinematics_np import (  # noqa: E402
+        G1NumpyKinematics,
+        build_joint_permutation,
+        make_se3,
+        quat_to_rotmat_np,
+        rotmat_to_quat_np as _np_rotmat_to_quat,
+    )
+    from scripts.sim2real.pose_fusion_fsm import BoxPoseFusionFSM  # noqa: E402
+    _HAS_SIM2REAL = True
+except ImportError:
+    BoxDetectionResult = DepthBoxEstimator = DepthIntrinsics = None  # type: ignore[assignment]
+    G1NumpyKinematics = build_joint_permutation = make_se3 = None  # type: ignore[assignment]
+    quat_to_rotmat_np = _np_rotmat_to_quat = BoxPoseFusionFSM = None  # type: ignore[assignment]
+    _HAS_SIM2REAL = False
 
 
 # -----------------------------------------------------------------------------
@@ -498,6 +505,8 @@ class MuJoCoSim2SimRunner:
         self.last_fusion_state: str = "ONBOARD_INIT" if self.onboard_depth_sim else "GT"
         self.last_vision_pos_err_m: float = 0.0
         if self.onboard_depth_sim:
+            if not _HAS_SIM2REAL:
+                raise RuntimeError("`onboard_depth_sim=True` requires optional `scripts.sim2real` perception package.")
             self._init_d435_depth_renderer()
 
     def _setup_mujoco_indices(self) -> None:
@@ -1017,6 +1026,8 @@ class MuJoCoSim2SimRunner:
         self._pending_async_gen = None
         self._latched_lio_anchor = None
         if self.onboard_depth_sim:
+            if not _HAS_SIM2REAL:
+                raise RuntimeError("`onboard_depth_sim=True` requires optional `scripts.sim2real` perception package.")
             st_obs = self._render_and_fuse_onboard_sensors(st_obs, contact_intent=0.0, is_reset=True)
         init_cam = (st_obs["obj_pos_b"].clone(), st_obs["obj_quat_b"].clone(), st_obs["obj_ori_6d"].clone())
         self._cam_obs_queue = [init_cam for _ in range(max(1, self.cam_delay_steps))]
@@ -1288,6 +1299,8 @@ class MuJoCoSim2SimRunner:
         st_next = self._read_mujoco_tensors()
         st_next_obs = self._noisy_obs_state(st_next)
         if self.onboard_depth_sim:
+            if not _HAS_SIM2REAL:
+                raise RuntimeError("`onboard_depth_sim=True` requires optional `scripts.sim2real` perception package.")
             st_next_obs = self._render_and_fuse_onboard_sensors(
                 st_next_obs,
                 contact_intent=float(executed_cmd_36_bfs[0, 35].item()),
