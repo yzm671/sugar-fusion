@@ -41,8 +41,9 @@ REF_ITERS="${REF_ITERS:-1001}"
 TRK_ITERS="${TRK_ITERS:-1501}"
 IL_EPOCHS="${IL_EPOCHS:-151}"
 IL_WORKERS="${IL_WORKERS:-8}"
-GEN_LR="${GEN_LR:-5e-4}"
-GEN_WARMUP="${GEN_WARMUP:-1000}"
+GEN_BATCH_SIZE="${GEN_BATCH_SIZE:-1024}"
+GEN_LR="${GEN_LR:-1e-3}"
+GEN_WARMUP="${GEN_WARMUP:-500}"
 
 WM_HIDDEN="${WM_HIDDEN:-1024,1024,1024}"
 POLICY_ARCH="${POLICY_ARCH:-enc_dec}"
@@ -222,7 +223,7 @@ if [[ -f "${GENERATOR_CKPT}" && "${FORCE_RETRAIN_GEN:-0}" != "1" ]]; then
 else
     RESUME_FLAG="False"
     [[ -f "${GEN_LOG}/checkpoints/latest.ckpt" ]] && RESUME_FLAG="True"
-    echo ">>> [Stage 5/5] Training 54D+EMA Generator (epochs=${IL_EPOCHS}, resume=${RESUME_FLAG}) ..."
+    echo ">>> [Stage 5/5] Training 54D+EMA Generator (epochs=${IL_EPOCHS}, bs=${GEN_BATCH_SIZE}, lr=${GEN_LR}, resume=${RESUME_FLAG}) ..."
     OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     python -u scripts/sugar_il/train.py \
         --config-name train_generator_workspace.yaml \
@@ -240,6 +241,8 @@ else
         "training.lr_warmup_steps=${GEN_WARMUP}" \
         "training.resume=${RESUME_FLAG}" \
         "checkpoint.save_last_ckpt=True" \
+        "dataloader.batch_size=${GEN_BATCH_SIZE}" \
+        "val_dataloader.batch_size=${GEN_BATCH_SIZE}" \
         "dataloader.num_workers=${IL_WORKERS}" \
         "val_dataloader.num_workers=${IL_WORKERS}" \
         "log_path=${GEN_LOG}" \
