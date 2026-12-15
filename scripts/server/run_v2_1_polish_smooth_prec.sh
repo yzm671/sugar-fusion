@@ -109,7 +109,7 @@ echo "                 terminal_upsample=45x4 drop=0.25 noise=0.02"
 echo "================================================================"
 
 # Stage 2B: Offline zero-phase Savitzky-Golay smoothing of rl_dataset
-if [[ -n "$(find "${REF_RL_SMOOTH}" -maxdepth 1 -type d -name 'data_*' -print -quit 2>/dev/null)" && "${FORCE_RESMOOTH:-0}" != "1" ]]; then
+if [[ -f "${REF_RL_SMOOTH}/.smooth_done" && "${FORCE_RESMOOTH:-0}" != "1" ]]; then
     echo "[Skip Stage 2B] Reusing ${REF_RL_SMOOTH}"
 else
     echo ">>> [Stage 2B/5] Zero-phase smoothing rl_dataset -> ${REF_RL_SMOOTH} ..."

@@ -12,6 +12,7 @@ Eliminates Stage 1 Refiner's pre-placement biphasic whiplash (`wz ~ -2.2 rad/s` 
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import argparse
 import math
 import os
@@ -117,6 +118,19 @@ def smooth_single_clip(
     }
 
 
+def _worker(job: tuple[str, str, int, int, int, int, float]) -> dict[str, float]:
+    s_path, d_path, jw, vw, aw, waw, wny = job
+    return smooth_single_clip(
+        Path(s_path),
+        Path(d_path),
+        joint_win=jw,
+        vel_win=vw,
+        ang_win=aw,
+        whip_ang_win=waw,
+        whip_net_yaw_deg=wny,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zero-phase smooth Stage 2 Refiner rl_dataset clips.")
     parser.add_argument("--src_dir", type=str, required=True, help="Source rl_dataset directory containing data_* folders.")
@@ -126,6 +140,7 @@ def main() -> None:
     parser.add_argument("--ang_win", type=int, default=19, help="Savitzky-Golay odd window for body_ang_vel_w.")
     parser.add_argument("--whip_ang_win", type=int, default=29, help="Extra SG window for zero-mean pelvis yaw whips.")
     parser.add_argument("--whip_net_yaw_deg", type=float, default=15.0, help="Net 0.6s heading threshold preserving real turns.")
+    parser.add_argument("--workers", type=int, default=8, help="Parallel worker processes.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite dst_dir if it already exists.")
     args = parser.parse_args()
 
@@ -133,11 +148,14 @@ def main() -> None:
     dst = Path(args.dst_dir).resolve()
     if src == dst:
         raise ValueError("src_dir and dst_dir must be different directories.")
-    if dst.exists() and not args.overwrite:
+    done_marker = dst / ".smooth_done"
+    if done_marker.is_file() and not args.overwrite:
         existing = list(dst.glob("data_*"))
         if existing:
-            print(f"[smooth_rl_dataset] Destination already populated ({len(existing)} clips): {dst}. Pass --overwrite to rebuild.")
+            print(f"[smooth_rl_dataset] Destination already complete ({len(existing)} clips): {dst}. Pass --overwrite to rebuild.")
             return
+    if done_marker.exists():
+        done_marker.unlink()
     dst.mkdir(parents=True, exist_ok=True)
 
     # Copy top-level metadata files (e.g. box_spec.json) if present
@@ -149,20 +167,25 @@ def main() -> None:
     if not clip_dirs:
         raise FileNotFoundError(f"No data_*/robot_50hz.npz clips found under {src}")
 
+    jobs = [
+        (str(cdir), str(dst / cdir.name), args.joint_win, args.vel_win, args.ang_win, args.whip_ang_win, args.whip_net_yaw_deg)
+        for cdir in clip_dirs
+    ]
+    n_workers = max(1, min(int(args.workers), len(jobs)))
     stats = []
-    for i, cdir in enumerate(clip_dirs):
-        st = smooth_single_clip(
-            cdir,
-            dst / cdir.name,
-            joint_win=args.joint_win,
-            vel_win=args.vel_win,
-            ang_win=args.ang_win,
-            whip_ang_win=args.whip_ang_win,
-            whip_net_yaw_deg=args.whip_net_yaw_deg,
-        )
-        stats.append(st)
-        if (i + 1) % 200 == 0 or (i + 1) == len(clip_dirs):
-            print(f"[smooth_rl_dataset] Processed {i + 1}/{len(clip_dirs)} clips...", flush=True)
+    if n_workers == 1:
+        for i, job in enumerate(jobs):
+            stats.append(_worker(job))
+            if (i + 1) % 200 == 0 or (i + 1) == len(jobs):
+                print(f"[smooth_rl_dataset] Processed {i + 1}/{len(jobs)} clips...", flush=True)
+    else:
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            for i, st in enumerate(ex.map(_worker, jobs, chunksize=8)):
+                stats.append(st)
+                if (i + 1) % 200 == 0 or (i + 1) == len(jobs):
+                    print(f"[smooth_rl_dataset] Processed {i + 1}/{len(jobs)} clips...", flush=True)
+
+    done_marker.write_text(f"clips={len(stats)}\n")
 
     def _med(k: str) -> float:
         return float(np.median([s[k] for s in stats]))
