@@ -491,22 +491,27 @@ class MuJoCoSim2SimRunner:
         self.is_safe_standing: bool = False
         self._pending_async_gen: tuple[int, int, Tensor] | None = None  # (trigger_step, ready_step, raw_pred_bfs)
 
-        # Stage-0 virtual onboard D435i pure-depth perception + blind-zone palm FK + 10Hz LIO ZOH
+        # Stage-0 virtual onboard D435i pure-depth perception + blind-zone palm FK + 10Hz LIO ZOH (only when enabled)
         self._d435_renderer: mujoco.Renderer | None = None
         self._d435_scene_opt: mujoco.MjvOption | None = None
-        self._d435_intr = DepthIntrinsics.from_fovy(width=424, height=240, fovy_deg=58.0)
-        self._kin_np = G1NumpyKinematics()
-        self._pol_to_sdk_np = build_joint_permutation(self.tracker.joint_names, G1_29DOF_SDK_JOINT_NAMES)
-        box_dims = tuple(2.0 * float(h) for h in self.spec.default_half_extents)
-        self._depth_estimator = DepthBoxEstimator(box_dims_xyz=box_dims)
-        self._fusion_fsm = BoxPoseFusionFSM(box_rest_z_m=self.rest_obj_z, fk_entry_dist_m=0.36)
-        self._depth_det_queue: list[BoxDetectionResult | None] = []
+        self._d435_intr = None
+        self._kin_np = None
+        self._pol_to_sdk_np = None
+        self._depth_estimator = None
+        self._fusion_fsm = None
+        self._depth_det_queue: list = []
         self._latched_lio_anchor: tuple[Tensor, Tensor, np.ndarray] | None = None
         self.last_fusion_state: str = "ONBOARD_INIT" if self.onboard_depth_sim else "GT"
         self.last_vision_pos_err_m: float = 0.0
         if self.onboard_depth_sim:
             if not _HAS_SIM2REAL:
                 raise RuntimeError("`onboard_depth_sim=True` requires optional `scripts.sim2real` perception package.")
+            self._d435_intr = DepthIntrinsics.from_fovy(width=424, height=240, fovy_deg=58.0)
+            self._kin_np = G1NumpyKinematics()
+            self._pol_to_sdk_np = build_joint_permutation(self.tracker.joint_names, G1_29DOF_SDK_JOINT_NAMES)
+            box_dims = tuple(2.0 * float(h) for h in self.spec.default_half_extents)
+            self._depth_estimator = DepthBoxEstimator(box_dims_xyz=box_dims)
+            self._fusion_fsm = BoxPoseFusionFSM(box_rest_z_m=self.rest_obj_z, fk_entry_dist_m=0.36)
             self._init_d435_depth_renderer()
 
     def _setup_mujoco_indices(self) -> None:
