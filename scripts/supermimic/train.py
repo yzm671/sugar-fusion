@@ -409,6 +409,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
     os.makedirs(log_dir, exist_ok=True)
     print(f"[SuperMimic] Logging to: {log_dir}")
 
+    # Use local offline ground plane USD & PreviewSurface so headless scene creation never hangs on AWS S3 Nucleus
+    import isaaclab.sim as _sim_utils
+    _offline_ground = os.path.abspath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "descriptions", "env", "offline_ground_plane.usda")
+    )
+    if os.path.isfile(_offline_ground):
+        _sim_utils.GroundPlaneCfg.usd_path = _offline_ground
+    if hasattr(env_cfg, "scene") and hasattr(env_cfg.scene, "terrain") and env_cfg.scene.terrain is not None:
+        env_cfg.scene.terrain.visual_material = _sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.35, 0.35))
+
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
