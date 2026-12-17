@@ -16,12 +16,14 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             use_last_action: bool,
             use_target: bool,
             use_proprio: bool = False,
+            use_goal_delta: bool = False,
         ):
         super().__init__()
 
         self.use_last_action = use_last_action
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
+        self.use_goal_delta = bool(use_goal_delta)
 
 
         # Create state_net to process robot arm and dexterous hand states
@@ -70,6 +72,16 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                 nn.Linear(256, feature_dim),
                 nn.LayerNorm(feature_dim)
             )
+            if self.use_goal_delta:
+                # Multi-scale raw-meter precision residual `[tanh(d/0.15), tanh(d/0.60), tanh(d/2.50), tanh(||d_xy||/0.15)]`
+                self.goal_delta_net = nn.Sequential(
+                    nn.Linear(10, 256),
+                    nn.LayerNorm(256),
+                    nn.GELU(),
+                    nn.Dropout(0.1),
+                    nn.Linear(256, feature_dim),
+                    nn.LayerNorm(feature_dim),
+                )
 
 
 
@@ -109,6 +121,12 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
         proprio_state = proprio_state.reshape(B * T, -1)
         proprio_feature = self.proprio_state_net(proprio_state)
         return proprio_feature.reshape(B, T, proprio_feature.shape[-1])
+
+    def forward_goal_delta(self, goal_delta):
+        B, T = goal_delta.shape[:2]
+        goal_delta = goal_delta.reshape(B * T, -1)
+        delta_feature = self.goal_delta_net(goal_delta)
+        return delta_feature.reshape(B, T, delta_feature.shape[-1])
 
 
     def forward(self, obs_dict, training=True):
@@ -153,6 +171,8 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                 ],dim=-1)
             )  # B, T, 9 -> B, T, 256
             tokens.append(target_embedding)
+            if self.use_goal_delta:
+                tokens.append(self.forward_goal_delta(obs_dict['goal_delta']))
 
         if self.use_last_action and self.use_proprio:
             proprio_embedding = self.forward_proprio_state(
@@ -169,5 +189,10 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
     @torch.no_grad()
     def output_shape(self):
         t_obs = self.shape_meta['obs']['n_obs_steps']
-        n_parts = 2 + int(bool(self.use_target)) + int(bool(self.use_last_action and self.use_proprio))
+        n_parts = (
+            2
+            + int(bool(self.use_target))
+            + int(bool(self.use_target and self.use_goal_delta))
+            + int(bool(self.use_last_action and self.use_proprio))
+        )
         return (1, t_obs * n_parts, self.feature_dim), [t_obs] * n_parts

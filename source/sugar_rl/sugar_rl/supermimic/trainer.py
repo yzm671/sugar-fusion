@@ -104,6 +104,7 @@ class SuperMimicTrainCfg:
     delay_warmup_iters: int = 0                      # Linearly ramp causal delay probs over first N iters (0 = immediate)
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier
     palm_slip_weight: float = 0.35                   # Tangential palm-on-box zero-slip penalty weight during contact
+    grip_lock_weight: float = 0.0                    # Unilateral anti-release & normal grip-chatter lock during contact
     grav_bias_lim: float = 0.0                       # Optional episodic IMU tilt bias (0.0 = disabled by default in v2)
     cam_delay2_prob: float = 0.0                     # Optional 2-step camera pose delay (0.0 = disabled by default in v2)
     cam_delay3_prob: float = 0.0                     # Optional 3-step camera pose delay (0.0 = disabled by default in v2)
@@ -450,6 +451,7 @@ class SuperMimicTrainer:
         self.task.soft_place_weight = float(self.cfg.soft_place_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
         self.task.palm_slip_weight = float(self.cfg.palm_slip_weight)
+        self.task.grip_lock_weight = float(self.cfg.grip_lock_weight)
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
         obs_policy_sample = bridge.current_obs_dict["policy"]

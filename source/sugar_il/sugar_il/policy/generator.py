@@ -115,6 +115,31 @@ class Generator(ModuleAttrMixin):
 
         return trajectory, all_timestep_attention_maps
 
+    def _append_goal_delta(
+        self,
+        raw_obs: Dict[str, torch.Tensor],
+        nobs: Dict[str, torch.Tensor],
+    ) -> Dict[str, torch.Tensor]:
+        """Inject multi-scale raw-meter goal residual `[tanh(d/0.15), tanh(d/0.60), tanh(d/2.50), tanh(||d_xy||/0.15)]`."""
+        if not getattr(self.obs_encoder, "use_goal_delta", False):
+            return nobs
+        if "target_obj_pos_b" not in raw_obs or "obj_pos_b" not in raw_obs:
+            return nobs
+        d_pos = (raw_obs["target_obj_pos_b"] - raw_obs["obj_pos_b"]).to(dtype=self.dtype)
+        d_xy = torch.sqrt((d_pos[..., :2] ** 2).sum(dim=-1, keepdim=True) + 1e-8)
+        goal_delta = torch.cat(
+            [
+                torch.tanh(d_pos / 0.15),
+                torch.tanh(d_pos / 0.60),
+                torch.tanh(d_pos / 2.50),
+                torch.tanh(d_xy / 0.15),
+            ],
+            dim=-1,
+        )
+        out = dict(nobs)
+        out["goal_delta"] = goal_delta
+        return out
+
     def predict_action(self, obs_dict: Dict[str, torch.Tensor], output_path: str = None) -> Dict[str, torch.Tensor]:
         """
         obs_dict: must include "obs" key
@@ -123,6 +148,7 @@ class Generator(ModuleAttrMixin):
         assert 'past_action' not in obs_dict # not implemented yet
         # normalize input
         nobs = self.normalizer.normalize(obs_dict)
+        nobs = self._append_goal_delta(obs_dict, nobs)
         # nobs = obs_dict
         B = next(iter(nobs.values())).shape[0]
         
@@ -198,6 +224,7 @@ class Generator(ModuleAttrMixin):
         # normalize input
         assert 'valid_mask' not in batch
         nobs = self.normalizer.normalize(batch['obs'])
+        nobs = self._append_goal_delta(batch['obs'], nobs)
         if training and self.last_action_noise_std > 0.0 and 'last_action' in nobs:
             nobs = dict(nobs)
             nobs['last_action'] = nobs['last_action'] + torch.randn_like(nobs['last_action']) * self.last_action_noise_std

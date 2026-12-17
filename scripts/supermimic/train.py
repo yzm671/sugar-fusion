@@ -230,6 +230,12 @@ parser.add_argument(
     help="Tangential palm-on-box zero-slip penalty weight during contact in BPTT (eliminates stick-slip re-grasping).",
 )
 parser.add_argument(
+    "--grip_lock_weight",
+    type=float,
+    default=0.0,
+    help="Unilateral anti-release & normal grip-chatter lock during contact in BPTT (e.g. 1.0 for steady bilateral clamping).",
+)
+parser.add_argument(
     "--cam_delay2_prob",
     type=float,
     default=0.0,
@@ -497,6 +503,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         delay_warmup_iters=delay_warmup_iters,
         cmd_noise_scale=args_cli.cmd_noise_scale,
         palm_slip_weight=args_cli.palm_slip_weight,
+        grip_lock_weight=args_cli.grip_lock_weight,
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,
         cam_zoh_period=args_cli.cam_zoh_period,

@@ -82,6 +82,7 @@ class GeneratorWrapper:
         # Extract policy config
         policy_cfg = cfg.policy
         use_proprio = bool(cfg.get("use_proprio", policy_cfg.get("use_proprio", False)))
+        use_goal_delta = bool(cfg.get("use_goal_delta", policy_cfg.obs_encoder.get("use_goal_delta", False)))
         last_action_drop_prob = policy_cfg.get("last_action_drop_prob", None)
         
         # Build shape_meta (需要包含obs和action)
@@ -101,6 +102,7 @@ class GeneratorWrapper:
             use_last_action=use_last_action,
             use_target=use_target,
             use_proprio=use_proprio,
+            use_goal_delta=use_goal_delta,
         )
         
         # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)

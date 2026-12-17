@@ -275,6 +275,7 @@ class SugarHOITask:
         soft_place_weight: float = 0.0,
         cmd_noise_scale: float = 1.0,
         palm_slip_weight: float = 0.35,
+        grip_lock_weight: float = 0.0,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -288,6 +289,7 @@ class SugarHOITask:
         self.soft_place_weight = float(soft_place_weight)
         self.cmd_noise_scale = float(cmd_noise_scale)
         self.palm_slip_weight = float(palm_slip_weight)
+        self.grip_lock_weight = float(grip_lock_weight)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
         dev = fk.default_joint_pos.device
@@ -1458,8 +1460,8 @@ class SugarHOITask:
                 unscaled_reward = unscaled_reward + c_label * (
                     0.65 * torch.exp(-err_palm_p / (0.045**2)) + 0.25 * torch.exp(-err_palm_q / (0.32**2))
                 )
-                if self.palm_slip_weight > 0.0:
-                    # Penalize tangential palm-on-box slip velocity (especially vertical Z slip/re-grasping chatter!)
+                if self.palm_slip_weight > 0.0 or self.grip_lock_weight > 0.0:
+                    # Compute palm velocity relative to the coincident box surface point in object frame
                     v_palm_w = fk_next.tracked_lin_vel_w[:, [10, 13]] + torch.linalg.cross(
                         fk_next.tracked_ang_vel_w[:, [10, 13]], wrist_r_w, dim=-1
                     )
@@ -1467,8 +1469,22 @@ class SugarHOITask:
                         obj_w_w.unsqueeze(1), palm_w - obj_pos_w.unsqueeze(1), dim=-1
                     )
                     v_slip_obj = mat_t_vec(R_obj_w.unsqueeze(1), v_palm_w - v_box_pt_w)
-                    slip_xz_sq = (v_slip_obj[..., 0] ** 2 + 1.5 * (v_slip_obj[..., 2] ** 2)).mean(dim=-1)
-                    unscaled_reward = unscaled_reward - self.palm_slip_weight * c_label * slip_xz_sq
+                    if self.palm_slip_weight > 0.0:
+                        # Penalize tangential palm-on-box slip velocity (especially vertical Z slip/re-grasping chatter!)
+                        slip_xz_sq = (v_slip_obj[..., 0] ** 2 + 1.5 * (v_slip_obj[..., 2] ** 2)).mean(dim=-1)
+                        unscaled_reward = unscaled_reward - self.palm_slip_weight * c_label * slip_xz_sq
+                    if self.grip_lock_weight > 0.0:
+                        # Rotation-invariant unilateral anti-release wall + normal-axis grip-chatter damping:
+                        # Prevents both unilateral hand lift-off during pickup (FL=0N) and mid-air palm opening
+                        # before put-down (27N -> 3.4N -> 27N), with zero penalty on firm inward squeeze.
+                        ref_xy = ref_palm_in_obj[..., :2]  # (B, 2, 2)
+                        ref_xy_norm = torch.sqrt((ref_xy ** 2).sum(dim=-1, keepdim=True) + 1e-8)
+                        u_out = ref_xy / ref_xy_norm  # (B, 2, 2) outward unit normal per palm in box XY
+                        outward_gap = (((palm_in_obj[..., :2] - ref_xy) * u_out).sum(dim=-1)).clamp_min(0.0)  # (B, 2)
+                        v_normal = (v_slip_obj[..., :2] * u_out).sum(dim=-1)  # (B, 2)
+                        pen_open = 250.0 * (outward_gap ** 2).sum(dim=-1)
+                        pen_chatter = 1.5 * (v_normal ** 2).mean(dim=-1)
+                        unscaled_reward = unscaled_reward - self.grip_lock_weight * c_label * (pen_open + pen_chatter)
                 if self.obj_level_weight > 0.0:
                     # Sharp box level-orientation alignment & tight palm clamp to prevent lift tilt / slanted placement
                     z_tilt_err = ((R_obj_w[:, :, 2] - R_ref_obj_w[:, :, 2]) ** 2).sum(dim=-1)
