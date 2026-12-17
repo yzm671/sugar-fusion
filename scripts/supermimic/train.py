@@ -412,7 +412,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
     # Use local offline ground plane USD & PreviewSurface so headless scene creation never hangs on AWS S3 Nucleus
     import isaaclab.sim as _sim_utils
     _offline_ground = os.path.abspath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "descriptions", "env", "offline_ground_plane.usda")
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "offline_ground_plane.usda")
     )
     if os.path.isfile(_offline_ground):
         _sim_utils.GroundPlaneCfg.usd_path = _offline_ground
