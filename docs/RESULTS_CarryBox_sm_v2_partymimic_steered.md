@@ -50,5 +50,21 @@
 ## 最终权重（服务器 `outputs/CarryBox_sm_v2_partymimic_steered/ckpts/`）
 
 - `refiner.pt`（155 MB）
-- `tracker.pt`（136 MB）
-- `generator_54d_v2.ckpt`（64 MB，`epoch=0150-val_loss=0.0079`）
+- `tracker.pt`（136 MB，v2 基线） / **`tracker_v2_1_smooth.pt`（116 MB，v2.1/v2.2 去抽动平滑版，推荐）**
+- `generator_54d_v2.ckpt`（64 MB，v2 基线） / **`generator_54d_v2_2_smooth_prec.ckpt`（66.5 MB，v2.2 最优 `ep70, val_loss=0.0078`，推荐）**
+
+## v2.2 精修对比（去抽动平滑 Tracker + 18,060 条平滑轨迹 54-D 高精度 Generator）
+
+针对 v2 的两个细项问题（放箱前 `td-38` 抽动、正常放箱 9~15 cm 偏差），不动 Stage 0/1，执行了：
+1. **Stage 2B**：`scripts/sugar_rl/smooth_rl_dataset.py` 零相位平滑 1,071 条 `rl_dataset`（`max|wz|` 中位数 `2.25 → 0.94 rad/s`、`max|qd|` `6.88 → 4.52 rad/s`，关节 RMSE 仅 `0.0096 rad`）。
+2. **Stage 3B**：无 Refiner BC（`bc_coef=0.0`）微调 601 轮得 `tracker_v2_1_smooth.pt`，单独开环回放误差腰斩（均值 `10.9 → 4.8 cm`，中位数 `7.6 → 4.7 cm`）。
+3. **Stage 4C + 5C**：`ROLLOUT_ENVS=2048` 采满 **18,060 条**平滑轨迹，保持 **54-D（`use_proprio=False`，避免 86-D 闭环反馈抖动）** + `terminal_upsample=45×4` + `bs=512 / lr=7e-4`，在 `ep 70` 达最低 `val_loss=0.00776`。
+
+| 版本 | 正常 9 场景 (A1–A3, B1–B6) 通过率 | **中位误差** | **平均误差** | 放箱前 `wz` 峰值 | 起抱 / 搬运箱体倾角 | 典型场景误差 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **v2 基线 (`tracker + 54D-v2`)** | 9/9 | 9.1 cm | 9.4 cm | 1.21 rad/s | 2.8° / 2.3° | A1=14.9, B1=13.1, B2=15.3, B6=3.5 |
+| **v2.1 (`smoothTrk + 86D-4k`, 已弃用)** | 8/9 | 10.6 cm | 12.6 cm | 0.52 rad/s | 12.1° / 5.3° (抖动) | 86-D 少样本闭环振荡导致全程抖动 |
+| **v2.2 (`smoothTrk + 54D-v2.2 ep70`, 推荐)** | **9/9** | **4.9 cm** | **6.4 cm** | **0.56 rad/s (-54%)** | **4.7° / 4.2°** | **A3=3.6, B2=4.1, B5=4.7, B1=4.8, B6=4.9, B3=6.4, A2=7.2, A1=9.9 cm** |
+
+- 抗扰验证（v2.2 `ep70`）：`C1` 打飞 `+1.00 m` 成功重拾并锁定完赛（`repick@877, err=9.5 cm, endZ=0.747 m`）；`C2` 近距 `+0.45 m` 零摔倒重拾（`repick@958, err=14.9 cm`，1400 步截断时正在下放）。
+- 本地对比视频：`videos/v2_2_A1_straight.mp4`、`videos/v2_2_A3_turn.mp4`、`videos/v2_2_B1_stand_str.mp4`。
