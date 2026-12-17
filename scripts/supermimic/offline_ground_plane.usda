@@ -1,0 +1,32 @@
+#usda 1.0
+(
+    defaultPrim = "Environment"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "Environment"
+{
+    def Plane "CollisionPlane" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        uniform token axis = "Z"
+        uniform bool physics:collisionEnabled = 1
+    }
+
+    def Scope "Looks"
+    {
+        def Material "theGrid"
+        {
+            def Shader "Shader"
+            {
+                color3f inputs:diffuse_tint = (0.35, 0.35, 0.35)
+            }
+        }
+    }
+
+    def Xform "SphereLight"
+    {
+    }
+}
