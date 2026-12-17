@@ -67,7 +67,7 @@ from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.dict import print_dict
 
 import sugar_rl.tasks  # noqa: F401
-from sugar_rl.supermimic.env_bridge import scale_physx_cfg_for_num_envs
+from sugar_rl.supermimic.env_bridge import configure_offline_ground_plane, scale_physx_cfg_for_num_envs
 from sugar_rl.supermimic.trainer import load_supermimic_policy
 from sugar_rl.utils.parser_cfg import parse_env_cfg
 
@@ -113,14 +113,10 @@ def main() -> None:
     log_dir = os.path.dirname(os.path.abspath(ckpt_path))
 
     # Use local offline ground plane USD & PreviewSurface so headless scene creation never hangs on AWS S3 Nucleus
-    import isaaclab.sim as _sim_utils
     _offline_ground = os.path.abspath(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "offline_ground_plane.usda")
     )
-    if os.path.isfile(_offline_ground):
-        _sim_utils.GroundPlaneCfg.usd_path = _offline_ground
-    if hasattr(env_cfg, "scene") and hasattr(env_cfg.scene, "terrain") and env_cfg.scene.terrain is not None:
-        env_cfg.scene.terrain.visual_material = _sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.35, 0.35))
+    configure_offline_ground_plane(env_cfg, _offline_ground)
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     if isinstance(env.unwrapped, DirectMARLEnv):

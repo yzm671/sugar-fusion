@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import functools
+import os
 import re
 from typing import Any
 
@@ -107,6 +108,41 @@ def scale_physx_cfg_for_num_envs(env_cfg: Any) -> None:
         if hasattr(physx, "gpu_total_aggregate_pairs_capacity"):
             cur_agg = int(getattr(physx, "gpu_total_aggregate_pairs_capacity", 2**21))
             physx.gpu_total_aggregate_pairs_capacity = max(cur_agg, scale * 2**20)
+
+
+def configure_offline_ground_plane(env_cfg: Any, offline_usda_path: str) -> None:
+    """Force IsaacLab's GroundPlaneCfg & TerrainImporter to use a local offline USD ground plane.
+
+    IsaacLab's `@configclass` bakes the AWS S3 Nucleus URL into `GroundPlaneCfg.__init__`
+    defaults at class-definition time, so assigning `GroundPlaneCfg.usd_path = ...` on the
+    class alone does NOT affect newly instantiated configs. Wrapping `__init__` guarantees
+    every `GroundPlaneCfg(...)` call resolves to the local offline USDA file with zero S3
+    network traffic.
+    """
+    import isaaclab.sim as sim_utils
+    from isaaclab.sim.spawners.from_files import from_files_cfg
+
+    usda_abs = os.path.abspath(offline_usda_path)
+    if os.path.isfile(usda_abs):
+        gp_cls = from_files_cfg.GroundPlaneCfg
+        gp_cls.usd_path = usda_abs
+        if "usd_path" in getattr(gp_cls, "__dataclass_fields__", {}):
+            gp_cls.__dataclass_fields__["usd_path"].default = usda_abs
+        if not getattr(gp_cls, "_sugar_offline_patched", False):
+            orig_init = gp_cls.__init__
+
+            def _offline_gp_init(self, *args, **kwargs):
+                orig_init(self, *args, **kwargs)
+                cur = getattr(self, "usd_path", None)
+                if isinstance(cur, str) and cur.startswith(("http://", "https://", "omniverse://")):
+                    self.usd_path = usda_abs
+
+            gp_cls.__init__ = _offline_gp_init
+            gp_cls._sugar_offline_patched = True
+        print(f"[SuperMimic] Offline ground plane enabled: {usda_abs}")
+
+    if hasattr(env_cfg, "scene") and hasattr(env_cfg.scene, "terrain") and env_cfg.scene.terrain is not None:
+        env_cfg.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.35, 0.35))
 
 
 def assert_privileged_obs_aligned(
