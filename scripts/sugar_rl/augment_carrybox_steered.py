@@ -250,6 +250,7 @@ def estimate_combined_com_xy(
     rfp: tuple[float, float, float],
     op: tuple[float, float, float],
     carrying_box: bool,
+    use_knee_com: bool = False,
 ) -> tuple[float, float]:
     """Fast URDF-mass-weighted combined CoM XY estimate (< 5 mm error vs full 35-body URDF FK)."""
     p_tor, q_tor = _torso_fk(rp, rq, q_sdk[12], q_sdk[13], q_sdk[14])
@@ -261,12 +262,25 @@ def estimate_combined_com_xy(
     p_lp, _ = _arm_palm_fk_from_torso(p_tor, q_tor, q_sdk[15:22], "left")
     p_rp, _ = _arm_palm_fk_from_torso(p_tor, q_tor, q_sdk[22:29], "right")
 
-    # Knee midpoints improve leg CoM accuracy during deep squat & swing
-    _, _, q_kl = _leg_fk_single(rp, rq, q_sdk[0:6], "left")
-    _, _, q_kr = _leg_fk_single(rp, rq, q_sdk[6:12], "right")
-    _ = q_kl, q_kr
-    leg_l_xy = (0.58 * rp[0] + 0.42 * lfp[0], 0.58 * rp[1] + 0.42 * lfp[1])
-    leg_r_xy = (0.58 * rp[0] + 0.42 * rfp[0], 0.58 * rp[1] + 0.42 * rfp[1])
+    if use_knee_com:
+        def _knee_pos(q6: list[float], s_sign: float) -> tuple[float, float, float]:
+            p_hp, q_hp = _compose(rp, rq, (0.0, s_sign * 0.064452, -0.1027), _qaxis(1, q6[0]))
+            p_hr, q_hr = _compose(p_hp, q_hp, (0.0, s_sign * 0.052, -0.030465), _qmul((0.996179, 0.0, -0.0873386, 0.0), _qaxis(0, q6[1])))
+            p_hy, q_hy = _compose(p_hr, q_hr, (0.025001, 0.0, -0.12412), _qaxis(2, q6[2]))
+            p_k, _ = _compose(p_hy, q_hy, (-0.078273, s_sign * 0.0021489, -0.17734), _qmul((0.996179, 0.0, 0.0873386, 0.0), _qaxis(1, q6[3])))
+            return p_k
+
+        pk_l = _knee_pos(q_sdk[0:6], 1.0)
+        pk_r = _knee_pos(q_sdk[6:12], -1.0)
+        leg_l_xy = (0.34 * rp[0] + 0.46 * pk_l[0] + 0.20 * lfp[0], 0.34 * rp[1] + 0.46 * pk_l[1] + 0.20 * lfp[1])
+        leg_r_xy = (0.34 * rp[0] + 0.46 * pk_r[0] + 0.20 * rfp[0], 0.34 * rp[1] + 0.46 * pk_r[1] + 0.20 * rfp[1])
+    else:
+        # Legacy straight-line leg approximation (kept for exact backward reproducibility of v2 Steered)
+        _, _, q_kl = _leg_fk_single(rp, rq, q_sdk[0:6], "left")
+        _, _, q_kr = _leg_fk_single(rp, rq, q_sdk[6:12], "right")
+        _ = q_kl, q_kr
+        leg_l_xy = (0.58 * rp[0] + 0.42 * lfp[0], 0.58 * rp[1] + 0.42 * lfp[1])
+        leg_r_xy = (0.58 * rp[0] + 0.42 * rfp[0], 0.58 * rp[1] + 0.42 * rfp[1])
     arm_l_xy = (0.52 * (p_tor[0] + sh_l[0]) + 0.48 * p_lp[0], 0.52 * (p_tor[1] + sh_l[1]) + 0.48 * p_lp[1])
     arm_r_xy = (0.52 * (p_tor[0] + sh_r[0]) + 0.48 * p_rp[0], 0.52 * (p_tor[1] + sh_r[1]) + 0.48 * p_rp[1])
 
@@ -946,13 +960,14 @@ def _sole_min_z(p_ar: tuple[float, float, float], q_ar: tuple[float, float, floa
 
 def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Synthesize one complete 5-stage clip + its exact XZ bilateral mirror pair (100% pure Python/NumPy/SciPy)."""
+    v31_smooth = bool(spec.get("v31_smooth", False))
     box_half = (0.17, 0.15, 0.14)
     z_floor = box_half[2]  # 0.140 m
     sole_z = 0.035
     stand_z = 0.742
-    squat_pelvis_z = 0.462
-    squat_pelvis_pitch = 0.76
-    squat_waist_pitch = 0.36
+    squat_pelvis_z = 0.470 if v31_smooth else 0.462
+    squat_pelvis_pitch = 0.72 if v31_smooth else 0.76
+    squat_waist_pitch = 0.34 if v31_smooth else 0.36
     foot_standoff_x = 0.464
     carry_standoff_x = 0.405
     start_hw = 0.114
@@ -961,8 +976,9 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     squat_hw = 0.136
     squat_toe_out = 0.05
 
-    # Calibrated STL convex-hull V-cradle grasp constants (~7.9 mm static preload, 0.0 mm non-hand penetration, 10.5 deg upward cradle)
-    y_grip_abs = 0.1656
+    # Calibrated STL convex-hull V-cradle grasp constants:
+    #   legacy v2: y_grip_abs=0.1656 (~7.9 mm preload); v3.1: y_grip_abs=0.1693 (~4.2 mm gentle preload, zero wrist_pitch clip)
+    y_grip_abs = 0.1693 if v31_smooth else 0.1656
     grasp_x_off = -0.112
     grasp_z_off = -0.020
     grasp_toe_out_deg = 2.0
@@ -1107,8 +1123,8 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             cur_l, cur_r, 1, k >= 20, "box_grasp", ret, "world", (box_start_pos, box_yaw0),
         )
 
-    # 4) Stage 2: Smooth C2 Fluid Lift (`phase_id = 2`, 64 frames = 1.28s)
-    n_lift = 64
+    # 4) Stage 2: Smooth C2 Fluid Lift (`phase_id = 2`, 96f=1.92s in v3.1 -> -56% inertial accel vs 64f=1.28s)
+    n_lift = 96 if v31_smooth else 64
     for k in range(n_lift):
         u = _quintic((k + 1) / float(n_lift))
         sq_u = 1.0 - u
@@ -1161,8 +1177,8 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             cur_l, cur_r, 3, True, "box_grasp", 0.0, "pelvis_follow", (carry_standoff_x, carry_h),
         )
 
-    # 8) Stage 4: Controlled C2 Soft Place (`phase_id = 4`, 64 frames = 1.28s)
-    n_place = 64
+    # 8) Stage 4: Controlled C2 Soft Place (`phase_id = 4`, 96f=1.92s in v3.1 -> -56% inertial accel vs 64f=1.28s)
+    n_place = 96 if v31_smooth else 64
     for k in range(n_place):
         u = _quintic((k + 1) / float(n_place))
         _add_tl(
@@ -1358,7 +1374,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             prev_r_arm = list(q_frame[22:29])
 
             com_est_out[t] = estimate_combined_com_xy(
-                rp_g, rq, q_frame, lf_p, rf_p, op_t, carrying_box=bool(fr["in_contact"])
+                rp_g, rq, q_frame, lf_p, rf_p, op_t, carrying_box=bool(fr["in_contact"]), use_knee_com=v31_smooth
             )
             rpos_out.append(rp_g)
             rquat_out.append(rq)
@@ -1979,12 +1995,21 @@ def main() -> None:
     ap.add_argument("--test_dir", type=str, default=str(_FUSION_ROOT / "data" / "CarryBoxUnified_Steered_test"))
     ap.add_argument("--seed", type=int, default=20261209)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument(
+        "--v31_smooth",
+        action="store_true",
+        default=False,
+        help="Enable v3.1 anti-twitch physics: 96f lift/place (-56%% inertial accel), true knee-midpoint deep-squat CoM, and 4.2mm gentle palm preload.",
+    )
     ap.add_argument("--prototype_dir", type=str, default=None, help="If set, synthesize 4 representative prototype pairs into this temp dir for fast 500Hz audit.")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
     base_src = Path(args.base_src).resolve()
     specs = build_all_340_pair_specs(base_src_dir=base_src, seed=args.seed)
+    if args.v31_smooth:
+        for sp in specs:
+            sp["v31_smooth"] = True
 
     if args.prototype_dir:
         # Pick 3 representative pairs (6 clips): straight base, wide curved approach+carry, 150deg turn-in-place

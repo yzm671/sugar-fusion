@@ -233,7 +233,13 @@ parser.add_argument(
     "--grip_lock_weight",
     type=float,
     default=0.0,
-    help="Unilateral anti-release & normal grip-chatter lock during contact in BPTT (e.g. 1.0 for steady bilateral clamping).",
+    help="Unilateral anti-release & normal grip-chatter lock during contact in BPTT (e.g. 0.45 with 1cm preload deadband).",
+)
+parser.add_argument(
+    "--arm_vel_limit_weight",
+    type=float,
+    default=0.0,
+    help="Excess arm-whip velocity barrier + pelvis roll/pitch velocity tracking weight in BPTT (e.g. 0.5).",
 )
 parser.add_argument(
     "--cam_delay2_prob",
@@ -514,6 +520,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         cmd_noise_scale=args_cli.cmd_noise_scale,
         palm_slip_weight=args_cli.palm_slip_weight,
         grip_lock_weight=args_cli.grip_lock_weight,
+        arm_vel_limit_weight=args_cli.arm_vel_limit_weight,
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,
         cam_zoh_period=args_cli.cam_zoh_period,

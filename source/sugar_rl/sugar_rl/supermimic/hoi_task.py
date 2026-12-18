@@ -276,6 +276,7 @@ class SugarHOITask:
         cmd_noise_scale: float = 1.0,
         palm_slip_weight: float = 0.35,
         grip_lock_weight: float = 0.0,
+        arm_vel_limit_weight: float = 0.0,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -290,6 +291,7 @@ class SugarHOITask:
         self.cmd_noise_scale = float(cmd_noise_scale)
         self.palm_slip_weight = float(palm_slip_weight)
         self.grip_lock_weight = float(grip_lock_weight)
+        self.arm_vel_limit_weight = float(arm_vel_limit_weight)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
         dev = fk.default_joint_pos.device
@@ -312,6 +314,12 @@ class SugarHOITask:
         ]
         self._extra_torque_weights = torch.tensor(extra_tau_w, dtype=torch.float32, device=dev).unsqueeze(0)
         self._extra_rate_weights = torch.tensor(extra_rate_w, dtype=torch.float32, device=dev).unsqueeze(0)
+        arm_ids = [
+            idx
+            for idx, jn in enumerate(fk.env_joint_names)
+            if ("shoulder" in jn or "elbow" in jn or "wrist" in jn)
+        ]
+        self._arm_joint_ids = torch.tensor(arm_ids, dtype=torch.long, device=dev)
 
     def to(self, device: torch.device | str) -> "SugarHOITask":
         """Move all internal task constant buffers onto `device` (used by 2-GPU async pipeline)."""
@@ -320,6 +328,7 @@ class SugarHOITask:
         self._box_center_from_palm_mid = self._box_center_from_palm_mid.to(dev)
         self._extra_torque_weights = self._extra_torque_weights.to(dev)
         self._extra_rate_weights = self._extra_rate_weights.to(dev)
+        self._arm_joint_ids = self._arm_joint_ids.to(dev)
         return self
 
     # ------------------------------------------------------------------
@@ -1474,13 +1483,13 @@ class SugarHOITask:
                         slip_xz_sq = (v_slip_obj[..., 0] ** 2 + 1.5 * (v_slip_obj[..., 2] ** 2)).mean(dim=-1)
                         unscaled_reward = unscaled_reward - self.palm_slip_weight * c_label * slip_xz_sq
                     if self.grip_lock_weight > 0.0:
-                        # Rotation-invariant unilateral anti-release wall + normal-axis grip-chatter damping:
-                        # Prevents both unilateral hand lift-off during pickup (FL=0N) and mid-air palm opening
-                        # before put-down (27N -> 3.4N -> 27N), with zero penalty on firm inward squeeze.
+                        # Rotation-invariant unilateral anti-release wall (with 1.0 cm preload deadband) + normal chatter damping:
+                        # Deadband absorbs reference palm-into-box static preload (~4-8 mm) so BPTT never fights
+                        # the rigid box wall (avoiding 30+ N loaded-spring arm recoil), while still locking against true lift-off.
                         ref_xy = ref_palm_in_obj[..., :2]  # (B, 2, 2)
                         ref_xy_norm = torch.sqrt((ref_xy ** 2).sum(dim=-1, keepdim=True) + 1e-8)
                         u_out = ref_xy / ref_xy_norm  # (B, 2, 2) outward unit normal per palm in box XY
-                        outward_gap = (((palm_in_obj[..., :2] - ref_xy) * u_out).sum(dim=-1)).clamp_min(0.0)  # (B, 2)
+                        outward_gap = ((((palm_in_obj[..., :2] - ref_xy) * u_out).sum(dim=-1)) - 0.010).clamp_min(0.0)  # (B, 2)
                         v_normal = (v_slip_obj[..., :2] * u_out).sum(dim=-1)  # (B, 2)
                         pen_open = 250.0 * (outward_gap ** 2).sum(dim=-1)
                         pen_chatter = 1.5 * (v_normal ** 2).mean(dim=-1)
@@ -1494,14 +1503,27 @@ class SugarHOITask:
                         - 1.5 * z_tilt_err
                     )
                 if self.soft_place_weight > 0.0:
-                    # Soft vertical speed tracking & quadratic anti-drop-slam penalty during lowering
+                    # Soft vertical speed tracking & smooth-ramped anti-drop-slam penalty during lowering
+                    # (smooth C0 ramp avoids step-torque impulse at lowering onset)
                     dvz = obj_v_w[:, 2] - ref_target.obj_lin_vel_w[:, 2]
                     excess_drop = (ref_target.obj_lin_vel_w[:, 2] - obj_v_w[:, 2]).clamp_min(0.0)
-                    lowering_gate = (ref_target.obj_lin_vel_w[:, 2] < -0.05).float()
+                    lowering_gate = ((-ref_target.obj_lin_vel_w[:, 2] - 0.05) / 0.20).clamp(0.0, 1.0)
                     unscaled_reward = unscaled_reward + c_label * self.soft_place_weight * (
                         0.50 * torch.exp(-(dvz ** 2) / (0.15**2))
                         - 2.0 * (excess_drop ** 2) * (0.4 + 0.6 * lowering_gate)
                     )
+                if self.arm_vel_limit_weight > 0.0 and self._arm_joint_ids.numel() > 0:
+                    # Direct BPTT anti-twitch barrier:
+                    #   1. Penalizes arm joint speeds exceeding `|ref_qd_arm| + 0.8 rad/s` (kills 5-7 rad/s elbow whip)
+                    #   2. Tracks pelvis local roll/pitch ang vel (kills backward pelvis snap & lateral roll wobble)
+                    arm_qd_abs = qd_next[:, self._arm_joint_ids].abs()
+                    ref_arm_lim = ref_target.joint_vel[:, self._arm_joint_ids].abs() + 0.8
+                    arm_excess = (arm_qd_abs - ref_arm_lim).clamp_min(0.0)
+                    pen_arm_whip = 0.35 * (arm_excess ** 2).sum(dim=-1)
+                    w_pel_rob_loc = mat_t_vec(R_rob_pelvis, fk_next.tracked_ang_vel_w[:, 0])
+                    w_pel_ref_loc = mat_t_vec(R_ref_pelvis, ref_target.body_ang_vel_w[:, 0])
+                    pen_pel_rp = 0.60 * ((w_pel_rob_loc[:, :2] - w_pel_ref_loc[:, :2]) ** 2).sum(dim=-1)
+                    unscaled_reward = unscaled_reward - self.arm_vel_limit_weight * (pen_arm_whip + pen_pel_rp)
         step_reward = unscaled_reward * self.step_dt
 
         # ---- F. Smooth Sigmoid Soft Terminations (5 terms from BaseTerminationsCfg) ----
