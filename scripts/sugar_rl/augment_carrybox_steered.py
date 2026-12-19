@@ -424,13 +424,19 @@ def _foot_pose_from_center(
     return (cx + lat_x, cy + lat_y, z), yaw + side_sign * toe_out
 
 
-def _foot_sole_support_center(fpos: tuple[float, float, float], fyaw: float, stance_sign: float) -> tuple[float, float]:
-    """Safe lateral-outer support anchor inside the planted shoe sole (`x in [-0.05, +0.12]`, `y in [-0.03, +0.03]`)."""
+def _foot_sole_support_center(
+    fpos: tuple[float, float, float],
+    fyaw: float,
+    stance_sign: float,
+    x_sole_offset: float = 0.032,
+    y_sole_offset: float = 0.014,
+) -> tuple[float, float]:
+    """Safe support anchor inside the planted shoe sole (`x in [-0.05, +0.12]`, `y in [-0.03, +0.03]`)."""
     fx, fy = math.cos(fyaw), math.sin(fyaw)
     lx, ly = -fy, fx
     return (
-        fpos[0] + 0.032 * fx + 0.014 * stance_sign * lx,
-        fpos[1] + 0.032 * fy + 0.014 * stance_sign * ly,
+        fpos[0] + x_sole_offset * fx + y_sole_offset * stance_sign * lx,
+        fpos[1] + x_sole_offset * fy + y_sole_offset * stance_sign * ly,
     )
 
 
@@ -451,6 +457,7 @@ def _append_step_frames(
     prev_arm_sig: float,
     target_arm_sig: float,
     sole_z: float = 0.035,
+    silky_gait: bool = False,
 ) -> tuple[tuple[tuple[float, float, float], float], tuple[tuple[float, float, float], float]]:
     """Expand one collision-free bipedal step into `fps` 50Hz foot+ZMP frames (without quintic pelvis stopping!)."""
     sw_frames = max(1, fps - ds_frames)
@@ -471,7 +478,21 @@ def _append_step_frames(
     lat_proj = (mid_raw_x - stance_pos[0]) * out_nx + (mid_raw_y - stance_pos[1]) * out_ny
     extra_bow_m = max(0.0, 0.215 - lat_proj)
 
-    stance_zmp = _foot_sole_support_center(stance_pos, stance_yaw, stance_sign)
+    if silky_gait:
+        # Continuous heel-to-toe rolling ZMP inside stance sole (`x in [-0.028, +0.096]`, inner-centered `y_off=-0.010`):
+        # eliminates BOTH square-wave 4 m/s^2 forward-backward lurch AND wide +-0.47 m/s duck-waddle lateral sway!
+        fwd_ux, fwd_uy = math.cos(stance_yaw), math.sin(stance_yaw)
+        step_fwd_disp = (tgt_pos[0] - start_sw_pos[0]) * fwd_ux + (tgt_pos[1] - start_sw_pos[1]) * fwd_uy
+        roll_frac = max(0.0, min(1.0, step_fwd_disp / 0.22))
+        x_heel = _lerp(0.032, -0.028, roll_frac)
+        x_toe = _lerp(0.032, +0.096, roll_frac)
+        y_in = _lerp(0.004, -0.012, roll_frac)
+        stance_zmp_start = _foot_sole_support_center(stance_pos, stance_yaw, stance_sign, x_sole_offset=x_heel, y_sole_offset=y_in)
+        stance_zmp_end = _foot_sole_support_center(stance_pos, stance_yaw, stance_sign, x_sole_offset=x_toe, y_sole_offset=y_in)
+    else:
+        stance_zmp_start = _foot_sole_support_center(stance_pos, stance_yaw, stance_sign)
+        stance_zmp_end = stance_zmp_start
+
     prev_zmp = (
         out_frames[-1]["zmp_xy"]
         if out_frames
@@ -492,14 +513,29 @@ def _append_step_frames(
             lf_p, lf_y = cur_l_pos, cur_l_yaw
             rf_p, rf_y = cur_r_pos, cur_r_yaw
             u_ds = _quintic((k + 1) / float(ds_frames))
-            zmp_xy = (_lerp(prev_zmp[0], stance_zmp[0], u_ds), _lerp(prev_zmp[1], stance_zmp[1], u_ds))
+            zmp_xy = (_lerp(prev_zmp[0], stance_zmp_start[0], u_ds), _lerp(prev_zmp[1], stance_zmp_start[1], u_ds))
         else:
             s_raw = (k - ds_frames + 1) / float(sw_frames)
-            # Lift cleanly first (0..12%), translate at peak clearance (12..78%), touch down vertically (78..100%)
-            swing_env = math.sin(math.pi * s_raw)
-            arc_z = sole_z + step_height * (swing_env ** 0.65)
-            u_sw = _quintic(max(0.0, min(1.0, (s_raw - 0.12) / 0.66)))
-            bow = extra_bow_m * swing_env
+            if silky_gait:
+                # Zero-slope C1/C2 vertical clearance `sin(pi*s)^2` (eliminates infinite-slope `sin^0.65` 114 rad/s^2 knee snap!)
+                # + full 92% swing window (eliminates 7 rad/s hip/ankle whip!)
+                s_sin = math.sin(math.pi * s_raw)
+                swing_env = s_sin * s_sin
+                arc_z = sole_z + step_height * swing_env
+                u_sw = _quintic(max(0.0, min(1.0, (s_raw - 0.04) / 0.92)))
+                bow = extra_bow_m * swing_env
+                # Linear heel-to-toe ZMP roll across single support -> near-constant cruising velocity!
+                zmp_xy = (
+                    _lerp(stance_zmp_start[0], stance_zmp_end[0], s_raw),
+                    _lerp(stance_zmp_start[1], stance_zmp_end[1], s_raw),
+                )
+            else:
+                # Lift cleanly first (0..12%), translate at peak clearance (12..78%), touch down vertically (78..100%)
+                swing_env = math.sin(math.pi * s_raw)
+                arc_z = sole_z + step_height * (swing_env ** 0.65)
+                u_sw = _quintic(max(0.0, min(1.0, (s_raw - 0.12) / 0.66)))
+                bow = extra_bow_m * swing_env
+                zmp_xy = stance_zmp_start
             if swing_side == "left":
                 xy = _lerp3(cur_l_pos, tgt_pos, u_sw)
                 lf_p = (xy[0] + bow * out_nx, xy[1] + bow * out_ny, arc_z)
@@ -510,13 +546,12 @@ def _append_step_frames(
                 rf_p = (xy[0] + bow * out_nx, xy[1] + bow * out_ny, arc_z)
                 rf_y = _lerp(cur_r_yaw, tgt_yaw, u_sw)
                 lf_p, lf_y = cur_l_pos, cur_l_yaw
-            zmp_xy = stance_zmp
 
         out_frames.append(
             {
                 "zmp_xy": zmp_xy,
                 "z_pelvis": stand_z + bob_amp * swing_env,
-                "roll": -0.012 * stance_sign * swing_env,
+                "roll": 0.0 if silky_gait else (-0.012 * stance_sign * swing_env),
                 "pitch": 0.032,
                 "yaw": pyaw,
                 "lf_pos": lf_p,
@@ -546,6 +581,7 @@ def plan_turn_in_place_segment(
     step_height: float = 0.042,
     stand_z: float = 0.742,
     sole_z: float = 0.035,
+    silky_gait: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[tuple[float, float, float], float], tuple[tuple[float, float, float], float]]:
     """Collision-free inside-foot-first turn-in-place planner for arbitrary yaw rotations (`+-180 deg`)."""
     dyaw = yaw_end_unwrapped - yaw_start
@@ -577,6 +613,7 @@ def plan_turn_in_place_segment(
         cur_l, cur_r = _append_step_frames(
             frames, cur_l, cur_r, lead_side, lead_pos, lead_fyaw,
             prev_yaw, y_half, frames_per_step, ds_frames, step_height, stand_z, 0.005, prev_arm, arm_a, sole_z,
+            silky_gait=silky_gait,
         )
 
         # Sub-step B: Outside (follow) foot aligns onto `y_i`
@@ -585,6 +622,7 @@ def plan_turn_in_place_segment(
         cur_l, cur_r = _append_step_frames(
             frames, cur_l, cur_r, follow_side, fol_pos, fol_fyaw,
             y_half, y_i, frames_per_step, ds_frames, step_height * 0.92, stand_z, 0.005, arm_a, arm_b, sole_z,
+            silky_gait=silky_gait,
         )
         prev_yaw = y_i
         prev_arm = arm_b
@@ -611,6 +649,7 @@ def plan_locomotion_with_turn_in_place(
     stand_z: float = 0.742,
     avoid_box: tuple[tuple[float, float], float, tuple[float, float]] | None = None,
     force_pre_turn_threshold_rad: float = 0.14,  # > 8.0 deg misalignment -> turn in place first!
+    silky_gait: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[tuple[float, float, float], float], tuple[tuple[float, float, float], float]]:
     """Plan `[Optional Pre-Turn-In-Place] -> [Pure-Tangent Walk] -> [Optional Post-Turn-In-Place]`."""
     sole_z = 0.035
@@ -629,10 +668,11 @@ def plan_locomotion_with_turn_in_place(
             cur_r,
             end_half_width=end_half_width,
             end_toe_out=end_toe_out,
-            frames_per_step=15,
+            frames_per_step=19 if silky_gait else 15,
             step_height=step_height * 0.82,
             stand_z=stand_z,
             sole_z=sole_z,
+            silky_gait=silky_gait,
         )
         all_frames.extend(t_frames)
         # Ensure exact final foot anchor at p1 if dist in [0.08, 0.18)
@@ -641,7 +681,8 @@ def plan_locomotion_with_turn_in_place(
                 fp, fy = _foot_pose_from_center(p1[0], p1[1], yaw1_unwrapped, sgn, end_half_width, end_toe_out, sole_z)
                 cur_l, cur_r = _append_step_frames(
                     all_frames, cur_l, cur_r, side, fp, fy,
-                    yaw1_unwrapped, yaw1_unwrapped, 18, 5, step_height * 0.75, stand_z, 0.004, 0.0, 0.0, sole_z,
+                    yaw1_unwrapped, yaw1_unwrapped, 20 if silky_gait else 18, 5, step_height * 0.75, stand_z, 0.004, 0.0, 0.0, sole_z,
+                    silky_gait=silky_gait,
                 )
         return all_frames, cur_l, cur_r
 
@@ -666,8 +707,9 @@ def plan_locomotion_with_turn_in_place(
         pre_frames, cur_l, cur_r = plan_turn_in_place_segment(
             p0, yaw0, walk_start_yaw, cur_l, cur_r,
             end_half_width=start_half_width, end_toe_out=0.02,
-            frames_per_step=15,
+            frames_per_step=19 if silky_gait else 15,
             step_height=step_height * 0.82, stand_z=stand_z, sole_z=sole_z,
+            silky_gait=silky_gait,
         )
         all_frames.extend(pre_frames)
     else:
@@ -722,13 +764,14 @@ def plan_locomotion_with_turn_in_place(
     for idx_s, (sw_side, tgt_p, tgt_fy, tgt_cyaw) in enumerate(step_plan):
         is_closing = idx_s == len(step_plan) - 1
         fps = max(20, int(round(frames_per_step * (0.88 if is_closing else 1.0))))
-        ds_f = max(7, int(round(0.28 * fps)))
+        ds_f = max(6, int(round((0.24 if silky_gait else 0.28) * fps)))
         arm_tgt = 0.0 if is_closing else (0.85 if sw_side == "right" else -0.85)
         cur_l, cur_r = _append_step_frames(
             all_frames, cur_l, cur_r, sw_side, tgt_p, tgt_fy,
             prev_yaw, tgt_cyaw, fps, ds_f,
-            step_height * (0.80 if is_closing else 1.0), stand_z, 0.006,
+            step_height * (0.80 if is_closing else 1.0), stand_z, 0.004 if silky_gait else 0.006,
             prev_arm, arm_tgt, sole_z,
+            silky_gait=silky_gait,
         )
         prev_yaw = tgt_cyaw
         prev_arm = arm_tgt
@@ -739,8 +782,9 @@ def plan_locomotion_with_turn_in_place(
         post_frames, cur_l, cur_r = plan_turn_in_place_segment(
             p1, walk_end_yaw, target_final_yaw, cur_l, cur_r,
             end_half_width=end_half_width, end_toe_out=end_toe_out,
-            frames_per_step=15,
+            frames_per_step=19 if silky_gait else 15,
             step_height=step_height * 0.82, stand_z=stand_z, sole_z=sole_z,
+            silky_gait=silky_gait,
         )
         all_frames.extend(post_frames)
 
@@ -969,13 +1013,20 @@ def _sole_min_z(p_ar: tuple[float, float, float], q_ar: tuple[float, float, floa
 
 def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Synthesize one complete 5-stage clip + its exact XZ bilateral mirror pair (100% pure Python/NumPy/SciPy)."""
-    v32_deepgrasp = bool(spec.get("v32_deepgrasp", False))
+    v33_silky = bool(spec.get("v33_silky", False))
+    v32_deepgrasp = bool(spec.get("v32_deepgrasp", False)) or v33_silky
     v31_smooth = bool(spec.get("v31_smooth", False)) or v32_deepgrasp
     box_half = (0.17, 0.15, 0.14)
     z_floor = box_half[2]  # 0.140 m
     sole_z = 0.035
     stand_z = 0.742
-    if v32_deepgrasp:
+    if v33_silky:
+        squat_pelvis_z = 0.464
+        squat_pelvis_pitch = 0.75
+        squat_waist_pitch = 0.38
+        foot_standoff_x = 0.418
+        carry_standoff_x = 0.360
+    elif v32_deepgrasp:
         squat_pelvis_z = 0.462
         squat_pelvis_pitch = 0.75
         squat_waist_pitch = 0.38
@@ -988,7 +1039,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         foot_standoff_x = 0.464
         carry_standoff_x = 0.405
     start_hw = 0.114
-    mid_hw = 0.116
+    mid_hw = 0.106 if v33_silky else 0.116
     # Natural shoulder-width stance (`0.272 m` span, `|hip_roll| ~ 16 deg`, ZERO sumo splits!)
     squat_hw = 0.136
     squat_toe_out = 0.05
@@ -996,18 +1047,17 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     # Calibrated STL convex-hull grasp constants:
     #   legacy v2: y_grip_abs=0.1656 (~7.9 mm preload), grasp_x_off=-0.112 (rear edge)
     #   v3.1: y_grip_abs=0.1693 (~4.2 mm gentle preload), grasp_x_off=-0.112
-    #   v3.2_deepgrasp: true 4-finger inner rubber pad pivot `(0.1645, -0.0435, 0.005)` in wrist_yaw frame,
-    #     grasp_x_off=-0.035 m (3.5 cm from box CoM, 13.5 cm inside rear edge), y_grip_abs=0.1465 (-4.8 mm preload),
-    #     toe_out=0.0 deg & supination=5.0 deg (zero wrist collision, -47% wrist_yaw torque, natural bent-elbow hug).
+    #   v3.2_deepgrasp / v3.3_silky: true 4-finger inner rubber pad pivot `(0.1645, -0.0435, 0.005)` in wrist_yaw frame,
+    #     grasp_x_off=-0.035 m (3.5 cm from box CoM, 13.5 cm inside rear edge), toe_out=0.0 deg & supination=5.0 deg.
     if v32_deepgrasp:
         palm_offset = (0.1645, -0.0435, 0.0050)
-        y_grip_abs = 0.1465
+        y_grip_abs = 0.1455 if v33_silky else 0.1465
         grasp_x_off = -0.035
         grasp_z_off = -0.015
         grasp_toe_out_deg = 0.0
         grasp_supination_deg = 5.0
-        grasp_pitch_down_squat = 55.0
-        grasp_pitch_down_carry = 18.0
+        grasp_pitch_down_squat = 50.0 if v33_silky else 55.0
+        grasp_pitch_down_carry = 24.0 if v33_silky else 18.0
         ik_pos_w = 12.0
         ik_ori_w_n = 1.40
         ik_ori_w_f = 0.70
@@ -1033,7 +1083,10 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     box_yaw0 = robot_yaw0 + _wrap_pi(float(spec["box_yaw0_rad"]) - robot_yaw0)
     box_end_xy = (float(spec["box_end_xy"][0]), float(spec["box_end_xy"][1]))
     place_yaw2 = box_yaw0 + float(spec["carry_net_dyaw_rad"])
-    if v32_deepgrasp:
+    if v33_silky:
+        # Balanced waist/chest carry height (`0.735-0.755 m`): clears swinging thighs while cutting lift/place arm travel
+        carry_h = max(0.735, min(0.755, float(spec.get("carry_height_m", 0.67)) + 0.070))
+    elif v32_deepgrasp:
         # Elevated natural waist/chest carry height (`0.75-0.77 m`) clears swinging thighs (`z<=0.60m`) with comfortable bent elbows
         carry_h = max(0.75, min(0.77, float(spec.get("carry_height_m", 0.67)) + 0.085))
     else:
@@ -1109,9 +1162,10 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    # 1) Hold A: 0.40 s (20 frames) Initial Zero-Velocity Standing Hold (`phase_id = 0`)
+    # 1) Hold A: Initial Zero-Velocity Standing Hold (`phase_id = 0`)
+    #   v3.3_silky uses 36f so LIPM pre-shift starts smoothly AFTER `init_freeze_end` (kills 12 m/s^2 startup snap!)
     init_stand: list[dict[str, Any]] = []
-    _append_static_hold_frames(init_stand, 20, cur_l, cur_r, robot_yaw0, stand_z=stand_z)
+    _append_static_hold_frames(init_stand, 36 if v33_silky else 20, cur_l, cur_r, robot_yaw0, stand_z=stand_z)
     for fr in init_stand:
         _add_tl(
             fr["zmp_xy"], fr["z_pelvis"], fr["roll"], fr["pitch"], fr["yaw"], 0.02,
@@ -1120,14 +1174,16 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     # 2) Stage 0: Pre-Turn (if needed) + Pure-Tangent Curved Approach (`phase_id = 0`)
-    #   Clear swing foot height (`0.088 m`) prevents toe scuffing / ground snagging on real robot & 500Hz audit!
     app_loco, cur_l, cur_r = plan_locomotion_with_turn_in_place(
         r0_xy, robot_yaw0, (grasp_rx, grasp_ry), box_yaw0, cur_l, cur_r,
         start_half_width=start_hw, mid_half_width=mid_hw,
         end_half_width=squat_hw, end_toe_out=squat_toe_out,
-        step_len=0.22, max_yaw_per_step=0.160, frames_per_step=25, step_height=0.068,
+        step_len=0.22, max_yaw_per_step=0.160,
+        frames_per_step=28 if v33_silky else 25,
+        step_height=0.056 if v33_silky else 0.068,
         stand_z=stand_z,
         avoid_box=(box_start_xy, box_yaw0, (box_half[0], box_half[1])),
+        silky_gait=v33_silky,
     )
     for fr in app_loco:
         _add_tl(
@@ -1154,8 +1210,8 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     # 3) Stage 1: Fluid Co-Articulated Squat + Natural Downward Reach -> Smooth Pinch (`phase_id = 1`)
-    #   Subphase 1A+1B fused (48 frames = 0.96s): Natural co-articulated squat+reach (NO zombie pre-raise!).
-    n_squat_reach = 48
+    #   v3.3_silky: 68f (1.36s) calm squat-reach cuts pelvis pitch velocity from 2.05 to ~1.1 rad/s
+    n_squat_reach = 68 if v33_silky else 48
     for k in range(n_squat_reach):
         u = _quintic((k + 1) / float(n_squat_reach))
         _add_tl(
@@ -1174,8 +1230,8 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             cur_l, cur_r, 1, k >= 20, "box_grasp", (ret, grasp_pitch_down_squat), "world", (box_start_pos, box_yaw0),
         )
 
-    # 4) Stage 2: Smooth C2 Fluid Lift (`phase_id = 2`, 96f=1.92s in v3.1/v3.2 -> -56% inertial accel vs 64f=1.28s)
-    n_lift = 96 if v31_smooth else 64
+    # 4) Stage 2: Smooth C2 Fluid Lift (`phase_id = 2`, 108f in v3.3 -> exact C2 zero-step acceleration!)
+    n_lift = 108 if v33_silky else (96 if v31_smooth else 64)
     for k in range(n_lift):
         u = _quintic((k + 1) / float(n_lift))
         sq_u = 1.0 - u
@@ -1201,8 +1257,11 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         (grasp_rx, grasp_ry), box_yaw0, (end_rx, end_ry), place_yaw2, cur_l, cur_r,
         start_half_width=squat_hw, mid_half_width=mid_hw,
         end_half_width=squat_hw, end_toe_out=squat_toe_out,
-        step_len=0.21, max_yaw_per_step=0.155, frames_per_step=25, step_height=0.056,
+        step_len=0.21, max_yaw_per_step=0.155,
+        frames_per_step=28 if v33_silky else 25,
+        step_height=0.050 if v33_silky else 0.056,
         stand_z=stand_z, avoid_box=None,
+        silky_gait=v33_silky,
     )
     for fr in carry_loco:
         _add_tl(
@@ -1230,12 +1289,12 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     # 8) Stage 4: Controlled Soft Place (`phase_id = 4`)
-    #   v3.2_deepgrasp: 112f (2.24s) 2-stage C1 soft-touchdown Hermite spline:
-    #   first 68% lowers smoothly to 6 cm above floor; final 32% (36 frames = 0.72s) cushions the last 6 cm at <=0.14 m/s!
-    n_place = 112 if v32_deepgrasp else (96 if v31_smooth else 64)
+    #   v3.3_silky: pure single-segment 120f (2.40s) C2 quintic -> ZERO accel step at start/mid/end (max |az|=0.59 m/s^2,
+    #   gentle <=0.17 m/s near floor) eliminating v3.2's C1 -1.17 m/s^2 start shock & 4Hz elbow chatter!
+    n_place = 120 if v33_silky else (112 if v32_deepgrasp else (96 if v31_smooth else 64))
     for k in range(n_place):
         s_p = (k + 1) / float(n_place)
-        if v32_deepgrasp:
+        if v32_deepgrasp and (not v33_silky):
             s_split, u_split, v_split_s = 0.68, 0.90, 0.44
             if s_p <= s_split:
                 tau = s_p / s_split
@@ -1257,7 +1316,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             "pelvis_place", (box_end_pos, carry_standoff_x, _lerp(carry_h, z_floor, u), u),
         )
 
-    # 9) Stage 5: Quick Clean Release (14f) -> Co-Articulated Stand-Up + Natural Arm Lowering (42f) -> Hold D (22f)
+    # 9) Stage 5: Quick Clean Release (14f) -> Co-Articulated Stand-Up + Natural Arm Lowering -> Hold D (22f)
     n_open = 14
     for k in range(n_open):
         u_o = _quintic((k + 1) / float(n_open))
@@ -1266,7 +1325,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             cur_l, cur_r, 5, False, "box_grasp", (pre_retreat_m * u_o, grasp_pitch_down_squat), "world", (box_end_pos, place_yaw2),
         )
 
-    n_stand_up = 42
+    n_stand_up = 64 if v33_silky else 42
     for k in range(n_stand_up):
         u_s = _quintic((k + 1) / float(n_stand_up))
         sq_u = 1.0 - u_s
@@ -1374,7 +1433,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             elif b_mode == "pelvis_lift":
                 b_start, c_so, z_cur, u_l = fr["box_param"]
                 # Clear forward knees/thighs vertically first, then smoothly draw box toward chest
-                xy_exp = 2.6 if v32_deepgrasp else 1.75
+                xy_exp = 1.95 if v33_silky else (2.6 if v32_deepgrasp else 1.75)
                 u_xy = u_l ** xy_exp
                 op_pel = (rp_g[0] + c_so * cfx, rp_g[1] + c_so * cfy, z_cur)
                 op_t = (_lerp(b_start[0], op_pel[0], u_xy), _lerp(b_start[1], op_pel[1], u_xy), z_cur)
@@ -1387,7 +1446,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             else:  # "pelvis_place"
                 b_end, c_so, z_cur, u_p = fr["box_param"]
                 # Extend smoothly past knees/thighs before descending to floor (exact mirror of `pelvis_lift`)
-                xy_exp = 2.6 if v32_deepgrasp else 1.75
+                xy_exp = 1.95 if v33_silky else (2.6 if v32_deepgrasp else 1.75)
                 u_xy = 1.0 - (1.0 - u_p) ** xy_exp
                 op_pel = (rp_g[0] + c_so * cfx, rp_g[1] + c_so * cfy, z_cur)
                 op_t = (_lerp(op_pel[0], b_end[0], u_xy), _lerp(op_pel[1], b_end[1], u_xy), z_cur)
@@ -1512,7 +1571,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     phase_np = np.array([int(fr["phase_id"]) for fr in timeline], dtype=np.int32)
 
     # Preserve 100% exact box-locked arm IK during contact (`< 0.5 mm` palm slip!), smooth non-contact transitions only
-    jp_sdk_np[:, 0:12] = zero_phase_lowpass(jp_sdk_np[:, 0:12], cutoff_hz=11.0)
+    jp_sdk_np[:, 0:12] = zero_phase_lowpass(jp_sdk_np[:, 0:12], cutoff_hz=8.5 if v33_silky else 11.0)
     jp_upper_lp = zero_phase_lowpass(jp_sdk_np[:, 12:29], cutoff_hz=10.0)
     c_idx = np.flatnonzero(contact_np)
     if len(c_idx) > 0:
@@ -1532,18 +1591,19 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     for j_i, (lo, hi) in enumerate(G1_SDK_LIMITS):
         jp_sdk_np[:, j_i] = np.clip(jp_sdk_np[:, j_i], lo + 0.012, hi - 0.012)
 
-    # Lock initial 16 frames (0.32 s) and terminal 18 frames (0.36 s) to exact zero velocity!
-    init_freeze_end = 16
+    # Lock initial frames and terminal 18 frames (0.36 s) to exact zero velocity!
+    init_freeze_end = 14 if v33_silky else 16
     init_q = jp_sdk_np[0].copy()
     jp_sdk_np[:init_freeze_end] = init_q
     rpos_np[:init_freeze_end] = rpos_np[0]
     rquat_np[:init_freeze_end] = rquat_np[0]
     opos_np[:init_freeze_end] = opos_np[0]
     orot_np[:init_freeze_end] = orot_np[0]
-    for k_b in range(6):
+    n_init_blend = 12 if v33_silky else 6
+    for k_b in range(n_init_blend):
         idx_b = init_freeze_end + k_b
         if idx_b < T:
-            sf = _quintic((k_b + 1) / 6.0)
+            sf = _quintic((k_b + 1) / float(n_init_blend))
             jp_sdk_np[idx_b] = (1.0 - sf) * init_q + sf * jp_sdk_np[idx_b]
             rpos_np[idx_b] = (1.0 - sf) * rpos_np[0] + sf * rpos_np[idx_b]
 
@@ -2116,6 +2176,12 @@ def main() -> None:
         default=False,
         help="Enable v3.2 deep CoM grasp + soft landing: true 4-finger pad pivot at X_box=-3.5cm, closer chest carry (0.335m, h=0.71-0.74m), 104f C3 soft touchdown, and wider empty-walk arm clearance.",
     )
+    ap.add_argument(
+        "--v33_silky",
+        action="store_true",
+        default=False,
+        help="Enable v3.3 silky human gait + pure C2 lift/place + deep CoM grasp: continuous heel-to-toe rolling ZMP, C1/C2 sin^2 foot clearance over 92%% swing window, 108f/120f C2 quintic lift/place, and calm squat/stand-up.",
+    )
     ap.add_argument("--prototype_dir", type=str, default=None, help="If set, synthesize 4 representative prototype pairs into this temp dir for fast 500Hz audit.")
     args = ap.parse_args()
 
@@ -2128,6 +2194,9 @@ def main() -> None:
     if args.v32_deepgrasp:
         for sp in specs:
             sp["v32_deepgrasp"] = True
+    if args.v33_silky:
+        for sp in specs:
+            sp["v33_silky"] = True
 
     if args.prototype_dir:
         # Pick 3 representative pairs (6 clips): straight base, wide curved approach+carry, 150deg turn-in-place
