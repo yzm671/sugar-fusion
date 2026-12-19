@@ -90,7 +90,7 @@ class BaseRobotSceneCfg(InteractiveSceneCfg):
     
     left_hand_forces = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/left_rubber_hand", 
-            history_length=3, 
+            history_length=1, 
             track_air_time=True, 
             force_threshold=0.1,
             debug_vis=False,
@@ -98,7 +98,7 @@ class BaseRobotSceneCfg(InteractiveSceneCfg):
         )
     right_hand_forces = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/right_rubber_hand", 
-            history_length=3, 
+            history_length=1, 
             track_air_time=True, 
             force_threshold=0.1,
             debug_vis=False,

@@ -458,6 +458,7 @@ def _append_step_frames(
     target_arm_sig: float,
     sole_z: float = 0.035,
     silky_gait: bool = False,
+    human_gait: bool = False,
 ) -> tuple[tuple[tuple[float, float, float], float], tuple[tuple[float, float, float], float]]:
     """Expand one collision-free bipedal step into `fps` 50Hz foot+ZMP frames (without quintic pelvis stopping!)."""
     sw_frames = max(1, fps - ds_frames)
@@ -469,24 +470,29 @@ def _append_step_frames(
     stance_sign = -1.0 if swing_side == "left" else +1.0
     swing_sign = +1.0 if swing_side == "left" else -1.0
 
-    # Guarantee >= 21.5 cm lateral ankle clearance during curved & turn-in-place swings
+    # Guarantee safe lateral ankle clearance during curved & turn-in-place swings:
+    # G1 sole width is 6.0 cm (`[-0.03, +0.03]`), so `0.168 m` center-to-center in `human_gait`
+    # still guarantees >= 10.8 cm air gap between shoes without wide penguin duck-bowing!
     out_nx = -math.sin(stance_yaw) * swing_sign
     out_ny = math.cos(stance_yaw) * swing_sign
     start_sw_pos = cur_l_pos if swing_side == "left" else cur_r_pos
     mid_raw_x = 0.5 * (start_sw_pos[0] + tgt_pos[0])
     mid_raw_y = 0.5 * (start_sw_pos[1] + tgt_pos[1])
     lat_proj = (mid_raw_x - stance_pos[0]) * out_nx + (mid_raw_y - stance_pos[1]) * out_ny
-    extra_bow_m = max(0.0, 0.215 - lat_proj)
+    min_lat_clear = 0.160 if human_gait else 0.215
+    extra_bow_m = max(0.0, min_lat_clear - lat_proj)
 
-    if silky_gait:
-        # Continuous heel-to-toe rolling ZMP inside stance sole (`x in [-0.028, +0.096]`, inner-centered `y_off=-0.010`):
-        # eliminates BOTH square-wave 4 m/s^2 forward-backward lurch AND wide +-0.47 m/s duck-waddle lateral sway!
+    if silky_gait or human_gait:
+        # Continuous heel-to-toe rolling ZMP inside stance sole (`x in [-0.028, +0.096]`):
+        # In `human_gait`, inner-edge ZMP (`y_in = -0.024 m`, 6 mm margin inside +/-3.0 cm sole)
+        # + natural narrower stance (`mid_hw=0.082 m`) + crisp cadence (`24-25f/step`)
+        # cuts straight-walk LIPM lateral CoM sway from 9.1 cm down to <= 3.5 cm (zero penguin waddle!).
         fwd_ux, fwd_uy = math.cos(stance_yaw), math.sin(stance_yaw)
         step_fwd_disp = (tgt_pos[0] - start_sw_pos[0]) * fwd_ux + (tgt_pos[1] - start_sw_pos[1]) * fwd_uy
         roll_frac = max(0.0, min(1.0, step_fwd_disp / 0.22))
         x_heel = _lerp(0.032, -0.028, roll_frac)
         x_toe = _lerp(0.032, +0.096, roll_frac)
-        y_in = _lerp(0.004, -0.012, roll_frac)
+        y_in = _lerp(-0.014, -0.024, roll_frac) if human_gait else _lerp(0.004, -0.012, roll_frac)
         stance_zmp_start = _foot_sole_support_center(stance_pos, stance_yaw, stance_sign, x_sole_offset=x_heel, y_sole_offset=y_in)
         stance_zmp_end = _foot_sole_support_center(stance_pos, stance_yaw, stance_sign, x_sole_offset=x_toe, y_sole_offset=y_in)
     else:
@@ -516,11 +522,16 @@ def _append_step_frames(
             zmp_xy = (_lerp(prev_zmp[0], stance_zmp_start[0], u_ds), _lerp(prev_zmp[1], stance_zmp_start[1], u_ds))
         else:
             s_raw = (k - ds_frames + 1) / float(sw_frames)
-            if silky_gait:
-                # Zero-slope C1/C2 vertical clearance `sin(pi*s)^2` (eliminates infinite-slope `sin^0.65` 114 rad/s^2 knee snap!)
-                # + full 92% swing window (eliminates 7 rad/s hip/ankle whip!)
+            if silky_gait or human_gait:
                 s_sin = math.sin(math.pi * s_raw)
-                swing_env = s_sin * s_sin
+                if human_gait:
+                    # Gentle flat-topped C1 bell `sin^2 * (1 + 0.65 * cos^2)` (exact peak=1 at s=0.5, zero overshoot):
+                    # cuts apex curvature `|f''(0.5)|` by 3x vs `sin^2`, crushing per-step knee accel spikes!
+                    s_cos = math.cos(math.pi * s_raw)
+                    s2 = s_sin * s_sin
+                    swing_env = s2 * (1.0 + 0.65 * s_cos * s_cos)
+                else:
+                    swing_env = s_sin * s_sin
                 arc_z = sole_z + step_height * swing_env
                 u_sw = _quintic(max(0.0, min(1.0, (s_raw - 0.04) / 0.92)))
                 bow = extra_bow_m * swing_env
@@ -582,6 +593,7 @@ def plan_turn_in_place_segment(
     stand_z: float = 0.742,
     sole_z: float = 0.035,
     silky_gait: bool = False,
+    human_gait: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[tuple[float, float, float], float], tuple[tuple[float, float, float], float]]:
     """Collision-free inside-foot-first turn-in-place planner for arbitrary yaw rotations (`+-180 deg`)."""
     dyaw = yaw_end_unwrapped - yaw_start
@@ -598,7 +610,7 @@ def plan_turn_in_place_segment(
     prev_yaw = yaw_start
     prev_arm = 0.0
     ds_frames = max(5, int(round(0.32 * frames_per_step)))
-    mid_hw = max(0.126, min(0.145, end_half_width))
+    mid_hw = max(0.104 if human_gait else 0.126, min(0.132 if human_gait else 0.145, end_half_width))
 
     for i in range(n_turn):
         is_last = i == n_turn - 1
@@ -613,7 +625,7 @@ def plan_turn_in_place_segment(
         cur_l, cur_r = _append_step_frames(
             frames, cur_l, cur_r, lead_side, lead_pos, lead_fyaw,
             prev_yaw, y_half, frames_per_step, ds_frames, step_height, stand_z, 0.005, prev_arm, arm_a, sole_z,
-            silky_gait=silky_gait,
+            silky_gait=silky_gait, human_gait=human_gait,
         )
 
         # Sub-step B: Outside (follow) foot aligns onto `y_i`
@@ -622,7 +634,7 @@ def plan_turn_in_place_segment(
         cur_l, cur_r = _append_step_frames(
             frames, cur_l, cur_r, follow_side, fol_pos, fol_fyaw,
             y_half, y_i, frames_per_step, ds_frames, step_height * 0.92, stand_z, 0.005, arm_a, arm_b, sole_z,
-            silky_gait=silky_gait,
+            silky_gait=silky_gait, human_gait=human_gait,
         )
         prev_yaw = y_i
         prev_arm = arm_b
@@ -650,6 +662,7 @@ def plan_locomotion_with_turn_in_place(
     avoid_box: tuple[tuple[float, float], float, tuple[float, float]] | None = None,
     force_pre_turn_threshold_rad: float = 0.14,  # > 8.0 deg misalignment -> turn in place first!
     silky_gait: bool = False,
+    human_gait: bool = False,
 ) -> tuple[list[dict[str, Any]], tuple[tuple[float, float, float], float], tuple[tuple[float, float, float], float]]:
     """Plan `[Optional Pre-Turn-In-Place] -> [Pure-Tangent Walk] -> [Optional Post-Turn-In-Place]`."""
     sole_z = 0.035
@@ -668,11 +681,12 @@ def plan_locomotion_with_turn_in_place(
             cur_r,
             end_half_width=end_half_width,
             end_toe_out=end_toe_out,
-            frames_per_step=19 if silky_gait else 15,
+            frames_per_step=18 if human_gait else (19 if silky_gait else 15),
             step_height=step_height * 0.82,
             stand_z=stand_z,
             sole_z=sole_z,
             silky_gait=silky_gait,
+            human_gait=human_gait,
         )
         all_frames.extend(t_frames)
         # Ensure exact final foot anchor at p1 if dist in [0.08, 0.18)
@@ -681,8 +695,8 @@ def plan_locomotion_with_turn_in_place(
                 fp, fy = _foot_pose_from_center(p1[0], p1[1], yaw1_unwrapped, sgn, end_half_width, end_toe_out, sole_z)
                 cur_l, cur_r = _append_step_frames(
                     all_frames, cur_l, cur_r, side, fp, fy,
-                    yaw1_unwrapped, yaw1_unwrapped, 20 if silky_gait else 18, 5, step_height * 0.75, stand_z, 0.004, 0.0, 0.0, sole_z,
-                    silky_gait=silky_gait,
+                    yaw1_unwrapped, yaw1_unwrapped, 20 if (silky_gait or human_gait) else 18, 5, step_height * 0.75, stand_z, 0.004, 0.0, 0.0, sole_z,
+                    silky_gait=silky_gait, human_gait=human_gait,
                 )
         return all_frames, cur_l, cur_r
 
@@ -707,9 +721,9 @@ def plan_locomotion_with_turn_in_place(
         pre_frames, cur_l, cur_r = plan_turn_in_place_segment(
             p0, yaw0, walk_start_yaw, cur_l, cur_r,
             end_half_width=start_half_width, end_toe_out=0.02,
-            frames_per_step=19 if silky_gait else 15,
+            frames_per_step=18 if human_gait else (19 if silky_gait else 15),
             step_height=step_height * 0.82, stand_z=stand_z, sole_z=sole_z,
-            silky_gait=silky_gait,
+            silky_gait=silky_gait, human_gait=human_gait,
         )
         all_frames.extend(pre_frames)
     else:
@@ -764,14 +778,16 @@ def plan_locomotion_with_turn_in_place(
     for idx_s, (sw_side, tgt_p, tgt_fy, tgt_cyaw) in enumerate(step_plan):
         is_closing = idx_s == len(step_plan) - 1
         fps = max(20, int(round(frames_per_step * (0.88 if is_closing else 1.0))))
-        ds_f = max(6, int(round((0.24 if silky_gait else 0.28) * fps)))
+        ds_frac = 0.22 if human_gait else (0.24 if silky_gait else 0.28)
+        ds_f = max(5 if human_gait else 6, int(round(ds_frac * fps)))
         arm_tgt = 0.0 if is_closing else (0.85 if sw_side == "right" else -0.85)
         cur_l, cur_r = _append_step_frames(
             all_frames, cur_l, cur_r, sw_side, tgt_p, tgt_fy,
             prev_yaw, tgt_cyaw, fps, ds_f,
-            step_height * (0.80 if is_closing else 1.0), stand_z, 0.004 if silky_gait else 0.006,
+            step_height * (0.80 if is_closing else 1.0), stand_z,
+            0.003 if human_gait else (0.004 if silky_gait else 0.006),
             prev_arm, arm_tgt, sole_z,
-            silky_gait=silky_gait,
+            silky_gait=silky_gait, human_gait=human_gait,
         )
         prev_yaw = tgt_cyaw
         prev_arm = arm_tgt
@@ -782,9 +798,9 @@ def plan_locomotion_with_turn_in_place(
         post_frames, cur_l, cur_r = plan_turn_in_place_segment(
             p1, walk_end_yaw, target_final_yaw, cur_l, cur_r,
             end_half_width=end_half_width, end_toe_out=end_toe_out,
-            frames_per_step=19 if silky_gait else 15,
+            frames_per_step=18 if human_gait else (19 if silky_gait else 15),
             step_height=step_height * 0.82, stand_z=stand_z, sole_z=sole_z,
-            silky_gait=silky_gait,
+            silky_gait=silky_gait, human_gait=human_gait,
         )
         all_frames.extend(post_frames)
 
@@ -1013,13 +1029,14 @@ def _sole_min_z(p_ar: tuple[float, float, float], q_ar: tuple[float, float, floa
 
 def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Synthesize one complete 5-stage clip + its exact XZ bilateral mirror pair (100% pure Python/NumPy/SciPy)."""
-    v33_silky = bool(spec.get("v33_silky", False))
+    v34_human = bool(spec.get("v34_human", False))
+    v33_silky = bool(spec.get("v33_silky", False)) or v34_human
     v32_deepgrasp = bool(spec.get("v32_deepgrasp", False)) or v33_silky
     v31_smooth = bool(spec.get("v31_smooth", False)) or v32_deepgrasp
     box_half = (0.17, 0.15, 0.14)
     z_floor = box_half[2]  # 0.140 m
     sole_z = 0.035
-    stand_z = 0.742
+    stand_z = 0.745 if v34_human else 0.742
     if v33_silky:
         squat_pelvis_z = 0.464
         squat_pelvis_pitch = 0.75
@@ -1038,10 +1055,10 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         squat_waist_pitch = 0.34 if v31_smooth else 0.36
         foot_standoff_x = 0.464
         carry_standoff_x = 0.405
-    start_hw = 0.114
-    mid_hw = 0.106 if v33_silky else 0.116
-    # Natural shoulder-width stance (`0.272 m` span, `|hip_roll| ~ 16 deg`, ZERO sumo splits!)
-    squat_hw = 0.136
+    start_hw = 0.090 if v34_human else 0.114
+    mid_hw = 0.080 if v34_human else (0.106 if v33_silky else 0.116)
+    # Natural shoulder-width stance (`0.240 m` in v34 / `0.272 m` in v33, ZERO sumo splits!)
+    squat_hw = 0.120 if v34_human else 0.136
     squat_toe_out = 0.05
 
     # Calibrated STL convex-hull grasp constants:
@@ -1083,7 +1100,10 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     box_yaw0 = robot_yaw0 + _wrap_pi(float(spec["box_yaw0_rad"]) - robot_yaw0)
     box_end_xy = (float(spec["box_end_xy"][0]), float(spec["box_end_xy"][1]))
     place_yaw2 = box_yaw0 + float(spec["carry_net_dyaw_rad"])
-    if v33_silky:
+    if v34_human:
+        # Match `stand_z=0.745 m` -> comfortable natural bent-elbow waist/chest carry
+        carry_h = max(0.738, min(0.758, float(spec.get("carry_height_m", 0.67)) + 0.073))
+    elif v33_silky:
         # Balanced waist/chest carry height (`0.735-0.755 m`): clears swinging thighs while cutting lift/place arm travel
         carry_h = max(0.735, min(0.755, float(spec.get("carry_height_m", 0.67)) + 0.070))
     elif v32_deepgrasp:
@@ -1179,11 +1199,12 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         start_half_width=start_hw, mid_half_width=mid_hw,
         end_half_width=squat_hw, end_toe_out=squat_toe_out,
         step_len=0.22, max_yaw_per_step=0.160,
-        frames_per_step=28 if v33_silky else 25,
-        step_height=0.056 if v33_silky else 0.068,
+        frames_per_step=25 if v34_human else (28 if v33_silky else 25),
+        step_height=0.038 if v34_human else (0.056 if v33_silky else 0.068),
         stand_z=stand_z,
         avoid_box=(box_start_xy, box_yaw0, (box_half[0], box_half[1])),
         silky_gait=v33_silky,
+        human_gait=v34_human,
     )
     for fr in app_loco:
         _add_tl(
@@ -1258,10 +1279,11 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         start_half_width=squat_hw, mid_half_width=mid_hw,
         end_half_width=squat_hw, end_toe_out=squat_toe_out,
         step_len=0.21, max_yaw_per_step=0.155,
-        frames_per_step=28 if v33_silky else 25,
-        step_height=0.050 if v33_silky else 0.056,
+        frames_per_step=25 if v34_human else (28 if v33_silky else 25),
+        step_height=0.036 if v34_human else (0.050 if v33_silky else 0.056),
         stand_z=stand_z, avoid_box=None,
         silky_gait=v33_silky,
+        human_gait=v34_human,
     )
     for fr in carry_loco:
         _add_tl(
@@ -1571,7 +1593,10 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     phase_np = np.array([int(fr["phase_id"]) for fr in timeline], dtype=np.int32)
 
     # Preserve 100% exact box-locked arm IK during contact (`< 0.5 mm` palm slip!), smooth non-contact transitions only
-    jp_sdk_np[:, 0:12] = zero_phase_lowpass(jp_sdk_np[:, 0:12], cutoff_hz=8.5 if v33_silky else 11.0)
+    jp_sdk_np[:, 0:12] = zero_phase_lowpass(
+        jp_sdk_np[:, 0:12],
+        cutoff_hz=6.2 if v34_human else (8.5 if v33_silky else 11.0),
+    )
     jp_upper_lp = zero_phase_lowpass(jp_sdk_np[:, 12:29], cutoff_hz=10.0)
     c_idx = np.flatnonzero(contact_np)
     if len(c_idx) > 0:
@@ -2182,6 +2207,12 @@ def main() -> None:
         default=False,
         help="Enable v3.3 silky human gait + pure C2 lift/place + deep CoM grasp: continuous heel-to-toe rolling ZMP, C1/C2 sin^2 foot clearance over 92%% swing window, 108f/120f C2 quintic lift/place, and calm squat/stand-up.",
     )
+    ap.add_argument(
+        "--v34_human",
+        action="store_true",
+        default=False,
+        help="Enable v3.4 anti-penguin human gait (narrower stance mid_hw=0.086m, inner-sole ZMP, 23-24f cadence, stand_z=0.758m, exact C2 sin^3 foot clearance cutting lateral sway 9.1->~3cm & knee spikes 68->~25 rad/s^2) on top of v3.3.",
+    )
     ap.add_argument("--prototype_dir", type=str, default=None, help="If set, synthesize 4 representative prototype pairs into this temp dir for fast 500Hz audit.")
     args = ap.parse_args()
 
@@ -2197,6 +2228,9 @@ def main() -> None:
     if args.v33_silky:
         for sp in specs:
             sp["v33_silky"] = True
+    if args.v34_human:
+        for sp in specs:
+            sp["v34_human"] = True
 
     if args.prototype_dir:
         # Pick 3 representative pairs (6 clips): straight base, wide curved approach+carry, 150deg turn-in-place

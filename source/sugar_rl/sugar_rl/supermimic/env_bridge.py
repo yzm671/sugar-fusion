@@ -25,7 +25,9 @@ from torch import Tensor
 
 from .hoi_task import (
     CONTACT_DIM,
+    FORCE_NORM_MAX_N,
     FUTURE_FRAMES,
+    LOG1P_FORCE_MAX,
     PRIVILEGED_OBS_DIM,
     PRIVILEGED_OBS_SLICES,
     RefFrame,
@@ -639,6 +641,7 @@ class SugarEnvBridge:
         )
         self._undesired_body_ids = torch.tensor(undesired_ids, dtype=torch.long, device=self.device)
         self._undesired_thresh = self.profile.undesired_threshold
+        self._hoi_force_thresh = 0.1
         self.profile.num_undesired_bodies = max(1, len(undesired_ids))
 
     def _sync_live_reward_params(self) -> None:
@@ -649,6 +652,12 @@ class SugarEnvBridge:
         term_names = getattr(rew_mgr, "_term_names", [])
         term_cfgs = getattr(rew_mgr, "_term_cfgs", [])
         cfg_map = dict(zip(term_names, term_cfgs))
+
+        if "hoi_contact" in cfg_map:
+            hc = cfg_map["hoi_contact"]
+            self.profile.hoi_weight = float(hc.weight)
+            if isinstance(getattr(hc, "params", None), dict) and "threshold" in hc.params:
+                self._hoi_force_thresh = float(hc.params["threshold"])
 
         if "undesired_contacts" in cfg_map:
             uc = cfg_map["undesired_contacts"]
@@ -778,16 +787,24 @@ class SugarEnvBridge:
 
     @torch.no_grad()
     def get_ground_truth_contacts(self) -> Tensor:
-        """Read 5-D contact targets `[hoi_obj, feet_obj, lf_gnd, rf_gnd, undesired_fraction]` in [0, 1]."""
+        """Read 7-D contact targets `[hoi_obj, feet_obj, lf_gnd, rf_gnd, undesired_fraction, lh_f_norm, rh_f_norm]` in [0, 1]."""
         sensors = self.env.scene.sensors
         out = torch.zeros((self.num_envs, CONTACT_DIM), dtype=torch.float32, device=self.device)
 
-        def _obj_force_active(sensor_name: str, thresh: float = 0.1) -> Tensor:
+        def _obj_force_mag(sensor_name: str, instant_only: bool = False) -> Tensor:
             f_hist = sensors[sensor_name].data.force_matrix_w_history  # [N, H, B, 1, 3]
-            return f_hist[:, :, :, 0, :].norm(dim=-1).sum(dim=2).max(dim=1)[0] > thresh
+            if instant_only:
+                # Index 0 is the latest physics step (kills 60ms max-history blindness during mid-air drops!)
+                return f_hist[:, 0, :, 0, :].norm(dim=-1).sum(dim=1)
+            return f_hist[:, :, :, 0, :].norm(dim=-1).sum(dim=2).max(dim=1)[0]
 
-        lh = _obj_force_active("left_hand_forces")
-        rh = _obj_force_active("right_hand_forces")
+        def _obj_force_active(sensor_name: str, thresh: float = 0.1, instant_only: bool = False) -> Tensor:
+            return _obj_force_mag(sensor_name, instant_only=instant_only) > thresh
+
+        lh_force_n = _obj_force_mag("left_hand_forces", instant_only=True)
+        rh_force_n = _obj_force_mag("right_hand_forces", instant_only=True)
+        lh = lh_force_n > self._hoi_force_thresh
+        rh = rh_force_n > self._hoi_force_thresh
         lf_obj = _obj_force_active("left_foot_forces")
         rf_obj = _obj_force_active("right_foot_forces")
 
@@ -815,6 +832,9 @@ class SugarEnvBridge:
         out[:, 2] = lf_gnd.float()
         out[:, 3] = rf_gnd.float()
         out[:, 4] = undes_frac.clamp(0.0, 1.0)
+        if CONTACT_DIM >= 7:
+            out[:, 5] = (torch.log1p(lh_force_n.clamp(0.0, FORCE_NORM_MAX_N)) / LOG1P_FORCE_MAX).clamp(0.0, 1.0)
+            out[:, 6] = (torch.log1p(rh_force_n.clamp(0.0, FORCE_NORM_MAX_N)) / LOG1P_FORCE_MAX).clamp(0.0, 1.0)
         return out
 
     @torch.no_grad()

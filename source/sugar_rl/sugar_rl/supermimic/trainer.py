@@ -107,6 +107,9 @@ class SuperMimicTrainCfg:
     grip_lock_weight: float = 0.0                    # Unilateral anti-release & normal grip-chatter lock during contact
     arm_vel_limit_weight: float = 0.0                # Excess arm-whip velocity barrier + pelvis roll/pitch velocity lock
     roll_angle_weight: float = 0.0                   # Pelvis+torso yaw-invariant roll/pitch angle error lock (kills carry waddle)
+    bilateral_force_weight: float = 0.0              # Differentiable WM continuous bilateral hand force band [8, 22] N
+    action_snap_weight: float = 0.0                  # Hard smooth barrier against >3.4 deg/20ms snaps & >35 rad/s^2 qdd spikes
+    ankle_spring_weight: float = 0.0                 # Limits stance-ankle PD loaded-spring error (>0.18 rad) preventing toe-off snap
     deep_grasp_pad: bool = False                     # Align wrist->pad & palm->box offsets to v3.2 deep CoM grasp
     grav_bias_lim: float = 0.0                       # Optional episodic IMU tilt bias (0.0 = disabled by default in v2)
     cam_delay2_prob: float = 0.0                     # Optional 2-step camera pose delay (0.0 = disabled by default in v2)
@@ -457,6 +460,9 @@ class SuperMimicTrainer:
         self.task.grip_lock_weight = float(self.cfg.grip_lock_weight)
         self.task.arm_vel_limit_weight = float(self.cfg.arm_vel_limit_weight)
         self.task.roll_angle_weight = float(self.cfg.roll_angle_weight)
+        self.task.bilateral_force_weight = float(self.cfg.bilateral_force_weight)
+        self.task.action_snap_weight = float(self.cfg.action_snap_weight)
+        self.task.ankle_spring_weight = float(self.cfg.ankle_spring_weight)
         self.task.set_deep_grasp_pad(bool(self.cfg.deep_grasp_pad))
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
@@ -1148,12 +1154,25 @@ class SuperMimicTrainer:
                 nom_std,
                 mask=m_t,
             )
-            c_bce_raw = F.binary_cross_entropy_with_logits(c_logits, contacts[:, t], reduction="none").mean(dim=-1)
+            if c_logits.shape[-1] >= 7 and contacts.shape[-1] >= 7:
+                c_bce_raw = F.binary_cross_entropy_with_logits(
+                    c_logits[:, :5], contacts[:, t, :5], reduction="none"
+                ).mean(dim=-1)
+                f_pred = torch.sigmoid(c_logits[:, 5:7])
+                c_force_raw = F.smooth_l1_loss(
+                    f_pred, contacts[:, t, 5:7], beta=0.05, reduction="none"
+                ).mean(dim=-1)
+                c_loss_raw = c_bce_raw + 2.0 * c_force_raw
+            else:
+                n_c = min(int(c_logits.shape[-1]), int(contacts.shape[-1]))
+                c_loss_raw = F.binary_cross_entropy_with_logits(
+                    c_logits[:, :n_c], contacts[:, t, :n_c], reduction="none"
+                ).mean(dim=-1)
             if m_t is not None:
                 m_denom = m_t.sum().clamp_min(1.0)
-                l_c = (c_bce_raw * m_t).sum() / m_denom
+                l_c = (c_loss_raw * m_t).sum() / m_denom
             else:
-                l_c = c_bce_raw.mean()
+                l_c = c_loss_raw.mean()
 
             if has_term_sup:
                 ref_t = RefFrame(

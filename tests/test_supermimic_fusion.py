@@ -4005,6 +4005,94 @@ def test_30_g1_sim2real_vcradle_zeroslip_and_onboard_camera() -> None:
     print("[PASS] Test 30: G1 Sim2Real V-cradle grasp, zero-slip gradients, palm-FK blindspot & onboard camera lag/ZOH BPTT")
 
 
+def test_31_v34_bilateral_force_action_snap_ankle_spring_and_dr() -> None:
+    """Verify v3.4 7-D bilateral force WM head, tight grip_lock, action_snap, ankle_spring & box_spec DR wiring."""
+    from dataclasses import replace
+    from sugar_rl.supermimic.hoi_task import FORCE_NORM_MAX_N, LOG1P_FORCE_MAX
+
+    torch.manual_seed(3100)
+    assert CONTACT_DIM == 7
+    fk = FastTreeKinematics(device=DEVICE)
+    b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=4, device=DEVICE)
+    m_ids = torch.zeros(4, dtype=torch.long, device=DEVICE)
+    t_s = torch.zeros(4, dtype=torch.long, device=DEVICE)
+    ref0 = b_ref.motion_ref.get_frame(m_ids, t_s)
+    ref_c1 = replace(ref0, contact_label=torch.ones(4, device=DEVICE))
+    ref_c0 = replace(ref0, contact_label=torch.zeros(4, device=DEVICE))
+    s0 = b_ref.get_joint_state().detach()
+    a0 = torch.zeros(4, 29, device=DEVICE)
+
+    # 1. Bilateral continuous force-band penalty [8 N, 22 N] + differentiable gradient through contact_logits[:, 5:7]
+    task_bf = SugarHOITask(fk, "CarryBox", stage="refiner", bilateral_force_weight=1.2, deep_grasp_pad=True)
+
+    def _make_logits(fn_l: float, fn_r: float) -> Tensor:
+        p = torch.full((4, CONTACT_DIM), 0.5, device=DEVICE)
+        p[:, 0] = 0.99
+        p[:, 5] = max(1e-4, min(1.0 - 1e-4, math.log1p(max(0.0, min(fn_l, FORCE_NORM_MAX_N))) / LOG1P_FORCE_MAX))
+        p[:, 6] = max(1e-4, min(1.0 - 1e-4, math.log1p(max(0.0, min(fn_r, FORCE_NORM_MAX_N))) / LOG1P_FORCE_MAX))
+        return torch.logit(p)
+
+    l_good = _make_logits(14.0, 14.0)
+    l_drop = _make_logits(0.0, 0.0).requires_grad_(True)
+    l_one = _make_logits(14.0, 2.0)
+    l_over = _make_logits(32.0, 32.0)
+
+    r_good, _, _ = task_bf.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c1, contact_logits=l_good, imagination_shaping=True)
+    r_drop, _, _ = task_bf.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c1, contact_logits=l_drop, imagination_shaping=True)
+    r_one, _, _ = task_bf.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c1, contact_logits=l_one, imagination_shaping=True)
+    r_over, _, _ = task_bf.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c1, contact_logits=l_over, imagination_shaping=True)
+    assert float((r_good - r_drop).min().item()) > 0.05, "Zero-force mid-air drop was not strongly penalized!"
+    assert float((r_good - r_one).min().item()) > 0.01, "One-hand force sag (2 N) was not penalized!"
+    assert float((r_good - r_over).min().item()) > 0.005, "Over-squeeze (32 N) was not penalized!"
+    r_drop.sum().backward()
+    assert l_drop.grad is not None and float(l_drop.grad[:, 5:7].min().item()) > 0.0, "Force gradient should push Fn UP!"
+
+    # Sticky drag when c_label=0 should be penalized
+    r_rel_clean, _, _ = task_bf.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c0, contact_logits=_make_logits(0.0, 0.0), imagination_shaping=True)
+    r_rel_sticky, _, _ = task_bf.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c0, contact_logits=l_good, imagination_shaping=True)
+    assert float((r_rel_clean - r_rel_sticky).min().item()) > 0.01, "Sticky hand drag after release not penalized!"
+
+    # 2. Action-snap wall: silent at <=3.4 deg/20ms, strongly penalizes 22 deg single-step elbow whip!
+    task_snap = SugarHOITask(fk, "CarryBox", stage="refiner", action_snap_weight=1.5)
+    a_small = a0.clone()
+    a_small[:, 0] = 0.02 / float(fk.action_scale[0].item())  # 1.1 deg (< 3.4 deg deadband)
+    a_whip = a0.clone()
+    a_whip[:, 0] = 0.386 / float(fk.action_scale[0].item())  # 22.1 deg snap!
+    r_zero, _, _ = task_snap.compute_reward_and_termination(s0, s0, a0, a0, ref_cur=ref_c0, imagination_shaping=True)
+    r_small, _, _ = task_snap.compute_reward_and_termination(s0, s0, a_small, a0, ref_cur=ref_c0, imagination_shaping=True)
+    r_whip, _, _ = task_snap.compute_reward_and_termination(s0, s0, a_whip, a0, ref_cur=ref_c0, imagination_shaping=True)
+    assert float((r_zero - r_whip).min().item()) > 0.80, "22 deg single-step action snap must incur huge penalty!"
+    assert float((r_zero - r_small).abs().max().item()) < 0.02, "Small 1.1 deg move should not hit snap wall!"
+
+    # 3. Ankle loaded-spring limiter: silent at <=0.18 rad, penalizes +0.66 rad (+38 deg) stance-ankle spring!
+    task_ank = SugarHOITask(fk, "CarryBox", stage="refiner", ankle_spring_weight=0.8)
+    assert task_ank._ankle_joint_ids.numel() == 4
+    ank0 = int(task_ank._ankle_joint_ids[0].item())
+    a_ank_ok = ((s0[:, 7:36] - fk.default_joint_pos.unsqueeze(0)) / fk.action_scale.unsqueeze(0)).detach()
+    a_ank_spring = a_ank_ok.clone()
+    a_ank_spring[:, ank0] += 0.66 / float(fk.action_scale[ank0].item())
+    r_ank_ok, _, _ = task_ank.compute_reward_and_termination(s0, s0, a_ank_ok, a_ank_ok, ref_cur=ref_c0, imagination_shaping=True)
+    r_ank_bad, _, _ = task_ank.compute_reward_and_termination(s0, s0, a_ank_spring, a_ank_spring, ref_cur=ref_c0, imagination_shaping=True)
+    assert float((r_ank_ok - r_ank_bad).min().item()) > 0.25, "+38 deg stance-ankle spring not strongly penalized!"
+
+    # 4. End-to-end trainer smoke with 7-D WM Huber force loss + v3.4 shaping weights
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        cfg_v34 = SuperMimicTrainCfg(
+            steps_per_env=4, replay_capacity=16, wm_hidden_dims=(64, 64), actor_hidden_dims=(64, 32),
+            wm_seq_len=3, wm_updates_per_iter=2, wm_batch_size=8, wm_warmup_iters=0,
+            imagination_horizon=4, policy_updates_per_iter=1, policy_batch_size=4,
+            bilateral_force_weight=1.2, action_snap_weight=1.5, ankle_spring_weight=0.8,
+            grip_lock_weight=0.6, stand_still_weight=0.35, deep_grasp_pad=True, enable_tensorboard=False,
+        )
+        t_v34 = SuperMimicTrainer(b_ref, log_dir=tmp / "ref_v34", cfg=cfg_v34)
+        out_p = t_v34.learn(max_iterations=2)
+        assert out_p.is_file()
+        assert t_v34._raw_world_model.contact_head.out_features == 7
+
+    print("[PASS] Test 31: v3.4 7-D bilateral force WM head, action-snap wall, ankle-spring limiter & end-to-end BPTT")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -4037,4 +4125,5 @@ if __name__ == "__main__":
     test_28_carrybox_unified_workflow_and_save_interval()
     test_29_crash_guards_and_upright_completion_gates()
     test_30_g1_sim2real_vcradle_zeroslip_and_onboard_camera()
-    print("\nALL 30 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_31_v34_bilateral_force_action_snap_ankle_spring_and_dr()
+    print("\nALL 31 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

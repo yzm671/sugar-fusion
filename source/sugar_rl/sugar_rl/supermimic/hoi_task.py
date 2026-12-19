@@ -13,6 +13,7 @@ Unifies:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -63,7 +64,9 @@ DELTA_DIM = ROBOT_DELTA_DIM + OBJ_DELTA_DIM  # 82
 
 WM_STATE_FEAT_DIM = 123  # robot(71) + obj_rel(16) + contact_pts_in_obj(21) + anticol_pts_in_obj(15)
 TERM_FEAT_DIM = 9        # [d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]
-CONTACT_DIM = 5          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired]
+CONTACT_DIM = 7          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired, lh_force_norm, rh_force_norm]
+FORCE_NORM_MAX_N: float = 40.0
+LOG1P_FORCE_MAX: float = math.log1p(FORCE_NORM_MAX_N)
 
 # Indices inside `SUGAR_TRACKED_BODY_NAMES` for key anti-collision links:
 # [7]=torso_link, [9]=left_elbow_link, [10]=left_wrist_yaw_link, [12]=right_elbow_link, [13]=right_wrist_yaw_link
@@ -278,6 +281,9 @@ class SugarHOITask:
         grip_lock_weight: float = 0.0,
         arm_vel_limit_weight: float = 0.0,
         roll_angle_weight: float = 0.0,
+        bilateral_force_weight: float = 0.0,
+        action_snap_weight: float = 0.0,
+        ankle_spring_weight: float = 0.0,
         deep_grasp_pad: bool = False,
     ) -> None:
         self.fk = fk
@@ -295,6 +301,9 @@ class SugarHOITask:
         self.grip_lock_weight = float(grip_lock_weight)
         self.arm_vel_limit_weight = float(arm_vel_limit_weight)
         self.roll_angle_weight = float(roll_angle_weight)
+        self.bilateral_force_weight = float(bilateral_force_weight)
+        self.action_snap_weight = float(action_snap_weight)
+        self.ankle_spring_weight = float(ankle_spring_weight)
         self.deep_grasp_pad = bool(deep_grasp_pad)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
@@ -321,6 +330,12 @@ class SugarHOITask:
             if ("shoulder" in jn or "elbow" in jn or "wrist" in jn)
         ]
         self._arm_joint_ids = torch.tensor(arm_ids, dtype=torch.long, device=dev)
+        ankle_ids = [
+            idx
+            for idx, jn in enumerate(fk.env_joint_names)
+            if "ankle" in jn
+        ]
+        self._ankle_joint_ids = torch.tensor(ankle_ids, dtype=torch.long, device=dev)
 
     def set_deep_grasp_pad(self, enabled: bool) -> None:
         """Align wrist->contact-pad and palm-mid->box-center offsets to v3.2 deep CoM grasp or legacy v2/v3.1."""
@@ -350,6 +365,7 @@ class SugarHOITask:
         self._extra_torque_weights = self._extra_torque_weights.to(dev)
         self._extra_rate_weights = self._extra_rate_weights.to(dev)
         self._arm_joint_ids = self._arm_joint_ids.to(dev)
+        self._ankle_joint_ids = self._ankle_joint_ids.to(dev)
         return self
 
     # ------------------------------------------------------------------
@@ -1404,6 +1420,23 @@ class SugarHOITask:
             extra_rate_pen = -0.18 * (self._extra_rate_weights * (((raw_action - prev_raw_action) - ref_da_sh) ** 2)).sum(dim=-1)
             unscaled_reward = unscaled_reward + extra_tau_pen + extra_rate_pen
 
+            if self.action_snap_weight > 0.0:
+                # Hard smooth barrier against single-step action jumps (> 0.06 rad = 3.4 deg/20ms beyond ref vel)
+                # AND excessive 50Hz joint acceleration (> 35 rad/s^2) — kills 22 deg elbow whip & 680 rad/s^2 ankle snaps!
+                dq_tgt_excess = (raw_action - prev_raw_action) * act_scale_safe - (ref_target.joint_vel * self.step_dt)
+                snap_over = (dq_tgt_excess.abs() - 0.06).clamp_min(0.0)
+                pen_snap = ((snap_over / 0.05) ** 2).sum(dim=-1)
+                qdd_over = (qdd_approx.abs() - 35.0).clamp_min(0.0)
+                pen_qdd_wall = 0.0020 * (qdd_over ** 2).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.action_snap_weight * (pen_snap + pen_qdd_wall)
+
+            if self.ankle_spring_weight > 0.0 and self._ankle_joint_ids.numel() > 0:
+                # Prevent stance ankles from pre-loading +38 deg PD springs that violently snap at toe-off!
+                ank_pd_err = (q_sp[:, self._ankle_joint_ids] - q_next[:, self._ankle_joint_ids]).abs()
+                ank_over = (ank_pd_err - 0.18).clamp_min(0.0)
+                pen_ank_spring = ((ank_over / 0.10) ** 2).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.ankle_spring_weight * pen_ank_spring
+
             # Fine-grained ankle clearance Z tracking (indices [3, 6] = left/right ankle_roll_link)
             err_fz = ((body_pos_rel_w[:, [3, 6], 2] - fk_next.tracked_pos_w[:, [3, 6], 2]) ** 2).sum(dim=-1)
             unscaled_reward = unscaled_reward + 0.25 * torch.exp(-err_fz / (0.06**2))
@@ -1521,17 +1554,42 @@ class SugarHOITask:
                         slip_xz_sq = (v_slip_obj[..., 0] ** 2 + 1.5 * (v_slip_obj[..., 2] ** 2)).mean(dim=-1)
                         unscaled_reward = unscaled_reward - self.palm_slip_weight * c_label * slip_xz_sq
                     if self.grip_lock_weight > 0.0:
-                        # Rotation-invariant unilateral anti-release wall (with 1.0 cm preload deadband) + normal chatter damping:
-                        # Deadband absorbs reference palm-into-box static preload (~4-8 mm) so BPTT never fights
-                        # the rigid box wall (avoiding 30+ N loaded-spring arm recoil), while still locking against true lift-off.
+                        # Tight rotation-invariant unilateral anti-release wall (2 mm deadband in deep_grasp_pad
+                        # so -5.5 mm preload stays >= -3.5 mm pressed; scaled per 5 mm so 8 mm open-air drop pays ~4.3!)
                         ref_xy = ref_palm_in_obj[..., :2]  # (B, 2, 2)
                         ref_xy_norm = torch.sqrt((ref_xy ** 2).sum(dim=-1, keepdim=True) + 1e-8)
                         u_out = ref_xy / ref_xy_norm  # (B, 2, 2) outward unit normal per palm in box XY
-                        outward_gap = ((((palm_in_obj[..., :2] - ref_xy) * u_out).sum(dim=-1)) - 0.010).clamp_min(0.0)  # (B, 2)
+                        deadband_m = 0.002 if self.deep_grasp_pad else 0.010
+                        outward_gap = ((((palm_in_obj[..., :2] - ref_xy) * u_out).sum(dim=-1)) - deadband_m).clamp_min(0.0)  # (B, 2)
                         v_normal = (v_slip_obj[..., :2] * u_out).sum(dim=-1)  # (B, 2)
-                        pen_open = 250.0 * (outward_gap ** 2).sum(dim=-1)
-                        pen_chatter = 1.5 * (v_normal ** 2).mean(dim=-1)
+                        if self.deep_grasp_pad:
+                            pen_open = 1.5 * ((outward_gap / 0.005) ** 2).sum(dim=-1)
+                        else:
+                            pen_open = 250.0 * (outward_gap ** 2).sum(dim=-1)
+                        pen_chatter = 2.0 * (v_normal ** 2).mean(dim=-1)
                         unscaled_reward = unscaled_reward - self.grip_lock_weight * c_label * (pen_open + pen_chatter)
+                if (
+                    self.bilateral_force_weight > 0.0
+                    and contact_logits is not None
+                    and contact_logits.shape[-1] >= 7
+                ):
+                    # Differentiable continuous bilateral hand-on-box clamping force band [8 N, 22 N]:
+                    # directly trains WM-BPTT to maintain unbroken >= 8 N per hand through lift, walk, AND put-down!
+                    fn_l = torch.expm1(torch.sigmoid(contact_logits[:, 5]) * LOG1P_FORCE_MAX)
+                    fn_r = torch.expm1(torch.sigmoid(contact_logits[:, 6]) * LOG1P_FORCE_MAX)
+                    f_floor = 8.0
+                    short_l = ((f_floor - fn_l) / f_floor).clamp_min(0.0)
+                    short_r = ((f_floor - fn_r) / f_floor).clamp_min(0.0)
+                    pen_drop = 1.6 * (short_l ** 2 + short_r ** 2)
+                    f_ceil = 22.0
+                    over_l = ((fn_l - f_ceil) / 10.0).clamp_min(0.0)
+                    over_r = ((fn_r - f_ceil) / 10.0).clamp_min(0.0)
+                    pen_over = 0.35 * (over_l ** 2 + over_r ** 2)
+                    pen_asym = 0.20 * (((fn_l - fn_r) / 10.0) ** 2)
+                    pen_sticky = 0.30 * (1.0 - c_label) * (((fn_l + fn_r) / 10.0) ** 2)
+                    unscaled_reward = unscaled_reward - self.bilateral_force_weight * (
+                        c_label * (pen_drop + pen_over + pen_asym) + pen_sticky
+                    )
                 if self.obj_level_weight > 0.0:
                     # Sharp box level-orientation alignment & tight palm clamp to prevent lift tilt / slanted placement
                     z_tilt_err = ((R_obj_w[:, :, 2] - R_ref_obj_w[:, :, 2]) ** 2).sum(dim=-1)

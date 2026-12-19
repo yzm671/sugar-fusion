@@ -248,6 +248,30 @@ parser.add_argument(
     help="Pelvis & torso yaw-invariant roll/pitch tilt angle error penalty weight in BPTT (e.g. 10.0 to eliminate 1 Hz carry waddle).",
 )
 parser.add_argument(
+    "--bilateral_force_weight",
+    type=float,
+    default=0.0,
+    help="Differentiable WM continuous bilateral hand-on-box force band [8, 22] N weight in BPTT (e.g. 1.0).",
+)
+parser.add_argument(
+    "--action_snap_weight",
+    type=float,
+    default=0.0,
+    help="Smooth wall penalizing >3.4 deg/20ms single-step action jumps & >35 rad/s^2 joint accel spikes (e.g. 1.5).",
+)
+parser.add_argument(
+    "--ankle_spring_weight",
+    type=float,
+    default=0.0,
+    help="Penalty on excess stance-ankle PD loaded-spring error (>0.18 rad) killing toe-off snaps (e.g. 0.8).",
+)
+parser.add_argument(
+    "--push_scale",
+    type=float,
+    default=1.0,
+    help="Scale factor on interval push_robot/push_object velocity ranges (0.0 disables, e.g. 0.15 for calm Refiner).",
+)
+parser.add_argument(
     "--deep_grasp_pad",
     action="store_true",
     default=False,
@@ -423,6 +447,22 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             env_cfg.commands.motion.teacher_motion_folder,
         )
 
+    # Optional calm perturbation scaling (e.g. --push_scale 0.15 for silky Stage 1 Refiner, 1.0 for Stage 3 Tracker)
+    p_scale = float(args_cli.push_scale)
+    if p_scale != 1.0 and hasattr(env_cfg, "events"):
+        for ev_name in ("push_robot", "push_object"):
+            ev_term = getattr(env_cfg.events, ev_name, None)
+            if ev_term is None:
+                continue
+            if p_scale <= 0.0:
+                setattr(env_cfg.events, ev_name, None)
+            elif isinstance(getattr(ev_term, "params", None), dict) and "velocity_range" in ev_term.params:
+                ev_term.params["velocity_range"] = {
+                    k: (float(v[0]) * p_scale, float(v[1]) * p_scale)
+                    for k, v in ev_term.params["velocity_range"].items()
+                }
+        print(f"[SuperMimic] Scaled interval push_robot/push_object disturbances by push_scale={p_scale:.3f}")
+
     if args_cli.log_dir is not None:
         log_dir = os.path.abspath(args_cli.log_dir)
     else:
@@ -534,6 +574,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         grip_lock_weight=args_cli.grip_lock_weight,
         arm_vel_limit_weight=args_cli.arm_vel_limit_weight,
         roll_angle_weight=args_cli.roll_angle_weight,
+        bilateral_force_weight=args_cli.bilateral_force_weight,
+        action_snap_weight=args_cli.action_snap_weight,
+        ankle_spring_weight=args_cli.ankle_spring_weight,
         deep_grasp_pad=bool(args_cli.deep_grasp_pad),
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,

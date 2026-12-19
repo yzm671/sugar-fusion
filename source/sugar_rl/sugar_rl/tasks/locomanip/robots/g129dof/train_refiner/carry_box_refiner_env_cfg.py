@@ -107,7 +107,7 @@ class RewardsCfg(BaseRewardsCfg):
                 "right_hand_forces",
             ),
             "command_name": "motion",
-            "threshold": 0.1,
+            "threshold": 1.5,
         },
     )
 
