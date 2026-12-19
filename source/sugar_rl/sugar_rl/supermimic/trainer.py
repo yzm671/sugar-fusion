@@ -106,6 +106,8 @@ class SuperMimicTrainCfg:
     palm_slip_weight: float = 0.35                   # Tangential palm-on-box zero-slip penalty weight during contact
     grip_lock_weight: float = 0.0                    # Unilateral anti-release & normal grip-chatter lock during contact
     arm_vel_limit_weight: float = 0.0                # Excess arm-whip velocity barrier + pelvis roll/pitch velocity lock
+    roll_angle_weight: float = 0.0                   # Pelvis+torso yaw-invariant roll/pitch angle error lock (kills carry waddle)
+    deep_grasp_pad: bool = False                     # Align wrist->pad & palm->box offsets to v3.2 deep CoM grasp
     grav_bias_lim: float = 0.0                       # Optional episodic IMU tilt bias (0.0 = disabled by default in v2)
     cam_delay2_prob: float = 0.0                     # Optional 2-step camera pose delay (0.0 = disabled by default in v2)
     cam_delay3_prob: float = 0.0                     # Optional 3-step camera pose delay (0.0 = disabled by default in v2)
@@ -454,6 +456,8 @@ class SuperMimicTrainer:
         self.task.palm_slip_weight = float(self.cfg.palm_slip_weight)
         self.task.grip_lock_weight = float(self.cfg.grip_lock_weight)
         self.task.arm_vel_limit_weight = float(self.cfg.arm_vel_limit_weight)
+        self.task.roll_angle_weight = float(self.cfg.roll_angle_weight)
+        self.task.set_deep_grasp_pad(bool(self.cfg.deep_grasp_pad))
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
         obs_policy_sample = bridge.current_obs_dict["policy"]

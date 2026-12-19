@@ -859,6 +859,11 @@ def solve_box_locked_arm_ik(
     palm_fwd_tgt_w: tuple[float, float, float],
     side: str,
     max_iters: int = 22,
+    palm_offset: tuple[float, float, float] = (0.1035, -0.0270, 0.0040),
+    pos_w: float = 9.0,
+    ori_w_n: float = 0.90,
+    ori_w_f: float = 0.35,
+    ergo_prior_override: tuple[float, ...] | None = None,
 ) -> list[float]:
     """Sub-millimeter 7-DoF box-locked arm IK (`pos_w = 9.0`) with ergonomic elbow-down nullspace prior."""
     is_left = side == "left"
@@ -866,19 +871,23 @@ def solve_box_locked_arm_ik(
     lims = [(lo + 0.015, hi - 0.015) for lo, hi in G1_SDK_LIMITS[base : base + 7]]
     arm = [max(lims[i][0], min(lims[i][1], float(arm_seed[i]))) for i in range(7)]
     sy = 1.0 if is_left else -1.0
-    ergo_prior = (-0.45, sy * 0.20, sy * 0.08, 0.85, -sy * 0.06, -0.45, -sy * 0.08)
-    ergo_weights = (2.0e-3, 4.0e-3, 9.0e-3, 3.0e-3, 4.0e-3, 1.5e-3, 2.0e-3)
+    if ergo_prior_override is not None:
+        ergo_prior = ergo_prior_override
+        ergo_weights = (2.0e-3, 9.0e-2, 1.5e-2, 3.0e-3, 4.0e-3, 1.5e-3, 2.0e-3)
+    else:
+        ergo_prior = (-0.45, sy * 0.20, sy * 0.08, 0.85, -sy * 0.06, -0.45, -sy * 0.08)
+        ergo_weights = (2.0e-3, 4.0e-3, 9.0e-3, 3.0e-3, 4.0e-3, 1.5e-3, 2.0e-3)
 
     eps = 1.0e-3
-    pos_w = 9.0
-    ori_w_n = 0.90
-    ori_w_f = 0.35
     lm_damp = 2.5e-3
     w_smooth = 2.5e-3
     n_loc = (0.0, -1.0, 0.0) if is_left else (0.0, 1.0, 0.0)
+    p_ox, p_oy, p_oz = palm_offset
 
     def _res(a7: list[float]) -> tuple[float, ...]:
-        p_p, q_p = _arm_palm_fk_from_torso(p_torso, q_torso, a7, side)
+        p_p, q_p = _arm_palm_fk_from_torso(
+            p_torso, q_torso, a7, side, palm_offset_x=p_ox, palm_offset_y=p_oy, palm_offset_z=p_oz
+        )
         d = _vsub(palm_target_w, p_p)
         cur_n = _qapply(q_p, n_loc)
         cur_f = _qapply(q_p, (1.0, 0.0, 0.0))
@@ -960,29 +969,62 @@ def _sole_min_z(p_ar: tuple[float, float, float], q_ar: tuple[float, float, floa
 
 def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     """Synthesize one complete 5-stage clip + its exact XZ bilateral mirror pair (100% pure Python/NumPy/SciPy)."""
-    v31_smooth = bool(spec.get("v31_smooth", False))
+    v32_deepgrasp = bool(spec.get("v32_deepgrasp", False))
+    v31_smooth = bool(spec.get("v31_smooth", False)) or v32_deepgrasp
     box_half = (0.17, 0.15, 0.14)
     z_floor = box_half[2]  # 0.140 m
     sole_z = 0.035
     stand_z = 0.742
-    squat_pelvis_z = 0.470 if v31_smooth else 0.462
-    squat_pelvis_pitch = 0.72 if v31_smooth else 0.76
-    squat_waist_pitch = 0.34 if v31_smooth else 0.36
-    foot_standoff_x = 0.464
-    carry_standoff_x = 0.405
+    if v32_deepgrasp:
+        squat_pelvis_z = 0.462
+        squat_pelvis_pitch = 0.75
+        squat_waist_pitch = 0.38
+        foot_standoff_x = 0.410
+        carry_standoff_x = 0.355
+    else:
+        squat_pelvis_z = 0.470 if v31_smooth else 0.462
+        squat_pelvis_pitch = 0.72 if v31_smooth else 0.76
+        squat_waist_pitch = 0.34 if v31_smooth else 0.36
+        foot_standoff_x = 0.464
+        carry_standoff_x = 0.405
     start_hw = 0.114
     mid_hw = 0.116
     # Natural shoulder-width stance (`0.272 m` span, `|hip_roll| ~ 16 deg`, ZERO sumo splits!)
     squat_hw = 0.136
     squat_toe_out = 0.05
 
-    # Calibrated STL convex-hull V-cradle grasp constants:
-    #   legacy v2: y_grip_abs=0.1656 (~7.9 mm preload); v3.1: y_grip_abs=0.1693 (~4.2 mm gentle preload, zero wrist_pitch clip)
-    y_grip_abs = 0.1693 if v31_smooth else 0.1656
-    grasp_x_off = -0.112
-    grasp_z_off = -0.020
-    grasp_toe_out_deg = 2.0
-    grasp_supination_deg = 10.5
+    # Calibrated STL convex-hull grasp constants:
+    #   legacy v2: y_grip_abs=0.1656 (~7.9 mm preload), grasp_x_off=-0.112 (rear edge)
+    #   v3.1: y_grip_abs=0.1693 (~4.2 mm gentle preload), grasp_x_off=-0.112
+    #   v3.2_deepgrasp: true 4-finger inner rubber pad pivot `(0.1645, -0.0435, 0.005)` in wrist_yaw frame,
+    #     grasp_x_off=-0.035 m (3.5 cm from box CoM, 13.5 cm inside rear edge), y_grip_abs=0.1465 (-4.8 mm preload),
+    #     toe_out=0.0 deg & supination=5.0 deg (zero wrist collision, -47% wrist_yaw torque, natural bent-elbow hug).
+    if v32_deepgrasp:
+        palm_offset = (0.1645, -0.0435, 0.0050)
+        y_grip_abs = 0.1465
+        grasp_x_off = -0.035
+        grasp_z_off = -0.015
+        grasp_toe_out_deg = 0.0
+        grasp_supination_deg = 5.0
+        grasp_pitch_down_squat = 55.0
+        grasp_pitch_down_carry = 18.0
+        ik_pos_w = 12.0
+        ik_ori_w_n = 1.40
+        ik_ori_w_f = 0.70
+        ik_max_iters = 30
+    else:
+        palm_offset = (0.1035, -0.0270, 0.0040)
+        y_grip_abs = 0.1693 if v31_smooth else 0.1656
+        grasp_x_off = -0.112
+        grasp_z_off = -0.020
+        grasp_toe_out_deg = 2.0
+        grasp_supination_deg = 10.5
+        grasp_pitch_down_squat = 0.0
+        grasp_pitch_down_carry = 0.0
+        ik_pos_w = 9.0
+        ik_ori_w_n = 0.90
+        ik_ori_w_f = 0.35
+        ik_max_iters = 22
     pre_retreat_m = 0.074
 
     r0_xy = (float(spec["robot_start_xy"][0]), float(spec["robot_start_xy"][1]))
@@ -991,7 +1033,11 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     box_yaw0 = robot_yaw0 + _wrap_pi(float(spec["box_yaw0_rad"]) - robot_yaw0)
     box_end_xy = (float(spec["box_end_xy"][0]), float(spec["box_end_xy"][1]))
     place_yaw2 = box_yaw0 + float(spec["carry_net_dyaw_rad"])
-    carry_h = max(0.66, min(0.69, float(spec.get("carry_height_m", 0.67))))
+    if v32_deepgrasp:
+        # Elevated natural waist/chest carry height (`0.75-0.77 m`) clears swinging thighs (`z<=0.60m`) with comfortable bent elbows
+        carry_h = max(0.75, min(0.77, float(spec.get("carry_height_m", 0.67)) + 0.085))
+    else:
+        carry_h = max(0.66, min(0.69, float(spec.get("carry_height_m", 0.67))))
 
     fwd0_x, fwd0_y = math.cos(box_yaw0), math.sin(box_yaw0)
     grasp_rx = box_start_xy[0] - foot_standoff_x * fwd0_x
@@ -1004,8 +1050,13 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     box_end_pos = (box_end_xy[0], box_end_xy[1], z_floor)
 
     relaxed_arms = list(DEFAULT_SDK_JOINTS[15:29])
-    relaxed_arms[0], relaxed_arms[1], relaxed_arms[3] = 0.16, 0.18, 0.98
-    relaxed_arms[7], relaxed_arms[8], relaxed_arms[10] = 0.16, -0.18, 0.98
+    if v32_deepgrasp:
+        # Slightly wider relaxed shoulder_roll (+-0.23 vs +-0.18) eliminates empty-walk hand/hip graze
+        relaxed_arms[0], relaxed_arms[1], relaxed_arms[3] = 0.16, 0.23, 0.98
+        relaxed_arms[7], relaxed_arms[8], relaxed_arms[10] = 0.16, -0.23, 0.98
+    else:
+        relaxed_arms[0], relaxed_arms[1], relaxed_arms[3] = 0.16, 0.18, 0.98
+        relaxed_arms[7], relaxed_arms[8], relaxed_arms[10] = 0.16, -0.18, 0.98
 
     # High knee-clearing pre-reach joint waypoint (`shoulder_pitch=-0.85, shoulder_roll=+-0.42, elbow=0.92`)
     high_clear_arms = [
@@ -1120,18 +1171,19 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         ret = pre_retreat_m * (1.0 - u_c)
         _add_tl(
             grasp_zmp, squat_pelvis_z, 0.0, squat_pelvis_pitch, box_yaw0, squat_waist_pitch,
-            cur_l, cur_r, 1, k >= 20, "box_grasp", ret, "world", (box_start_pos, box_yaw0),
+            cur_l, cur_r, 1, k >= 20, "box_grasp", (ret, grasp_pitch_down_squat), "world", (box_start_pos, box_yaw0),
         )
 
-    # 4) Stage 2: Smooth C2 Fluid Lift (`phase_id = 2`, 96f=1.92s in v3.1 -> -56% inertial accel vs 64f=1.28s)
+    # 4) Stage 2: Smooth C2 Fluid Lift (`phase_id = 2`, 96f=1.92s in v3.1/v3.2 -> -56% inertial accel vs 64f=1.28s)
     n_lift = 96 if v31_smooth else 64
     for k in range(n_lift):
         u = _quintic((k + 1) / float(n_lift))
         sq_u = 1.0 - u
+        pd_k = _lerp(grasp_pitch_down_squat, grasp_pitch_down_carry, u)
         _add_tl(
             grasp_zmp, _lerp(stand_z, squat_pelvis_z, sq_u), 0.0,
             _lerp(0.032, squat_pelvis_pitch, sq_u), box_yaw0, _lerp(0.02, squat_waist_pitch, sq_u),
-            cur_l, cur_r, 2, True, "box_grasp", 0.0,
+            cur_l, cur_r, 2, True, "box_grasp", (0.0, pd_k),
             "pelvis_lift", (box_start_pos, carry_standoff_x, _lerp(z_floor, carry_h, u), u),
         )
 
@@ -1141,7 +1193,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     for _ in range(n_hold_b):
         _add_tl(
             grasp_zmp, stand_z, 0.0, 0.032, box_yaw0, 0.02,
-            cur_l, cur_r, 2, True, "box_grasp", 0.0, "pelvis_follow", (carry_standoff_x, carry_h),
+            cur_l, cur_r, 2, True, "box_grasp", (0.0, grasp_pitch_down_carry), "pelvis_follow", (carry_standoff_x, carry_h),
         )
 
     # 6) Stage 3: Steered Carry Walk / Box-Carrying Turn-in-Place (`phase_id = 3`)
@@ -1156,7 +1208,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         _add_tl(
             fr["zmp_xy"], fr["z_pelvis"], fr["roll"], fr["pitch"], fr["yaw"], 0.02,
             (fr["lf_pos"], fr["lf_yaw"]), (fr["rf_pos"], fr["rf_yaw"]),
-            3, True, "box_grasp", 0.0, "pelvis_follow", (carry_standoff_x, carry_h),
+            3, True, "box_grasp", (0.0, grasp_pitch_down_carry), "pelvis_follow", (carry_standoff_x, carry_h),
         )
 
     # 7) Hold C: Natural brief pre-place settle (16f = 0.32s; 28f on static-hold subset)
@@ -1174,17 +1226,34 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         zk = (_lerp(prev_zmp_c[0], place_zmp[0], u), _lerp(prev_zmp_c[1], place_zmp[1], u))
         _add_tl(
             zk, stand_z, 0.0, 0.032, place_yaw2, 0.02,
-            cur_l, cur_r, 3, True, "box_grasp", 0.0, "pelvis_follow", (carry_standoff_x, carry_h),
+            cur_l, cur_r, 3, True, "box_grasp", (0.0, grasp_pitch_down_carry), "pelvis_follow", (carry_standoff_x, carry_h),
         )
 
-    # 8) Stage 4: Controlled C2 Soft Place (`phase_id = 4`, 96f=1.92s in v3.1 -> -56% inertial accel vs 64f=1.28s)
-    n_place = 96 if v31_smooth else 64
+    # 8) Stage 4: Controlled Soft Place (`phase_id = 4`)
+    #   v3.2_deepgrasp: 112f (2.24s) 2-stage C1 soft-touchdown Hermite spline:
+    #   first 68% lowers smoothly to 6 cm above floor; final 32% (36 frames = 0.72s) cushions the last 6 cm at <=0.14 m/s!
+    n_place = 112 if v32_deepgrasp else (96 if v31_smooth else 64)
     for k in range(n_place):
-        u = _quintic((k + 1) / float(n_place))
+        s_p = (k + 1) / float(n_place)
+        if v32_deepgrasp:
+            s_split, u_split, v_split_s = 0.68, 0.90, 0.44
+            if s_p <= s_split:
+                tau = s_p / s_split
+                m1 = v_split_s * s_split
+                u = (3.0 * tau * tau - 2.0 * tau * tau * tau) * u_split + (tau * tau * tau - tau * tau) * m1
+            else:
+                tau = (s_p - s_split) / (1.0 - s_split)
+                m0 = v_split_s * (1.0 - s_split)
+                du_rem = 1.0 - u_split
+                u = u_split + (3.0 * tau * tau - 2.0 * tau * tau * tau) * du_rem + (tau * tau * tau - 2.0 * tau * tau + tau) * m0
+            u = max(0.0, min(1.0, u))
+        else:
+            u = _quintic(s_p)
+        pd_k = _lerp(grasp_pitch_down_carry, grasp_pitch_down_squat, u)
         _add_tl(
             place_zmp, _lerp(stand_z, squat_pelvis_z, u), 0.0,
             _lerp(0.032, squat_pelvis_pitch, u), place_yaw2, _lerp(0.02, squat_waist_pitch, u),
-            cur_l, cur_r, 4, True, "box_grasp", 0.0,
+            cur_l, cur_r, 4, True, "box_grasp", (0.0, pd_k),
             "pelvis_place", (box_end_pos, carry_standoff_x, _lerp(carry_h, z_floor, u), u),
         )
 
@@ -1194,7 +1263,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         u_o = _quintic((k + 1) / float(n_open))
         _add_tl(
             place_zmp, squat_pelvis_z, 0.0, squat_pelvis_pitch, place_yaw2, squat_waist_pitch,
-            cur_l, cur_r, 5, False, "box_grasp", pre_retreat_m * u_o, "world", (box_end_pos, place_yaw2),
+            cur_l, cur_r, 5, False, "box_grasp", (pre_retreat_m * u_o, grasp_pitch_down_squat), "world", (box_end_pos, place_yaw2),
         )
 
     n_stand_up = 42
@@ -1259,7 +1328,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         low_wide_gt = _compute_calibrated_box_grasp_targets(
             box_start_pos, box_yaw0, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
             x_offset_m=grasp_x_off, z_offset_m=grasp_z_off, toe_out_deg=grasp_toe_out_deg,
-            supination_deg=grasp_supination_deg,
+            pitch_down_deg=grasp_pitch_down_squat, supination_deg=grasp_supination_deg,
         )
         end_high_wide_gt = _compute_calibrated_box_grasp_targets(
             box_end_pos, place_yaw2, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
@@ -1268,8 +1337,12 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
         end_low_wide_gt = _compute_calibrated_box_grasp_targets(
             box_end_pos, place_yaw2, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
             x_offset_m=grasp_x_off, z_offset_m=grasp_z_off, toe_out_deg=grasp_toe_out_deg,
-            supination_deg=grasp_supination_deg,
+            pitch_down_deg=grasp_pitch_down_squat, supination_deg=grasp_supination_deg,
         )
+        ergo_squat_l = (-0.85, +0.62, -0.18, 1.05, 0.0, -0.15, 0.0)
+        ergo_squat_r = (-0.85, -0.62, +0.18, 1.05, 0.0, -0.15, 0.0)
+        ergo_carry_l = (-0.25, +0.34, +0.06, 0.60, 0.0, -0.15, 0.0)
+        ergo_carry_r = (-0.25, -0.34, -0.06, 0.60, 0.0, -0.15, 0.0)
 
         for t, fr in enumerate(timeline):
             yw = float(yaw_smooth[t])
@@ -1300,8 +1373,9 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 op_t, oyaw_t = fr["box_param"]
             elif b_mode == "pelvis_lift":
                 b_start, c_so, z_cur, u_l = fr["box_param"]
-                # Clear forward knees vertically first, then smoothly draw box toward chest (`u_xy = u_l ** 1.75`)
-                u_xy = u_l ** 1.75
+                # Clear forward knees/thighs vertically first, then smoothly draw box toward chest
+                xy_exp = 2.6 if v32_deepgrasp else 1.75
+                u_xy = u_l ** xy_exp
                 op_pel = (rp_g[0] + c_so * cfx, rp_g[1] + c_so * cfy, z_cur)
                 op_t = (_lerp(b_start[0], op_pel[0], u_xy), _lerp(b_start[1], op_pel[1], u_xy), z_cur)
                 oyaw_t = yw
@@ -1312,8 +1386,9 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 oyaw_t = yw
             else:  # "pelvis_place"
                 b_end, c_so, z_cur, u_p = fr["box_param"]
-                # Extend smoothly past knees before descending to floor (exact mirror of `pelvis_lift`)
-                u_xy = 1.0 - (1.0 - u_p) ** 1.75
+                # Extend smoothly past knees/thighs before descending to floor (exact mirror of `pelvis_lift`)
+                xy_exp = 2.6 if v32_deepgrasp else 1.75
+                u_xy = 1.0 - (1.0 - u_p) ** xy_exp
                 op_pel = (rp_g[0] + c_so * cfx, rp_g[1] + c_so * cfy, z_cur)
                 op_t = (_lerp(op_pel[0], b_end[0], u_xy), _lerp(op_pel[1], b_end[1], u_xy), z_cur)
                 oyaw_t = yw
@@ -1322,9 +1397,21 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
             a_mode = fr["arm_mode"]
             a_param = fr["arm_param"]
 
-            # Clean neutral inner-corridor arm seed (`shoulder_roll=+-0.22, shoulder_yaw=+-0.05, elbow=0.75`)
-            seed_corridor_l = [-0.65, +0.22, +0.06, 0.78, -0.08, -0.48, -0.15]
-            seed_corridor_r = [-0.65, -0.22, -0.06, 0.78, +0.08, -0.48, +0.15]
+            # Clean elbow-out corridor arm seed (clears outer thighs/knees cleanly in deep squat!)
+            if v32_deepgrasp:
+                seed_corridor_l = [-0.85, +0.62, -0.18, 1.00, 0.0, -0.15, 0.0]
+                seed_corridor_r = [-0.85, -0.62, +0.18, 1.00, 0.0, -0.15, 0.0]
+            else:
+                seed_corridor_l = [-0.65, +0.22, +0.06, 0.78, -0.08, -0.48, -0.15]
+                seed_corridor_r = [-0.65, -0.22, -0.06, 0.78, +0.08, -0.48, +0.15]
+
+            # Interpolate elbow-out ergo prior cleanly with squat depth so elbows stay outside thighs & relaxed during carry
+            if v32_deepgrasp:
+                w_carry = max(0.0, min(1.0, (rp_g[2] - squat_pelvis_z) / max(1e-3, stand_z - squat_pelvis_z)))
+                ergo_l = tuple(_lerp(a, b, w_carry) for a, b in zip(ergo_squat_l, ergo_carry_l))
+                ergo_r = tuple(_lerp(a, b, w_carry) for a, b in zip(ergo_squat_r, ergo_carry_r))
+            else:
+                ergo_l, ergo_r = None, None
 
             if a_mode == "swing":
                 sig = float(a_param)
@@ -1334,8 +1421,14 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 arm_j[7] = relaxed_arms[7] + 0.24 * sig
                 arm_j[10] = relaxed_arms[10] - 0.14 * max(0.0, -sig)
                 q_frame[15:29] = arm_j
-                stand_end_lp, ql_s = _arm_palm_fk_from_torso(p_tor, q_tor, arm_j[0:7], "left")
-                stand_end_rp, qr_s = _arm_palm_fk_from_torso(p_tor, q_tor, arm_j[7:14], "right")
+                stand_end_lp, ql_s = _arm_palm_fk_from_torso(
+                    p_tor, q_tor, arm_j[0:7], "left",
+                    palm_offset_x=palm_offset[0], palm_offset_y=palm_offset[1], palm_offset_z=palm_offset[2],
+                )
+                stand_end_rp, qr_s = _arm_palm_fk_from_torso(
+                    p_tor, q_tor, arm_j[7:14], "right",
+                    palm_offset_x=palm_offset[0], palm_offset_y=palm_offset[1], palm_offset_z=palm_offset[2],
+                )
                 stand_end_nl, stand_end_fl = _qapply(ql_s, (0.0, -1.0, 0.0)), _qapply(ql_s, (1.0, 0.0, 0.0))
                 stand_end_nr, stand_end_fr = _qapply(qr_s, (0.0, 1.0, 0.0)), _qapply(qr_s, (1.0, 0.0, 0.0))
             elif a_mode == "fluid_squat_reach":
@@ -1353,17 +1446,33 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 fr_c = _lerp3_unit(stand_end_fr, low_wide_gt[5], u_f)
                 sl_cur = [_lerp(a, b, min(1.0, 1.4 * u_f)) for a, b in zip(prev_l_arm, seed_corridor_l)] if u_f < 0.25 else prev_l_arm
                 sr_cur = [_lerp(a, b, min(1.0, 1.4 * u_f)) for a, b in zip(prev_r_arm, seed_corridor_r)] if u_f < 0.25 else prev_r_arm
-                q_frame[15:22] = solve_box_locked_arm_ik(p_tor, q_tor, sl_cur, prev_l_arm, lt, nl_c, fl_c, "left")
-                q_frame[22:29] = solve_box_locked_arm_ik(p_tor, q_tor, sr_cur, prev_r_arm, rt, nr_c, fr_c, "right")
+                q_frame[15:22] = solve_box_locked_arm_ik(
+                    p_tor, q_tor, sl_cur, prev_l_arm, lt, nl_c, fl_c, "left",
+                    max_iters=ik_max_iters, palm_offset=palm_offset, pos_w=ik_pos_w,
+                    ori_w_n=ik_ori_w_n, ori_w_f=ik_ori_w_f, ergo_prior_override=ergo_l,
+                )
+                q_frame[22:29] = solve_box_locked_arm_ik(
+                    p_tor, q_tor, sr_cur, prev_r_arm, rt, nr_c, fr_c, "right",
+                    max_iters=ik_max_iters, palm_offset=palm_offset, pos_w=ik_pos_w,
+                    ori_w_n=ik_ori_w_n, ori_w_f=ik_ori_w_f, ergo_prior_override=ergo_r,
+                )
             elif a_mode == "box_grasp":
-                ret_m = float(a_param)
+                ret_m, pd_deg = float(a_param[0]), float(a_param[1])
                 gt = _compute_calibrated_box_grasp_targets(
                     op_t, oyaw_t, retreat_m=ret_m, y_grip_abs=y_grip_abs,
                     x_offset_m=grasp_x_off, z_offset_m=grasp_z_off, toe_out_deg=grasp_toe_out_deg,
-                    supination_deg=grasp_supination_deg,
+                    pitch_down_deg=pd_deg, supination_deg=grasp_supination_deg,
                 )
-                q_frame[15:22] = solve_box_locked_arm_ik(p_tor, q_tor, prev_l_arm, prev_l_arm, gt[0], gt[2], gt[3], "left")
-                q_frame[22:29] = solve_box_locked_arm_ik(p_tor, q_tor, prev_r_arm, prev_r_arm, gt[1], gt[4], gt[5], "right")
+                q_frame[15:22] = solve_box_locked_arm_ik(
+                    p_tor, q_tor, prev_l_arm, prev_l_arm, gt[0], gt[2], gt[3], "left",
+                    max_iters=ik_max_iters, palm_offset=palm_offset, pos_w=ik_pos_w,
+                    ori_w_n=ik_ori_w_n, ori_w_f=ik_ori_w_f, ergo_prior_override=ergo_l,
+                )
+                q_frame[22:29] = solve_box_locked_arm_ik(
+                    p_tor, q_tor, prev_r_arm, prev_r_arm, gt[1], gt[4], gt[5], "right",
+                    max_iters=ik_max_iters, palm_offset=palm_offset, pos_w=ik_pos_w,
+                    ori_w_n=ik_ori_w_n, ori_w_f=ik_ori_w_f, ergo_prior_override=ergo_r,
+                )
                 retract_mid_arms = list(q_frame[15:29])
             elif a_mode == "fluid_stand_retract":
                 u_s = float(a_param)
@@ -2001,6 +2110,12 @@ def main() -> None:
         default=False,
         help="Enable v3.1 anti-twitch physics: 96f lift/place (-56%% inertial accel), true knee-midpoint deep-squat CoM, and 4.2mm gentle palm preload.",
     )
+    ap.add_argument(
+        "--v32_deepgrasp",
+        action="store_true",
+        default=False,
+        help="Enable v3.2 deep CoM grasp + soft landing: true 4-finger pad pivot at X_box=-3.5cm, closer chest carry (0.335m, h=0.71-0.74m), 104f C3 soft touchdown, and wider empty-walk arm clearance.",
+    )
     ap.add_argument("--prototype_dir", type=str, default=None, help="If set, synthesize 4 representative prototype pairs into this temp dir for fast 500Hz audit.")
     args = ap.parse_args()
 
@@ -2010,6 +2125,9 @@ def main() -> None:
     if args.v31_smooth:
         for sp in specs:
             sp["v31_smooth"] = True
+    if args.v32_deepgrasp:
+        for sp in specs:
+            sp["v32_deepgrasp"] = True
 
     if args.prototype_dir:
         # Pick 3 representative pairs (6 clips): straight base, wide curved approach+carry, 150deg turn-in-place

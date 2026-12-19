@@ -277,6 +277,8 @@ class SugarHOITask:
         palm_slip_weight: float = 0.35,
         grip_lock_weight: float = 0.0,
         arm_vel_limit_weight: float = 0.0,
+        roll_angle_weight: float = 0.0,
+        deep_grasp_pad: bool = False,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -292,17 +294,16 @@ class SugarHOITask:
         self.palm_slip_weight = float(palm_slip_weight)
         self.grip_lock_weight = float(grip_lock_weight)
         self.arm_vel_limit_weight = float(arm_vel_limit_weight)
+        self.roll_angle_weight = float(roll_angle_weight)
+        self.deep_grasp_pad = bool(deep_grasp_pad)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
         dev = fk.default_joint_pos.device
         # Left / right inner rubber-palm contact centers relative to wrist_yaw_link (tracked indices [10, 13])
-        self._palm_local_offset_from_wrist = torch.tensor(
-            [[0.1065, -0.019, 0.0], [0.1065, 0.019, 0.0]],
-            dtype=torch.float32,
-            device=dev,
-        )
+        self._palm_local_offset_from_wrist = torch.zeros((2, 3), dtype=torch.float32, device=dev)
         # Calibrated box-center offset from bilateral palm midpoint in box local frame `(-x_off, 0, -z_off)`
-        self._box_center_from_palm_mid = torch.tensor([0.112, 0.0, 0.020], dtype=torch.float32, device=dev)
+        self._box_center_from_palm_mid = torch.zeros((3,), dtype=torch.float32, device=dev)
+        self.set_deep_grasp_pad(self.deep_grasp_pad)
         # Extra Sim2Real hardware protection weights on G1 parallel `ankle_roll` & 5 N*m `4010` wrist pitch/yaw motors
         extra_tau_w = [
             3.0 if ("ankle_roll" in jn or "wrist_pitch" in jn or "wrist_yaw" in jn) else 0.0
@@ -320,6 +321,26 @@ class SugarHOITask:
             if ("shoulder" in jn or "elbow" in jn or "wrist" in jn)
         ]
         self._arm_joint_ids = torch.tensor(arm_ids, dtype=torch.long, device=dev)
+
+    def set_deep_grasp_pad(self, enabled: bool) -> None:
+        """Align wrist->contact-pad and palm-mid->box-center offsets to v3.2 deep CoM grasp or legacy v2/v3.1."""
+        self.deep_grasp_pad = bool(enabled)
+        dev = self._palm_local_offset_from_wrist.device
+        if self.deep_grasp_pad:
+            # True 4-finger inner rubber pad centroid in wrist_yaw_link frame (`X_box = -3.5cm, Z_box = -1.5cm`)
+            self._palm_local_offset_from_wrist = torch.tensor(
+                [[0.1645, -0.0435, 0.005], [0.1645, 0.0435, 0.005]],
+                dtype=torch.float32,
+                device=dev,
+            )
+            self._box_center_from_palm_mid = torch.tensor([0.035, 0.0, 0.015], dtype=torch.float32, device=dev)
+        else:
+            self._palm_local_offset_from_wrist = torch.tensor(
+                [[0.1065, -0.019, 0.0], [0.1065, 0.019, 0.0]],
+                dtype=torch.float32,
+                device=dev,
+            )
+            self._box_center_from_palm_mid = torch.tensor([0.112, 0.0, 0.020], dtype=torch.float32, device=dev)
 
     def to(self, device: torch.device | str) -> "SugarHOITask":
         """Move all internal task constant buffers onto `device` (used by 2-GPU async pipeline)."""
@@ -1392,6 +1413,23 @@ class SugarHOITask:
                 w_ref_loc = mat_t_vec(ref_anc_rotmat, ref_target.body_ang_vel_w[:, self.anchor_idx])
                 err_sway_xy = ((w_anc_loc[:, :2] - w_ref_loc[:, :2]) ** 2).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.torso_sway_weight * err_sway_xy
+            if self.roll_angle_weight > 0.0:
+                # Direct yaw-invariant pelvis & torso tilt-angle lock (pitch + 1.5x roll) against reference:
+                # crushes 1.0 Hz +-8 deg carry-walk lateral waddle that 23-deg r_anc_ori & velocity-only sway miss
+                R_ref_pel_ang = (
+                    ref_target.body_rotmat_w[:, 0]
+                    if ref_target.body_rotmat_w is not None
+                    else quat_to_rotmat(ref_target.body_quat_w[:, 0])
+                )
+                dp_pel = fk_next.tracked_rotmat_w[:, 0, 2, :2] - R_ref_pel_ang[:, 2, :2]
+                dp_tor = fk_next.anchor_rotmat_w[:, 2, :2] - ref_anc_rotmat[:, 2, :2]
+                err_rp_ang = (
+                    dp_pel[:, 0] ** 2
+                    + 1.5 * (dp_pel[:, 1] ** 2)
+                    + dp_tor[:, 0] ** 2
+                    + 1.5 * (dp_tor[:, 1] ** 2)
+                )
+                unscaled_reward = unscaled_reward - self.roll_angle_weight * err_rp_ang
             if self.flat_feet_weight > 0.0:
                 # Match stance foot sole gravity projection (roll/pitch) against reference (preserves natural heel/toe gait)
                 R_ref_feet = (
@@ -1503,14 +1541,17 @@ class SugarHOITask:
                         - 1.5 * z_tilt_err
                     )
                 if self.soft_place_weight > 0.0:
-                    # Soft vertical speed tracking & smooth-ramped anti-drop-slam penalty during lowering
+                    # Soft vertical speed tracking, smooth-ramped anti-drop-slam, & near-floor touchdown cushion
                     # (smooth C0 ramp avoids step-torque impulse at lowering onset)
                     dvz = obj_v_w[:, 2] - ref_target.obj_lin_vel_w[:, 2]
                     excess_drop = (ref_target.obj_lin_vel_w[:, 2] - obj_v_w[:, 2]).clamp_min(0.0)
                     lowering_gate = ((-ref_target.obj_lin_vel_w[:, 2] - 0.05) / 0.20).clamp(0.0, 1.0)
+                    near_floor = ((0.24 - obj_pos_w[:, 2]) / 0.10).clamp(0.0, 1.0)
+                    floor_slam_v = (-obj_v_w[:, 2] - 0.12).clamp_min(0.0)
                     unscaled_reward = unscaled_reward + c_label * self.soft_place_weight * (
                         0.50 * torch.exp(-(dvz ** 2) / (0.15**2))
                         - 2.0 * (excess_drop ** 2) * (0.4 + 0.6 * lowering_gate)
+                        - 2.5 * near_floor * lowering_gate * (floor_slam_v ** 2)
                     )
                 if self.arm_vel_limit_weight > 0.0 and self._arm_joint_ids.numel() > 0:
                     # Direct BPTT anti-twitch barrier:

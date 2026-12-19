@@ -242,6 +242,18 @@ parser.add_argument(
     help="Excess arm-whip velocity barrier + pelvis roll/pitch velocity tracking weight in BPTT (e.g. 0.5).",
 )
 parser.add_argument(
+    "--roll_angle_weight",
+    type=float,
+    default=0.0,
+    help="Pelvis & torso yaw-invariant roll/pitch tilt angle error penalty weight in BPTT (e.g. 10.0 to eliminate 1 Hz carry waddle).",
+)
+parser.add_argument(
+    "--deep_grasp_pad",
+    action="store_true",
+    default=False,
+    help="Align SugarHOITask palm-contact & box-center offsets to v3.2 deep CoM grasp (`X_box=-3.5cm`, pad at `x_wy=0.1645`).",
+)
+parser.add_argument(
     "--cam_delay2_prob",
     type=float,
     default=0.0,
@@ -521,6 +533,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         palm_slip_weight=args_cli.palm_slip_weight,
         grip_lock_weight=args_cli.grip_lock_weight,
         arm_vel_limit_weight=args_cli.arm_vel_limit_weight,
+        roll_angle_weight=args_cli.roll_angle_weight,
+        deep_grasp_pad=bool(args_cli.deep_grasp_pad),
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,
         cam_zoh_period=args_cli.cam_zoh_period,
