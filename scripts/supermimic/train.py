@@ -266,6 +266,12 @@ parser.add_argument(
     help="Penalty on excess stance-ankle PD loaded-spring error (>0.18 rad) killing toe-off snaps (e.g. 0.8).",
 )
 parser.add_argument(
+    "--hip_yaw_weight",
+    type=float,
+    default=0.0,
+    help="Anti-pigeon-toe hip_yaw tracking + 2.5x unilateral toe-in penalty in BPTT (e.g. 10.0).",
+)
+parser.add_argument(
     "--push_scale",
     type=float,
     default=1.0,
@@ -577,6 +583,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         bilateral_force_weight=args_cli.bilateral_force_weight,
         action_snap_weight=args_cli.action_snap_weight,
         ankle_spring_weight=args_cli.ankle_spring_weight,
+        hip_yaw_weight=args_cli.hip_yaw_weight,
         deep_grasp_pad=bool(args_cli.deep_grasp_pad),
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,

@@ -284,6 +284,7 @@ class SugarHOITask:
         bilateral_force_weight: float = 0.0,
         action_snap_weight: float = 0.0,
         ankle_spring_weight: float = 0.0,
+        hip_yaw_weight: float = 0.0,
         deep_grasp_pad: bool = False,
     ) -> None:
         self.fk = fk
@@ -304,6 +305,7 @@ class SugarHOITask:
         self.bilateral_force_weight = float(bilateral_force_weight)
         self.action_snap_weight = float(action_snap_weight)
         self.ankle_spring_weight = float(ankle_spring_weight)
+        self.hip_yaw_weight = float(hip_yaw_weight)
         self.deep_grasp_pad = bool(deep_grasp_pad)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
@@ -336,6 +338,16 @@ class SugarHOITask:
             if "ankle" in jn
         ]
         self._ankle_joint_ids = torch.tensor(ankle_ids, dtype=torch.long, device=dev)
+        self._l_hip_yaw_idx: int = (
+            fk.env_joint_names.index("left_hip_yaw_joint")
+            if "left_hip_yaw_joint" in fk.env_joint_names
+            else -1
+        )
+        self._r_hip_yaw_idx: int = (
+            fk.env_joint_names.index("right_hip_yaw_joint")
+            if "right_hip_yaw_joint" in fk.env_joint_names
+            else -1
+        )
 
     def set_deep_grasp_pad(self, enabled: bool) -> None:
         """Align wrist->contact-pad and palm-mid->box-center offsets to v3.2 deep CoM grasp or legacy v2/v3.1."""
@@ -1437,6 +1449,16 @@ class SugarHOITask:
                 pen_ank_spring = ((ank_over / 0.10) ** 2).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.ankle_spring_weight * pen_ank_spring
 
+            if self.hip_yaw_weight > 0.0 and self._l_hip_yaw_idx >= 0 and self._r_hip_yaw_idx >= 0:
+                # Anti-pigeon-toe (内八) lock: track reference hip_yaw tightly with 2.5x extra unilateral wall on toe-in!
+                # Left toe-in: q_L < q_ref_L; Right toe-in: q_R > q_ref_R
+                dl_yaw = q_next[:, self._l_hip_yaw_idx] - ref_target.joint_pos[:, self._l_hip_yaw_idx]
+                dr_yaw = q_next[:, self._r_hip_yaw_idx] - ref_target.joint_pos[:, self._r_hip_yaw_idx]
+                l_toein = (-dl_yaw).clamp_min(0.0)
+                r_toein = (+dr_yaw).clamp_min(0.0)
+                pen_hy = (dl_yaw ** 2 + dr_yaw ** 2) + 2.5 * (l_toein ** 2 + r_toein ** 2)
+                unscaled_reward = unscaled_reward - self.hip_yaw_weight * pen_hy
+
             # Fine-grained ankle clearance Z tracking (indices [3, 6] = left/right ankle_roll_link)
             err_fz = ((body_pos_rel_w[:, [3, 6], 2] - fk_next.tracked_pos_w[:, [3, 6], 2]) ** 2).sum(dim=-1)
             unscaled_reward = unscaled_reward + 0.25 * torch.exp(-err_fz / (0.06**2))
@@ -1585,7 +1607,7 @@ class SugarHOITask:
                     over_l = ((fn_l - f_ceil) / 10.0).clamp_min(0.0)
                     over_r = ((fn_r - f_ceil) / 10.0).clamp_min(0.0)
                     pen_over = 0.35 * (over_l ** 2 + over_r ** 2)
-                    pen_asym = 0.20 * (((fn_l - fn_r) / 10.0) ** 2)
+                    pen_asym = 0.65 * (((fn_l - fn_r) / 10.0) ** 2)
                     pen_sticky = 0.30 * (1.0 - c_label) * (((fn_l + fn_r) / 10.0) ** 2)
                     unscaled_reward = unscaled_reward - self.bilateral_force_weight * (
                         c_label * (pen_drop + pen_over + pen_asym) + pen_sticky

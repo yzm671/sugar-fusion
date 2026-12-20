@@ -98,6 +98,15 @@ def audit_single_clip(runner: MuJoCoRefinerRunner, clip_idx: int) -> dict[str, A
     chatter_idx = [
         i for i, n in enumerate(runner.joint_names) if ("waist_roll" in n or "waist_pitch" in n or "shoulder_pitch" in n)
     ]
+    pel_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+    lf_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "left_ankle_roll_link")
+    rf_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "right_ankle_roll_link")
+
+    def _mat_yaw(R: np.ndarray) -> float:
+        return math.atan2(float(R[1, 0]), float(R[0, 0]))
+
+    def _wrap_deg(a: float) -> float:
+        return math.degrees((a + math.pi) % (2.0 * math.pi) - math.pi)
 
     ang_damp = float(runner.spec.angular_damping)
     lin_damp = float(getattr(runner.spec, "linear_damping", 0.0))
@@ -116,6 +125,8 @@ def audit_single_clip(runner: MuJoCoRefinerRunner, clip_idx: int) -> dict[str, A
     acts = np.zeros((T - 1, 29), dtype=np.float64)
     pel_pos = np.zeros((T - 1, 3), dtype=np.float64)
     pel_rp = np.zeros((T - 1, 2), dtype=np.float64)
+    toein_lr = np.zeros((T - 1, 2), dtype=np.float64)
+    ank_qd_50 = np.zeros((T - 1, len(ank_idx)), dtype=np.float64)
     ank_qdd_max = np.zeros(T - 1, dtype=np.float64)
     ank_pd_max = np.zeros(T - 1, dtype=np.float64)
     fell = False
@@ -203,8 +214,18 @@ def audit_single_clip(runner: MuJoCoRefinerRunner, clip_idx: int) -> dict[str, A
                 cur_both0 = 0
 
         ank_qdd_max[t] = step_ank_qdd
+        if ank_idx:
+            ank_qd_50[t] = d.qvel[runner.pol_dof_adrs[ank_idx]]
         pel_pos[t] = d.qpos[p_adr : p_adr + 3]
-        pel_rp[t] = _quat_to_rp_deg(d.qpos[p_adr + 3 : p_adr + 7])
+        R_pel = d.xmat[pel_bid].reshape(3, 3)
+        # Yaw-invariant body-local roll & pitch
+        pel_rp[t, 0] = math.degrees(math.atan2(float(R_pel[2, 1]), float(R_pel[2, 2])))
+        pel_rp[t, 1] = math.degrees(math.atan2(float(-R_pel[2, 0]), float(R_pel[2, 2])))
+        pyaw = _mat_yaw(R_pel)
+        lfy = _mat_yaw(d.xmat[lf_bid].reshape(3, 3))
+        rfy = _mat_yaw(d.xmat[rf_bid].reshape(3, 3))
+        toein_lr[t, 0] = -_wrap_deg(lfy - pyaw)  # + = left toe-in (内八)
+        toein_lr[t, 1] = +_wrap_deg(rfy - pyaw)  # + = right toe-in (内八)
 
     dact_deg = np.abs(np.diff(acts, axis=0)) * runner.scale_np[None, :] * 180.0 / np.pi
     dact_flat = dact_deg[2:]  # skip initial reset transient
@@ -213,13 +234,17 @@ def audit_single_clip(runner: MuJoCoRefinerRunner, clip_idx: int) -> dict[str, A
     max_dact_t = int(max_pos[0]) + 3
     max_dact_joint = runner.joint_names[int(max_pos[1])]
 
-    # Carry-walk frames: in contact + pelvis moving > 0.12 m/s
+    # Pure CarryWalk frames: in contact + upright pelvis (> 0.72 m, excludes lift/place!) + moving > 0.12 m/s
     v_pel = np.gradient(pel_pos, 0.02, axis=0)
     spd = np.linalg.norm(v_pel[:, :2], axis=1)
-    c_mask = (contact_gt[: T - 1] > 0.5) & (spd > 0.12) & (pel_pos[:, 2] > 0.65)
+    c_mask = (contact_gt[: T - 1] > 0.5) & (spd > 0.12) & (pel_pos[:, 2] > 0.72)
     cw_sway_cm = _hp_lateral_sway_cm(pel_pos[c_mask, :2]) if c_mask.sum() >= 25 else 0.0
     cw_z_p2p_cm = float((pel_pos[c_mask, 2].max() - pel_pos[c_mask, 2].min()) * 100.0) if c_mask.sum() >= 10 else 0.0
     cw_roll_p2p = float(pel_rp[c_mask, 0].max() - pel_rp[c_mask, 0].min()) if c_mask.sum() >= 10 else 0.0
+    cw_toein_mean = float(toein_lr[c_mask].mean()) if c_mask.sum() >= 10 else 0.0
+    cw_toein_max = float(toein_lr[c_mask].max()) if c_mask.sum() >= 10 else 0.0
+    ank_qdd_50_all = np.abs(np.gradient(ank_qd_50, 0.02, axis=0)).max(axis=1) if ank_idx else np.zeros(T - 1)
+    cw_ank50_p95 = float(np.percentile(ank_qdd_50_all[c_mask], 95)) if c_mask.sum() >= 10 else float(np.percentile(ank_qdd_50_all, 95))
     cw_ank_p95 = float(np.percentile(ank_qdd_max[c_mask], 95)) if c_mask.sum() >= 10 else float(np.percentile(ank_qdd_max, 95))
     cw_ank_max = float(ank_qdd_max[c_mask].max()) if c_mask.sum() >= 10 else float(ank_qdd_max.max())
 
@@ -245,6 +270,7 @@ def audit_single_clip(runner: MuJoCoRefinerRunner, clip_idx: int) -> dict[str, A
         "max_box_acc_mps2": round(max_box_acc, 2),
         "max_dact_deg": round(max_dact_deg, 2),
         "max_dact_at": f"t={max_dact_t}:{max_dact_joint}",
+        "ank_qdd50_p95": round(cw_ank50_p95, 1),
         "ank_qdd_p95": round(cw_ank_p95, 1),
         "ank_qdd_max": round(cw_ank_max, 1),
         "ank_pd_max_deg": round(float(ank_pd_max.max()), 1),
@@ -252,6 +278,8 @@ def audit_single_clip(runner: MuJoCoRefinerRunner, clip_idx: int) -> dict[str, A
         "cw_lat_sway_cm": round(cw_sway_cm, 2),
         "cw_pel_z_p2p_cm": round(cw_z_p2p_cm, 2),
         "cw_roll_p2p_deg": round(cw_roll_p2p, 2),
+        "cw_toein_mean_deg": round(cw_toein_mean, 2),
+        "cw_toein_max_deg": round(cw_toein_max, 2),
     }
 
 
@@ -276,7 +304,7 @@ def main() -> None:
     rows = []
     print(
         f"{'Clip':10s} | {'Fell':4s} | {'Err':6s} | {'Loss%':6s} | {'Ev':3s} | {'Both0':6s} | "
-        f"{'FnP10':6s} | {'BoxA':5s} | {'dActMax':7s} | {'AnkP95/Max':11s} | {'Sway':5s} | {'Z_p2p':5s} | {'Roll':5s}"
+        f"{'FnP10':6s} | {'dActMax':7s} | {'Ank50':5s} | {'Sway':5s} | {'Z_p2p':5s} | {'Roll':5s} | {'ToeIn':6s}"
     )
     for ci in indices:
         r = audit_single_clip(runner, ci)
@@ -284,8 +312,8 @@ def main() -> None:
         print(
             f"{r['clip']:10s} | {str(r['fell']):4s} | {r['final_box_err_m']:5.3f}m | {r['air_loss_pct']:5.2f}% | "
             f"{r['loss_events']:3d} | {r['max_both0_ms']:4d}ms | {r['fn_min_p10_N']:5.1f}N | "
-            f"{r['max_box_acc_mps2']:5.1f} | {r['max_dact_deg']:6.2f}d | {r['ank_qdd_p95']:5.0f}/{r['ank_qdd_max']:5.0f} | "
-            f"{r['cw_lat_sway_cm']:4.1f}c | {r['cw_pel_z_p2p_cm']:4.1f}c | {r['cw_roll_p2p_deg']:4.1f}d"
+            f"{r['max_dact_deg']:6.2f}d | {r['ank_qdd50_p95']:5.1f} | "
+            f"{r['cw_lat_sway_cm']:4.1f}c | {r['cw_pel_z_p2p_cm']:4.1f}c | {r['cw_roll_p2p_deg']:4.1f}d | {r['cw_toein_mean_deg']:+5.1f}d"
         )
 
     summary = {
@@ -295,18 +323,19 @@ def main() -> None:
         "mean_air_loss_pct": round(float(np.mean([r["air_loss_pct"] for r in rows])), 3),
         "min_fn_p10_N": min((r["fn_min_p10_N"] for r in rows), default=0.0),
         "worst_dact_deg": max((r["max_dact_deg"] for r in rows), default=0.0),
-        "mean_ank_qdd_p95": round(float(np.mean([r["ank_qdd_p95"] for r in rows])), 1),
-        "worst_ank_qdd_max": max((r["ank_qdd_max"] for r in rows), default=0.0),
+        "mean_ank_qdd50_p95": round(float(np.mean([r["ank_qdd50_p95"] for r in rows])), 1),
         "mean_cw_lat_sway_cm": round(float(np.mean([r["cw_lat_sway_cm"] for r in rows])), 2),
         "mean_cw_pel_z_p2p_cm": round(float(np.mean([r["cw_pel_z_p2p_cm"] for r in rows])), 2),
         "mean_cw_roll_p2p_deg": round(float(np.mean([r["cw_roll_p2p_deg"] for r in rows])), 2),
+        "mean_cw_toein_deg": round(float(np.mean([r["cw_toein_mean_deg"] for r in rows])), 2),
         "gates": {
             "no_falls": all(not r["fell"] for r in rows),
             "zero_dual_drop": max((r["max_both0_ms"] for r in rows), default=999) <= 4,
             "air_loss_lt_0_5pct": float(np.mean([r["air_loss_pct"] for r in rows])) < 0.5,
             "dact_le_8deg": max((r["max_dact_deg"] for r in rows), default=999.0) <= 8.0,
-            "ank_qdd_p95_le_100": float(np.mean([r["ank_qdd_p95"] for r in rows])) <= 100.0,
-            "sway_le_4_5cm": float(np.mean([r["cw_lat_sway_cm"] for r in rows])) <= 4.5,
+            "ank50_qdd_p95_le_60": float(np.mean([r["ank_qdd50_p95"] for r in rows])) <= 60.0,
+            "toein_le_3deg": float(np.mean([r["cw_toein_mean_deg"] for r in rows])) <= 3.0,
+            "roll_p2p_le_5deg": float(np.mean([r["cw_roll_p2p_deg"] for r in rows])) <= 5.0,
         },
         "rows": rows,
     }

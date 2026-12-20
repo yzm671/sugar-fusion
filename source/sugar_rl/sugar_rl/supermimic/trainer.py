@@ -110,6 +110,7 @@ class SuperMimicTrainCfg:
     bilateral_force_weight: float = 0.0              # Differentiable WM continuous bilateral hand force band [8, 22] N
     action_snap_weight: float = 0.0                  # Hard smooth barrier against >3.4 deg/20ms snaps & >35 rad/s^2 qdd spikes
     ankle_spring_weight: float = 0.0                 # Limits stance-ankle PD loaded-spring error (>0.18 rad) preventing toe-off snap
+    hip_yaw_weight: float = 0.0                      # Anti-pigeon-toe (内八) hip_yaw tracking + unilateral toe-in penalty
     deep_grasp_pad: bool = False                     # Align wrist->pad & palm->box offsets to v3.2 deep CoM grasp
     grav_bias_lim: float = 0.0                       # Optional episodic IMU tilt bias (0.0 = disabled by default in v2)
     cam_delay2_prob: float = 0.0                     # Optional 2-step camera pose delay (0.0 = disabled by default in v2)
@@ -463,6 +464,7 @@ class SuperMimicTrainer:
         self.task.bilateral_force_weight = float(self.cfg.bilateral_force_weight)
         self.task.action_snap_weight = float(self.cfg.action_snap_weight)
         self.task.ankle_spring_weight = float(self.cfg.ankle_spring_weight)
+        self.task.hip_yaw_weight = float(self.cfg.hip_yaw_weight)
         self.task.set_deep_grasp_pad(bool(self.cfg.deep_grasp_pad))
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension

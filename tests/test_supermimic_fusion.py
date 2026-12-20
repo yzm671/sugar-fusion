@@ -4075,6 +4075,22 @@ def test_31_v34_bilateral_force_action_snap_ankle_spring_and_dr() -> None:
     r_ank_bad, _, _ = task_ank.compute_reward_and_termination(s0, s0, a_ank_spring, a_ank_spring, ref_cur=ref_c0, imagination_shaping=True)
     assert float((r_ank_ok - r_ank_bad).min().item()) > 0.25, "+38 deg stance-ankle spring not strongly penalized!"
 
+    # 3b. Anti-pigeon-toe (内八) hip_yaw lock: unilateral toe-in penalized 3.5x stronger than toe-out!
+    task_hy = SugarHOITask(fk, "CarryBox", stage="refiner", hip_yaw_weight=12.0)
+    assert task_hy._l_hip_yaw_idx >= 0 and task_hy._r_hip_yaw_idx >= 0
+    s_hy_ref = s0.clone()
+    s_hy_ref[:, 7:36] = ref_c0.joint_pos
+    s_toein = s_hy_ref.clone()
+    s_toein[:, 7 + task_hy._l_hip_yaw_idx] -= 0.15  # left toe-in (-8.6 deg)
+    s_toein[:, 7 + task_hy._r_hip_yaw_idx] += 0.15  # right toe-in (+8.6 deg)
+    s_toeout = s_hy_ref.clone()
+    s_toeout[:, 7 + task_hy._l_hip_yaw_idx] += 0.15  # left toe-out (+8.6 deg)
+    s_toeout[:, 7 + task_hy._r_hip_yaw_idx] -= 0.15  # right toe-out (-8.6 deg)
+    r_hy_ref, _, _ = task_hy.compute_reward_and_termination(s0, s_hy_ref, a0, a0, ref_cur=ref_c0, imagination_shaping=True)
+    r_hy_in, _, _ = task_hy.compute_reward_and_termination(s0, s_toein, a0, a0, ref_cur=ref_c0, imagination_shaping=True)
+    r_hy_out, _, _ = task_hy.compute_reward_and_termination(s0, s_toeout, a0, a0, ref_cur=ref_c0, imagination_shaping=True)
+    assert float((r_hy_ref - r_hy_in).min().item()) > float((r_hy_ref - r_hy_out).max().item()) * 2.0, "Toe-in not penalized stronger than toe-out!"
+
     # 4. End-to-end trainer smoke with 7-D WM Huber force loss + v3.4 shaping weights
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = pathlib.Path(tmpdir)
