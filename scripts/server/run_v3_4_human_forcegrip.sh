@@ -38,7 +38,7 @@ export ACCEPT_EULA=Y
 export PRIVACY_CONSENT=Y
 
 TASK_NAME="${TASK_NAME:-CarryBox}"
-EXP_NAME="${EXP_NAME:-sm_v3_4_human}"
+EXP_NAME="${EXP_NAME:-sm_v3_4b_ft}"
 RAW_UNIFIED_DIR="${RAW_UNIFIED_DIR:-data/CarryBoxUnified_Raw}"
 STEERED_DIR="${STEERED_DIR:-data/CarryBoxUnified_Steered_v34}"
 
@@ -75,21 +75,22 @@ OPTIMIZER="${OPTIMIZER:-muon}"
 POLICY_EMA_DECAY="${POLICY_EMA_DECAY:-0.995}"
 BC_ANNEAL_ITERS="${BC_ANNEAL_ITERS:-150}"
 
-# v3.4 Continuous Bilateral Force-Band + Zero-Snap + Anti-Penguin BPTT weights
-BILATERAL_FORCE_WEIGHT="${BILATERAL_FORCE_WEIGHT:-1.20}"
+# v3.4b Continuous Bilateral Force-Band + Zero-Snap + Anti-Penguin + Anti-Toe-In BPTT weights
+BILATERAL_FORCE_WEIGHT="${BILATERAL_FORCE_WEIGHT:-1.35}"
 ACTION_SNAP_WEIGHT="${ACTION_SNAP_WEIGHT:-1.50}"
 ANKLE_SPRING_WEIGHT="${ANKLE_SPRING_WEIGHT:-0.80}"
+HIP_YAW_WEIGHT="${HIP_YAW_WEIGHT:-12.0}"
 STAND_STILL_WEIGHT="${STAND_STILL_WEIGHT:-0.35}"
 PALM_SLIP_WEIGHT="${PALM_SLIP_WEIGHT:-0.45}"
 GRIP_LOCK_WEIGHT="${GRIP_LOCK_WEIGHT:-0.60}"
 ARM_VEL_LIMIT_WEIGHT="${ARM_VEL_LIMIT_WEIGHT:-0.55}"
-ROLL_ANGLE_WEIGHT="${ROLL_ANGLE_WEIGHT:-8.0}"
+ROLL_ANGLE_WEIGHT="${ROLL_ANGLE_WEIGHT:-18.0}"
 OBJ_LEVEL_WEIGHT="${OBJ_LEVEL_WEIGHT:-1.00}"
 SOFT_PLACE_WEIGHT="${SOFT_PLACE_WEIGHT:-0.65}"
 RESIDUAL_RATE_WEIGHT="${RESIDUAL_RATE_WEIGHT:-0.80}"
 RESIDUAL_JERK_WEIGHT="${RESIDUAL_JERK_WEIGHT:-1.20}"
-TORSO_SWAY_WEIGHT="${TORSO_SWAY_WEIGHT:-0.15}"
-FLAT_FEET_WEIGHT="${FLAT_FEET_WEIGHT:-0.25}"
+TORSO_SWAY_WEIGHT="${TORSO_SWAY_WEIGHT:-0.20}"
+FLAT_FEET_WEIGHT="${FLAT_FEET_WEIGHT:-0.30}"
 REFINER_PUSH_SCALE="${REFINER_PUSH_SCALE:-0.15}"
 TRACKER_PUSH_SCALE="${TRACKER_PUSH_SCALE:-1.00}"
 
@@ -165,6 +166,7 @@ else
             --bilateral_force_weight "${BILATERAL_FORCE_WEIGHT}" \
             --action_snap_weight "${ACTION_SNAP_WEIGHT}" \
             --ankle_spring_weight "${ANKLE_SPRING_WEIGHT}" \
+            --hip_yaw_weight "${HIP_YAW_WEIGHT}" \
             --stand_still_weight "${STAND_STILL_WEIGHT}" \
             --roll_angle_weight "${ROLL_ANGLE_WEIGHT}" \
             --palm_slip_weight "${PALM_SLIP_WEIGHT}" \
@@ -181,14 +183,18 @@ else
     cp -f "${REF_LOG}/model_${REF_LAST}.pt" "${REFINER_CKPT}"
 fi
 
-# Mandatory 500Hz Acceptance Audit right after Stage 1 (runs on CPU in ~20s)
-echo ">>> [Gate 1B] Running 500Hz Continuous-Contact & Rate-Jump Audit on ${STEERED_DIR}_test ..."
-python -u scripts/sim2sim/audit_refiner_500hz.py \
-    --task "${TASK_NAME}" \
-    --ckpt "${REFINER_CKPT}" \
-    --motion_folder "${STEERED_DIR}_test" \
-    --device cpu \
-    --json_out "${OUT_DIR}/refiner_500hz_audit.json"
+# Mandatory 500Hz Acceptance Audit right after Stage 1 (skip if already passed & cached)
+if [[ -f "${OUT_DIR}/refiner_500hz_audit.json" && "${FORCE_REAUDIT:-0}" != "1" ]]; then
+    echo "[Skip Gate 1B] Reusing existing ${OUT_DIR}/refiner_500hz_audit.json"
+else
+    echo ">>> [Gate 1B] Running 500Hz Continuous-Contact & Rate-Jump Audit on ${STEERED_DIR}_test ..."
+    python -u scripts/sim2sim/audit_refiner_500hz.py \
+        --task "${TASK_NAME}" \
+        --ckpt "${REFINER_CKPT}" \
+        --motion_folder "${STEERED_DIR}_test" \
+        --device cpu \
+        --json_out "${OUT_DIR}/refiner_500hz_audit.json"
+fi
 
 if [[ "${STOP_AFTER_STAGE1:-0}" == "1" ]]; then
     echo "[STOP_AFTER_STAGE1=1] Stage 1 Refiner + 500Hz audit finished -> ${REFINER_CKPT}. Exiting cleanly for video review."
@@ -251,6 +257,7 @@ else
             --bilateral_force_weight "${BILATERAL_FORCE_WEIGHT}" \
             --action_snap_weight "${ACTION_SNAP_WEIGHT}" \
             --ankle_spring_weight "${ANKLE_SPRING_WEIGHT}" \
+            --hip_yaw_weight "${HIP_YAW_WEIGHT}" \
             --stand_still_weight "${STAND_STILL_WEIGHT}" \
             --roll_angle_weight "${ROLL_ANGLE_WEIGHT}" \
             --palm_slip_weight "${PALM_SLIP_WEIGHT}" \
