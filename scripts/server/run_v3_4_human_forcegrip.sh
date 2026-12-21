@@ -291,32 +291,70 @@ else
             --num_envs "${ROLLOUT_ENVS}" \
             --rollout_dir "${TRK_RAW}" \
             --motion_folder "${REF_RL_SMOOTH}" \
+            --teacher_motion_folder "${STEERED_DIR}" \
+            --teacher_ckpt "${REFINER_CKPT}" \
             --headless
-    python -u scripts/sugar_rl/process_tracker_rollout_her.py \
+    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+    python -u scripts/sugar_rl/process_tracker_rollout.py \
         --data_dir "${TRK_ROOT}" \
-        --task_name "${TASK_NAME}" \
-        --output_name "${HER_ZARR_NAME}" \
-        --keep_upright_only \
-        --min_pelvis_z 0.42
+        --out_zarr_name "${HER_ZARR_NAME}" \
+        --rl_dataset_dir "${REF_RL_SMOOTH}" \
+        --hindsight_relabel \
+        --zero_pad_vel \
+        --prepend_stand_start \
+        --normalizer_quantile 0.999
 fi
 
-# Stage 5: 54-D Goal-Delta Generator (~65 min)
+# Stage 5: 54-D Goal-Delta Generator (n_obs=1, bs=1024, ep=130)
+LAST_EPOCH=$((IL_EPOCHS - 1))
 if [[ -f "${GENERATOR_CKPT}" && "${FORCE_RETRAIN_GEN:-0}" != "1" ]]; then
     echo "[Skip Stage 5] Reusing ${GENERATOR_CKPT}"
 else
-    echo ">>> [Stage 5/5] Training 54-D Goal-Delta Generator (ep=${IL_EPOCHS}) -> ${GENERATOR_CKPT} ..."
+    RESUME_FLAG="False"
+    [[ -f "${GEN_LOG}/checkpoints/latest.ckpt" ]] && RESUME_FLAG="True"
+    echo ">>> [Stage 5/5] Training 54-D Goal-Delta Generator (n_obs=1, ep=${IL_EPOCHS}, bs=${GEN_BATCH_SIZE}, lr=${GEN_LR}, resume=${RESUME_FLAG}) ..."
+    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     python -u scripts/sugar_il/train.py \
-        --dataset "${HER_DATASET_DIR}" \
-        --task_name "${TASK_NAME}" \
-        --output_dir "${GEN_LOG}" \
-        --epochs "${IL_EPOCHS}" \
-        --batch_size "${GEN_BATCH_SIZE}" \
-        --lr "${GEN_LR}" \
-        --warmup_steps "${GEN_WARMUP}" \
-        --num_workers "${IL_WORKERS}" \
-        --use_goal_delta \
-        --n_obs_steps 1
-    cp -f "${GEN_LOG}/checkpoints/latest.ckpt" "${GENERATOR_CKPT}"
+        --config-name train_generator_workspace.yaml \
+        "task=${TASK_NAME}" \
+        "n_obs_steps=1" \
+        "use_target=True" \
+        "use_goal_delta=True" \
+        "supports_stand_start=True" \
+        "use_proprio=False" \
+        "training.use_ema=True" \
+        "policy.last_action_drop_prob=0.35" \
+        "policy.last_action_noise_std=0.03" \
+        "terminal_upsample_steps=45" \
+        "terminal_upsample_factor=4" \
+        "num_epochs=${IL_EPOCHS}" \
+        "optimizer.lr=${GEN_LR}" \
+        "training.lr_warmup_steps=${GEN_WARMUP}" \
+        "training.resume=${RESUME_FLAG}" \
+        "checkpoint.save_last_ckpt=True" \
+        "dataloader.batch_size=${GEN_BATCH_SIZE}" \
+        "val_dataloader.batch_size=${GEN_BATCH_SIZE}" \
+        "dataloader.num_workers=${IL_WORKERS}" \
+        "val_dataloader.num_workers=${IL_WORKERS}" \
+        "log_path=${GEN_LOG}" \
+        "dataset_path=${HER_DATASET_DIR}"
+    BEST_CKPT="$(python -c '
+import glob, re
+cands = glob.glob("'"${GEN_LOG}"'/checkpoints/epoch=*-val_loss=*.ckpt")
+def key(p):
+    m = re.search(r"val_loss=([0-9.]+)\.ckpt$", p)
+    return float(m.group(1)) if m else 999.0
+cands.sort(key=key)
+print(cands[0] if cands else "")
+')"
+    LATEST_EP="${GEN_LOG}/epoch_checkpoints/epoch=${LAST_EPOCH}.ckpt"
+    [[ -f "${LATEST_EP}" ]] || LATEST_EP="$(ls -t "${GEN_LOG}"/epoch_checkpoints/epoch=*.ckpt 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${BEST_CKPT}" && -f "${BEST_CKPT}" ]]; then
+        echo "[Stage 5] Exporting lowest val_loss checkpoint: ${BEST_CKPT}"
+        cp -f "${BEST_CKPT}" "${GENERATOR_CKPT}"
+    else
+        cp -f "${LATEST_EP}" "${GENERATOR_CKPT}"
+    fi
 fi
 
 echo "================================================================"
