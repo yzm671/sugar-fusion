@@ -344,6 +344,7 @@ class MuJoCoSim2SimRunner:
         fast_render: bool = False,
         ddim_steps: int | None = None,
         async_gen_thread: bool = False,
+        lock_target_to_ground: bool = False,
     ) -> None:
         if mode not in ("replay", "autonomous"):
             raise ValueError(f"Unsupported mode '{mode}'. Expected 'replay' or 'autonomous'.")
@@ -393,6 +394,7 @@ class MuJoCoSim2SimRunner:
         self.active_seed: int | None = seed
         self.fast_render = bool(fast_render)
         self.async_gen_thread = bool(async_gen_thread)
+        self.lock_target_to_ground = bool(lock_target_to_ground)
         self._gen_executor: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="gen_ddim")
             if (self.mode == "autonomous" and self.async_gen_thread)
@@ -763,11 +765,21 @@ class MuJoCoSim2SimRunner:
             out["obj_ori_6d"] = sugar_rot6d_from_quat(noisy_qb)
         return out
 
+    @staticmethod
+    def _project_quat_yaw_only_np(q: np.ndarray) -> np.ndarray:
+        """Project a wxyz quaternion onto pure vertical-Z (yaw-only) upright rotation."""
+        w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+        yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+        return np.array([math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)], dtype=np.float64)
+
     def sync_target_from_viewer_mocap(self) -> None:
         """Read back `target_vis` mocap pose so Ctrl+Mouse dragging in `mujoco.viewer` updates the goal live!"""
         if self.target_mocap_id >= 0:
             m_pos = self.mj_data.mocap_pos[self.target_mocap_id]
             m_quat = self.mj_data.mocap_quat[self.target_mocap_id]
+            if self.lock_target_to_ground:
+                m_pos[2] = float(self.rest_obj_z)
+                m_quat[:] = self._project_quat_yaw_only_np(m_quat)
             self.target_pos_w = torch.as_tensor(m_pos, dtype=torch.float32, device=self.device).view(1, 3)
             self.target_quat_w = quat_normalize(
                 torch.as_tensor(m_quat, dtype=torch.float32, device=self.device).view(1, 4)

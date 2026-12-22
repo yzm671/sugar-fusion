@@ -15,6 +15,7 @@ Interactive `mujoco.viewer` controls:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from pathlib import Path
 import sys
@@ -93,6 +94,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--render_stride", type=int, default=0, help="Sync MuJoCo viewer every N 50Hz steps (default: 2 when --fast_render else 1).")
     p.add_argument("--ddim_steps", type=int, default=None, help="Override Generator DDIM denoising steps (default: checkpoint value, e.g. 16).")
     p.add_argument("--async_gen_thread", action="store_true", help="Run Generator DDIM replanning in a background thread to eliminate 200ms CPU frame hitches.")
+    p.add_argument("--free_target_3d", action="store_true", help="Allow dragging `target_vis` freely in 3D (by default ground tasks lock `target_vis` onto the floor plane).")
     p.add_argument("--record_mp4", type=str, default=None, help="Optional output path to record an offscreen 50fps `.mp4` video.")
     p.add_argument("--video_width", type=int, default=1280, help="Recorded video width (default: 1280).")
     p.add_argument("--video_height", type=int, default=720, help="Recorded video height (default: 720).")
@@ -105,6 +107,10 @@ def main() -> None:
     mode = args.mode
     if mode is None:
         mode = "autonomous" if args.generator_ckpt is not None else "replay"
+
+    lock_target_ground = (not args.headless) and (not args.free_target_3d) and (
+        args.task in ("CarryBox", "PushBox", "KickBox", "SitChair")
+    )
 
     runner = MuJoCoSim2SimRunner(
         task_name=args.task,
@@ -142,6 +148,7 @@ def main() -> None:
         fast_render=args.fast_render,
         ddim_steps=args.ddim_steps,
         async_gen_thread=args.async_gen_thread,
+        lock_target_to_ground=lock_target_ground,
     )
 
     custom_obj_pos = tuple(args.obj_pos) if args.obj_pos is not None else None
@@ -221,7 +228,13 @@ def main() -> None:
         else:
             from mujoco import viewer as mj_viewer
 
-            state_flags = {"reset_requested": False, "paused": False}
+            state_flags: dict[str, object] = {
+                "reset_requested": False,
+                "paused": False,
+                "select_body_id": None,
+                "nudge_fwd": 0.0,
+                "nudge_right": 0.0,
+            }
 
             def _disable_windows_ime_for_viewer() -> bool:
                 """Disable Windows IME composition strictly on this process's MuJoCo window.
@@ -266,17 +279,31 @@ def main() -> None:
                 if keycode in (82, 114, 259, 8, 297):
                     state_flags["reset_requested"] = True
                 elif keycode == 32:
-                    state_flags["paused"] = not state_flags["paused"]
+                    state_flags["paused"] = not bool(state_flags["paused"])
                     print(
                         "[Sim2Sim] Paused." if state_flags["paused"] else "[Sim2Sim] Resumed.",
                         flush=True,
                     )
+                elif keycode == 298:  # F9 -> select green target (`target_vis`)
+                    state_flags["select_body_id"] = int(runner.target_body_id)
+                elif keycode == 299:  # F10 -> select physical box (`obj`)
+                    state_flags["select_body_id"] = int(runner.obj_body_id)
+                elif keycode == 265:  # Up arrow -> nudge green target forward on floor
+                    state_flags["nudge_fwd"] = float(state_flags["nudge_fwd"]) + 0.15
+                elif keycode == 264:  # Down arrow -> nudge green target backward on floor
+                    state_flags["nudge_fwd"] = float(state_flags["nudge_fwd"]) - 0.15
+                elif keycode == 262:  # Right arrow -> nudge green target right on floor
+                    state_flags["nudge_right"] = float(state_flags["nudge_right"]) + 0.15
+                elif keycode == 263:  # Left arrow -> nudge green target left on floor
+                    state_flags["nudge_right"] = float(state_flags["nudge_right"]) - 0.15
 
             render_stride = int(args.render_stride) if int(args.render_stride) > 0 else (2 if args.fast_render else 1)
             print(
                 f"[Sim2Sim] Launching interactive 3D viewer "
-                f"(fast_render={args.fast_render}, render_stride={render_stride}, async_gen={args.async_gen_thread}; "
-                f"`Backspace`/`R`/`F8` or UI `Reset`: Reset, `Space`: Pause, `Ctrl+Right-Drag` green target to move goal)...",
+                f"(fast_render={args.fast_render}, render_stride={render_stride}, async_gen={args.async_gen_thread}, "
+                f"ground_lock={lock_target_ground}; "
+                f"`Backspace`/`R`/`F8`: Reset, `Space`: Pause, `F9`: Select Target, `F10`: Select Box, "
+                f"`Ctrl+Right-Drag` or `Arrows`: Move Green Target on Floor)...",
                 flush=True,
             )
             with mj_viewer.launch_passive(runner.mj_model, runner.mj_data, key_callback=_on_key) as viewer:
@@ -287,6 +314,14 @@ def main() -> None:
                 viewer.cam.azimuth = 135.0
                 # Always hide group-3 duplicate robot collision meshes so links aren't drawn twice
                 viewer.opt.geomgroup[3] = 0
+                # Show selected body name & perturbation force arrow so double-click selection is immediately visible
+                viewer.opt.label = int(mujoco.mjtLabel.mjLABEL_SELECTION)
+                viewer.opt.flags[int(mujoco.mjtVisFlag.mjVIS_PERTFORCE)] = 1
+                # Pre-select `target_vis` so Ctrl+Right-Drag immediately slides the green target on the floor
+                if runner.target_body_id >= 0:
+                    with viewer.lock():
+                        viewer.perturb.select = int(runner.target_body_id)
+                        viewer.perturb.localpos[:] = 0.0
                 if args.fast_render:
                     scn_obj = getattr(viewer, "scn", None)
                     if scn_obj is not None and hasattr(scn_obj, "flags"):
@@ -298,7 +333,110 @@ def main() -> None:
                         if cull is not None:
                             scn_obj.flags[int(cull)] = 1
 
+                last_hud_state: tuple[int, bool] | None = None
+
+                def _constrain_target_vis_to_ground() -> None:
+                    """Keep `target_vis` strictly on the ground plane (`z = rest_obj_z`, upright yaw-only).
+
+                    When dragging with `Ctrl+Right-Drag` (without Shift), MuJoCo uses `mjMOUSE_MOVE_V`,
+                    which maps mouse up/down to world +Z/-Z. We redirect any vertical `dz` delta onto
+                    the camera-forward horizontal axis so dragging up/down glides forward/backward on
+                    the floor and the green target can never float in the air or sink underground.
+                    """
+                    if runner.target_mocap_id < 0:
+                        return
+                    rest_z = float(runner.rest_obj_z)
+                    az_rad = math.radians(float(viewer.cam.azimuth))
+                    fwd_x, fwd_y = math.cos(az_rad), math.sin(az_rad)
+                    right_x, right_y = fwd_y, -fwd_x
+
+                    with viewer.lock():
+                        # 1. Handle F9 / F10 instant body selection
+                        req_sel = state_flags["select_body_id"]
+                        if req_sel is not None:
+                            state_flags["select_body_id"] = None
+                            bid = int(req_sel)
+                            if 0 <= bid < runner.mj_model.nbody:
+                                viewer.perturb.select = bid
+                                viewer.perturb.active = 0
+                                viewer.perturb.localpos[:] = 0.0
+
+                        # 2. Handle Arrow-key floor nudges on `target_vis`
+                        nf = float(state_flags["nudge_fwd"])
+                        nr = float(state_flags["nudge_right"])
+                        if abs(nf) > 1e-9 or abs(nr) > 1e-9:
+                            state_flags["nudge_fwd"] = 0.0
+                            state_flags["nudge_right"] = 0.0
+                            dx = nf * fwd_x + nr * right_x
+                            dy = nf * fwd_y + nr * right_y
+                            runner.mj_data.mocap_pos[runner.target_mocap_id, 0] += dx
+                            runner.mj_data.mocap_pos[runner.target_mocap_id, 1] += dy
+                            if lock_target_ground:
+                                runner.mj_data.mocap_pos[runner.target_mocap_id, 2] = rest_z
+                            if viewer.perturb.select == runner.target_body_id:
+                                viewer.perturb.refpos[0] += dx
+                                viewer.perturb.refpos[1] += dy
+                                if lock_target_ground:
+                                    viewer.perturb.refpos[2] = rest_z
+                                viewer.perturb.refselpos[0] += dx
+                                viewer.perturb.refselpos[1] += dy
+                                if lock_target_ground:
+                                    viewer.perturb.refselpos[2] = rest_z
+
+                        if not lock_target_ground:
+                            return
+
+                        # 3. Constrain live mouse drag of `target_vis` strictly to ground plane (XY + yaw-only)
+                        if viewer.perturb.select == runner.target_body_id and (
+                            viewer.perturb.active or viewer.perturb.active2
+                        ):
+                            dz = float(viewer.perturb.refpos[2]) - rest_z
+                            if abs(dz) > 1e-9:
+                                viewer.perturb.refpos[0] += dz * fwd_x
+                                viewer.perturb.refpos[1] += dz * fwd_y
+                                viewer.perturb.refpos[2] = rest_z
+                                viewer.perturb.refselpos[0] += dz * fwd_x
+                                viewer.perturb.refselpos[1] += dz * fwd_y
+                                viewer.perturb.refselpos[2] = rest_z
+                            viewer.perturb.refquat[:] = runner._project_quat_yaw_only_np(viewer.perturb.refquat)
+
+                        # 4. Always enforce ground plane on `mocap_pos`/`mocap_quat`
+                        runner.mj_data.mocap_pos[runner.target_mocap_id, 2] = rest_z
+                        runner.mj_data.mocap_quat[runner.target_mocap_id] = runner._project_quat_yaw_only_np(
+                            runner.mj_data.mocap_quat[runner.target_mocap_id]
+                        )
+
+                def _update_hud_if_needed() -> None:
+                    nonlocal last_hud_state
+                    sel_id = int(viewer.perturb.select)
+                    is_paused = bool(state_flags["paused"])
+                    cur_state = (sel_id, is_paused)
+                    if cur_state == last_hud_state:
+                        return
+                    last_hud_state = cur_state
+                    if 0 < sel_id < runner.mj_model.nbody:
+                        sel_name = mujoco.mj_id2name(runner.mj_model, mujoco.mjtObj.mjOBJ_BODY, sel_id) or f"body_{sel_id}"
+                    else:
+                        sel_name = "None"
+                    if sel_id == runner.target_body_id:
+                        sel_desc = f"{sel_name} [Floor-Locked: Ctrl+Right-Drag / Arrows]"
+                    elif sel_id == runner.obj_body_id:
+                        sel_desc = f"{sel_name} [Box: Ctrl+Shift+Right-Drag on floor]"
+                    else:
+                        sel_desc = sel_name
+                    status_str = "PAUSED" if is_paused else "RUNNING"
+                    viewer.set_texts([
+                        (
+                            mujoco.mjtFontScale.mjFONTSCALE_100,
+                            mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,
+                            f"Selected\nState\nControls",
+                            f"{sel_desc}\n{status_str}\nF9: Target | F10: Box | Arrows: Move Target | Backspace/R: Reset | Space: Pause",
+                        )
+                    ])
+                    print(f"[Sim2Sim] Selected: {sel_desc}", flush=True)
+
                 _capture_frame()
+                _update_hud_if_needed()
                 while viewer.is_running():
                     if not ime_disabled:
                         ime_disabled = _disable_windows_ime_for_viewer()
@@ -313,6 +451,8 @@ def main() -> None:
                     if state_flags["reset_requested"]:
                         state_flags["reset_requested"] = False
                         state_flags["paused"] = False
+                        state_flags["nudge_fwd"] = 0.0
+                        state_flags["nudge_right"] = 0.0
                         # Drain any pending MuJoCo C++ `pending_.reset` first so it cannot overwrite custom poses afterwards
                         viewer.sync()
                         with viewer.lock():
@@ -322,12 +462,21 @@ def main() -> None:
                                 custom_target_pos=custom_target_pos,
                                 custom_target_quat=custom_target_quat,
                             )
+                            viewer.perturb.active = 0
+                            if runner.target_body_id >= 0:
+                                viewer.perturb.select = int(runner.target_body_id)
+                                viewer.perturb.localpos[:] = 0.0
                         viewer.sync()
+                        last_hud_state = None
+                        _update_hud_if_needed()
                         print("[Sim2Sim] Environment reset.", flush=True)
                         continue
 
                     if state_flags["paused"]:
+                        _constrain_target_vis_to_ground()
                         viewer.sync()
+                        runner.sync_target_from_viewer_mocap()
+                        _update_hud_if_needed()
                         if runner.step_count > 0 and runner.mj_data.time < 1e-6:
                             state_flags["reset_requested"] = True
                             continue
@@ -339,7 +488,9 @@ def main() -> None:
                     total_steps += 1
                     min_pelvis_z = min(min_pelvis_z, info["pelvis_z"])
                     if (total_steps % render_stride) == 0:
+                        _constrain_target_vis_to_ground()
                         viewer.sync()
+                        _update_hud_if_needed()
                         if runner.step_count > 0 and runner.mj_data.time < 1e-6:
                             state_flags["reset_requested"] = True
                     _capture_frame()

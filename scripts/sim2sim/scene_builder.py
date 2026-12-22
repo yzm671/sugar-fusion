@@ -1062,8 +1062,42 @@ def build_mujoco_scene_xml(
         pos=_fmt_vec(spec.default_target_pos),
         quat=_fmt_vec(spec.default_target_quat),
     )
+    # Explicit zero-offset inertial frame so MuJoCo's perturbation pivot (`body_ipos`) is centered on `target_vis`
+    # instead of inheriting its initial world spawn coordinates (which otherwise offsets drag/rotate by >1 m!).
+    ET.SubElement(
+        target_body,
+        "inertial",
+        pos="0 0 0",
+        mass="1e-6",
+        diaginertia="1e-6 1e-6 1e-6",
+    )
     _add_object_collision_and_visual(
         target_body, spec, obj_center, obj_half_ext, vis_obj_mesh_name, is_ghost=True
+    )
+    # Pickable overhead green handle sphere so `target_vis` stays easy to double-click even when `obj` sits inside it
+    handle_z = float(obj_center[2] + obj_half_ext[2] + 0.09)
+    stem_z0 = float(obj_center[2] + obj_half_ext[2])
+    ET.SubElement(
+        target_body,
+        "geom",
+        name="target_pick_handle",
+        type="sphere",
+        pos=_fmt_vec((float(obj_center[0]), float(obj_center[1]), handle_z)),
+        size="0.042",
+        contype="0",
+        conaffinity="0",
+        mass="0",
+        rgba="0.15 0.98 0.42 0.72",
+        group="2",
+    )
+    ET.SubElement(
+        target_body,
+        "site",
+        name="target_pick_stem",
+        type="cylinder",
+        fromto=_fmt_vec((float(obj_center[0]), float(obj_center[1]), stem_z0, float(obj_center[0]), float(obj_center[1]), handle_z)),
+        size="0.005",
+        rgba="0.15 0.98 0.42 0.55",
     )
     # Coordinate axes triad on `target_vis` so target orientation is clear at a glance
     ET.SubElement(target_body, "site", name="target_axis_x", type="cylinder", fromto="0 0 0 0.14 0 0", size="0.006", rgba="0.95 0.2 0.2 0.75")

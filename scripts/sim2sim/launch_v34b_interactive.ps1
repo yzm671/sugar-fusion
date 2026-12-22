@@ -85,8 +85,10 @@ Write-Host "====================================================================
 Write-Host " v3.4b SuperMimic x SUGAR Local Interactive MuJoCo Sim2Sim ($Preset)"
 Write-Host "   Space              : Pause / Resume"
 Write-Host "   R / Backspace / F8 : Reset episode (or click left-panel Reset button)"
-Write-Host "   Double-click green : Ctrl + Right-Drag to move target LIVE!"
-Write-Host "   Double-click robot : Ctrl + Right-Drag to apply push perturbation!"
+Write-Host "   F9 (or dbl-click green ball/box) : Select Green Target (Floor-Locked!)"
+Write-Host "     -> Ctrl + Right-Drag or Arrows : Move Green Target strictly on floor"
+Write-Host "     -> Ctrl + Left-Drag            : Rotate Green Target yaw on floor"
+Write-Host "   F10 (or dbl-click brown box)     : Select Physical Box (Ctrl+Shift+Right-Drag)"
 Write-Host "========================================================================"
 
 Set-Location $FusionRoot
