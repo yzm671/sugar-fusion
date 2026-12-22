@@ -328,6 +328,7 @@ class MuJoCoSim2SimRunner:
         enable_deadlock_escape: bool = True,
         canonicalize_box_c4: bool = False,
         canonicalize_box_upright: bool = False,
+        guard_tracker_empty_obj_pos: bool = False,
         action_delay_steps: int = 0,
         action_delay_ms: float = 0.0,
         cam_delay_steps: int = 0,
@@ -375,6 +376,7 @@ class MuJoCoSim2SimRunner:
         self.enable_deadlock_escape = bool(enable_deadlock_escape)
         self.canonicalize_box_c4 = bool(canonicalize_box_c4)
         self.canonicalize_box_upright = bool(canonicalize_box_upright)
+        self.guard_tracker_empty_obj_pos = bool(guard_tracker_empty_obj_pos)
         self._upright_sym_quat: Tensor | None = None
         self.action_delay_steps = max(0, int(action_delay_steps))
         self.action_delay_substeps = (
@@ -1363,6 +1365,19 @@ class MuJoCoSim2SimRunner:
         self.prev_exec_cmd_36 = self.current_cmd_36.clone()
 
         # 1. Assemble 510-D `TrackerCfg` observation vector
+        tracker_obj_pos_b = st_obs["obj_pos_b"]
+        if self.guard_tracker_empty_obj_pos and float(self.current_cmd_36[0, 35].item()) < 0.2:
+            # While empty-handed (`contact=0`), keep Tracker's `obj_pos_b` inside its in-distribution
+            # approach cone so side/behind boxes (`|y| > 0.35m` or `x < 0.25m`, >5 sigma in `state_rms`)
+            # cannot destabilize low-level balance while Generator steers the turn-in-place.
+            tracker_obj_pos_b = torch.stack(
+                [
+                    tracker_obj_pos_b[:, 0].clamp(0.25, 1.80),
+                    tracker_obj_pos_b[:, 1].clamp(-0.35, 0.35),
+                    tracker_obj_pos_b[:, 2].clamp(-0.85, 0.15),
+                ],
+                dim=-1,
+            )
         obs_510 = torch.cat(
             [
                 self.current_cmd_36,
@@ -1371,7 +1386,7 @@ class MuJoCoSim2SimRunner:
                 self.history.joint_vel_rel.reshape(1, -1),
                 self.history.actions.reshape(1, -1),
                 self.history.project_gravity.reshape(1, -1),
-                st_obs["obj_pos_b"],
+                tracker_obj_pos_b,
                 st_obs["obj_ori_6d"],
             ],
             dim=-1,

@@ -135,6 +135,7 @@ def main() -> None:
         enable_deadlock_escape=not args.no_deadlock_escape,
         canonicalize_box_c4=args.canonicalize_box_c4,
         canonicalize_box_upright=canonicalize_box_upright,
+        guard_tracker_empty_obj_pos=(args.task == "CarryBox"),
         action_delay_steps=args.action_delay_steps,
         cam_delay_steps=args.cam_delay_steps,
         cam_zoh_period=args.cam_zoh_period,
