@@ -84,7 +84,7 @@ if ($RecordMp4 -ne "") { $argsList += @("--record_mp4", $RecordMp4) }
 Write-Host "========================================================================"
 Write-Host " v3.4b SuperMimic x SUGAR Local Interactive MuJoCo Sim2Sim ($Preset)"
 Write-Host "   Space              : Pause / Resume"
-Write-Host "   R                  : Reset episode"
+Write-Host "   R / Backspace / F8 : Reset episode (or click left-panel Reset button)"
 Write-Host "   Double-click green : Ctrl + Right-Drag to move target LIVE!"
 Write-Host "   Double-click robot : Ctrl + Right-Drag to apply push perturbation!"
 Write-Host "========================================================================"

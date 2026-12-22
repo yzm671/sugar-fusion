@@ -15,6 +15,7 @@ Interactive `mujoco.viewer` controls:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import time
@@ -222,20 +223,64 @@ def main() -> None:
 
             state_flags = {"reset_requested": False, "paused": False}
 
+            def _disable_windows_ime_for_viewer() -> bool:
+                """Disable Windows IME composition strictly on this process's MuJoCo window.
+
+                On Windows with CJK IME active, GLFW 3.4 drops letter keys (`wParam == VK_PROCESSKEY`)
+                before `key_callback` is invoked. Disassociating the IME context from the 3D viewport
+                window lets single-key shortcuts (`R`, `Space`, etc.) work regardless of input method,
+                without changing the user's IME state in any other application.
+                """
+                if sys.platform != "win32":
+                    return False
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    user32 = ctypes.windll.user32
+                    imm32 = ctypes.windll.imm32
+                    imm32.ImmAssociateContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+                    imm32.ImmAssociateContext.restype = wintypes.HANDLE
+                    pid = os.getpid()
+                    matched = [False]
+
+                    def _enum_cb(hwnd, _lparam):
+                        proc_id = wintypes.DWORD(0)
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+                        if proc_id.value == pid:
+                            buf = ctypes.create_unicode_buffer(256)
+                            user32.GetWindowTextW(hwnd, buf, 256)
+                            if "MuJoCo" in buf.value:
+                                imm32.ImmAssociateContext(hwnd, None)
+                                matched[0] = True
+                        return True
+
+                    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                    user32.EnumWindows(enum_proc(_enum_cb), 0)
+                    return matched[0]
+                except Exception:
+                    return False
+
             def _on_key(keycode: int) -> None:
-                # ASCII 'R'/'r' (82/114) -> reset; Space (32) -> pause toggle
-                if keycode in (82, 114):
+                # Reset: 'R'/'r' (82/114), Backspace (259/8), or F8 (297)
+                if keycode in (82, 114, 259, 8, 297):
                     state_flags["reset_requested"] = True
                 elif keycode == 32:
                     state_flags["paused"] = not state_flags["paused"]
+                    print(
+                        "[Sim2Sim] Paused." if state_flags["paused"] else "[Sim2Sim] Resumed.",
+                        flush=True,
+                    )
 
             render_stride = int(args.render_stride) if int(args.render_stride) > 0 else (2 if args.fast_render else 1)
             print(
                 f"[Sim2Sim] Launching interactive 3D viewer "
                 f"(fast_render={args.fast_render}, render_stride={render_stride}, async_gen={args.async_gen_thread}; "
-                f"`R`: Reset, `Space`: Pause, `Ctrl+Drag` green target to move goal)..."
+                f"`Backspace`/`R`/`F8` or UI `Reset`: Reset, `Space`: Pause, `Ctrl+Right-Drag` green target to move goal)...",
+                flush=True,
             )
             with mj_viewer.launch_passive(runner.mj_model, runner.mj_data, key_callback=_on_key) as viewer:
+                ime_disabled = (sys.platform != "win32") or _disable_windows_ime_for_viewer()
                 viewer.cam.lookat[:] = np.array([0.4, 0.0, 0.75], dtype=np.float64)
                 viewer.cam.distance = 2.8
                 viewer.cam.elevation = -18.0
@@ -255,24 +300,37 @@ def main() -> None:
 
                 _capture_frame()
                 while viewer.is_running():
+                    if not ime_disabled:
+                        ime_disabled = _disable_windows_ime_for_viewer()
                     if max_steps is not None and runner.step_count >= max_steps:
                         break
                     step_t0 = time.perf_counter()
 
+                    # Also detect MuJoCo built-in UI `Reset` button (which calls mj_resetData -> time == 0.0)
+                    if runner.step_count > 0 and runner.mj_data.time < 1e-6:
+                        state_flags["reset_requested"] = True
+
                     if state_flags["reset_requested"]:
                         state_flags["reset_requested"] = False
-                        runner.reset(
-                            custom_obj_pos=custom_obj_pos,
-                            custom_obj_quat=custom_obj_quat,
-                            custom_target_pos=custom_target_pos,
-                            custom_target_quat=custom_target_quat,
-                        )
+                        state_flags["paused"] = False
+                        # Drain any pending MuJoCo C++ `pending_.reset` first so it cannot overwrite custom poses afterwards
                         viewer.sync()
-                        print("[Sim2Sim] Environment reset.")
+                        with viewer.lock():
+                            runner.reset(
+                                custom_obj_pos=custom_obj_pos,
+                                custom_obj_quat=custom_obj_quat,
+                                custom_target_pos=custom_target_pos,
+                                custom_target_quat=custom_target_quat,
+                            )
+                        viewer.sync()
+                        print("[Sim2Sim] Environment reset.", flush=True)
                         continue
 
                     if state_flags["paused"]:
                         viewer.sync()
+                        if runner.step_count > 0 and runner.mj_data.time < 1e-6:
+                            state_flags["reset_requested"] = True
+                            continue
                         time.sleep(0.02)
                         paused_accum_s += time.perf_counter() - step_t0
                         continue
@@ -282,13 +340,16 @@ def main() -> None:
                     min_pelvis_z = min(min_pelvis_z, info["pelvis_z"])
                     if (total_steps % render_stride) == 0:
                         viewer.sync()
+                        if runner.step_count > 0 and runner.mj_data.time < 1e-6:
+                            state_flags["reset_requested"] = True
                     _capture_frame()
 
                     if runner.step_count % 50 == 0:
                         print(
                             f"[Step {runner.step_count:4d}] t={info['sim_time_s']:5.2f}s | "
                             f"pelvis_z={info['pelvis_z']:.3f}m | obj_z={info['obj_z']:.3f}m | "
-                            f"goal_dist={info['goal_dist_m']:.3f}m | contact={info['contact_cmd']:.2f}"
+                            f"goal_dist={info['goal_dist_m']:.3f}m | contact={info['contact_cmd']:.2f}",
+                            flush=True,
                         )
 
                     # Auto-loop reference clip in replay mode if `--steps` was not capped
