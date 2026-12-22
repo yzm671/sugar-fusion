@@ -73,6 +73,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--no_settle_latch", action="store_true", help="Disable Phase I steady-state placement latch.")
     p.add_argument("--no_deadlock_escape", action="store_true", help="Disable Phase I pre-pickup deadlock escape.")
     p.add_argument("--canonicalize_box_c4", action="store_true", help="Optional static initial C4 box yaw canonicalization (default: off).")
+    p.add_argument("--no_canonicalize_box_upright", action="store_true", help="Disable automatic O(24) upright symmetry canonicalization when a CarryBox gets tipped on its side or flipped upside down.")
     p.add_argument("--action_delay_steps", type=int, default=0, help="Optional simulated control delay in 50Hz steps (e.g. 1 = 20ms; default: 0).")
     p.add_argument("--cam_delay_steps", type=int, default=0, help="Optional simulated camera pose delay in 50Hz steps (e.g. 2 = 40ms; default: 0).")
     p.add_argument("--cam_zoh_period", type=int, default=1, help="Optional camera Zero-Order-Hold period in 50Hz steps (e.g. 2 = 25Hz; default: 1).")
@@ -111,6 +112,7 @@ def main() -> None:
     lock_target_ground = (not args.headless) and (not args.free_target_3d) and (
         args.task in ("CarryBox", "PushBox", "KickBox", "SitChair")
     )
+    canonicalize_box_upright = (not args.no_canonicalize_box_upright) and (args.task == "CarryBox")
 
     runner = MuJoCoSim2SimRunner(
         task_name=args.task,
@@ -132,6 +134,7 @@ def main() -> None:
         settle_latch_xy_thresh=args.settle_latch_xy_thresh,
         enable_deadlock_escape=not args.no_deadlock_escape,
         canonicalize_box_c4=args.canonicalize_box_c4,
+        canonicalize_box_upright=canonicalize_box_upright,
         action_delay_steps=args.action_delay_steps,
         cam_delay_steps=args.cam_delay_steps,
         cam_zoh_period=args.cam_zoh_period,
@@ -336,12 +339,14 @@ def main() -> None:
                 last_hud_state: tuple[int, bool] | None = None
 
                 def _constrain_target_vis_to_ground() -> None:
-                    """Keep `target_vis` strictly on the ground plane (`z = rest_obj_z`, upright yaw-only).
+                    """Keep `target_vis` (and ungrasped `obj` while being dragged) smoothly upright on the floor.
 
                     When dragging with `Ctrl+Right-Drag` (without Shift), MuJoCo uses `mjMOUSE_MOVE_V`,
                     which maps mouse up/down to world +Z/-Z. We redirect any vertical `dz` delta onto
                     the camera-forward horizontal axis so dragging up/down glides forward/backward on
-                    the floor and the green target can never float in the air or sink underground.
+                    the floor — and when dragging the physical box `obj` while it rests ungrasped on
+                    the floor, we slide it cleanly upright instead of letting spring-vs-friction torque
+                    tumble/flip the box onto its side (`roll/pitch = 90 deg`).
                     """
                     if runner.target_mocap_id < 0:
                         return
@@ -349,6 +354,17 @@ def main() -> None:
                     az_rad = math.radians(float(viewer.cam.azimuth))
                     fwd_x, fwd_y = math.cos(az_rad), math.sin(az_rad)
                     right_x, right_y = fwd_y, -fwd_x
+                    o_adr = runner.obj_qpos_adr
+                    ov_adr = runner.obj_dof_adr
+                    cur_contact = (
+                        float(runner.current_cmd_36_bfs[0, 35].item())
+                        if getattr(runner, "current_cmd_36_bfs", None) is not None
+                        else 0.0
+                    )
+                    obj_grounded_free = (
+                        float(runner.mj_data.qpos[o_adr + 2]) < rest_z + 0.14
+                        and cur_contact < 0.5
+                    )
 
                     with viewer.lock():
                         # 1. Handle F9 / F10 instant body selection
@@ -361,7 +377,7 @@ def main() -> None:
                                 viewer.perturb.active = 0
                                 viewer.perturb.localpos[:] = 0.0
 
-                        # 2. Handle Arrow-key floor nudges on `target_vis`
+                        # 2. Handle Arrow-key floor nudges on whichever is selected (`obj` if F10 & grounded, else `target_vis`)
                         nf = float(state_flags["nudge_fwd"])
                         nr = float(state_flags["nudge_right"])
                         if abs(nf) > 1e-9 or abs(nr) > 1e-9:
@@ -369,24 +385,39 @@ def main() -> None:
                             state_flags["nudge_right"] = 0.0
                             dx = nf * fwd_x + nr * right_x
                             dy = nf * fwd_y + nr * right_y
-                            runner.mj_data.mocap_pos[runner.target_mocap_id, 0] += dx
-                            runner.mj_data.mocap_pos[runner.target_mocap_id, 1] += dy
-                            if lock_target_ground:
-                                runner.mj_data.mocap_pos[runner.target_mocap_id, 2] = rest_z
-                            if viewer.perturb.select == runner.target_body_id:
-                                viewer.perturb.refpos[0] += dx
-                                viewer.perturb.refpos[1] += dy
+                            if viewer.perturb.select == runner.obj_body_id and lock_target_ground and obj_grounded_free:
+                                runner.mj_data.qpos[o_adr] += dx
+                                runner.mj_data.qpos[o_adr + 1] += dy
+                                runner.mj_data.qpos[o_adr + 2] = rest_z
+                                runner.mj_data.qpos[o_adr + 3 : o_adr + 7] = runner._project_quat_yaw_only_np(
+                                    runner.mj_data.qpos[o_adr + 3 : o_adr + 7]
+                                )
+                                runner.mj_data.qvel[ov_adr : ov_adr + 6] = 0.0
+                                runner.mj_data.xfrc_applied[runner.obj_body_id, :] = 0.0
+                                viewer.perturb.refpos[0] = runner.mj_data.qpos[o_adr]
+                                viewer.perturb.refpos[1] = runner.mj_data.qpos[o_adr + 1]
+                                viewer.perturb.refpos[2] = rest_z
+                                viewer.perturb.refselpos[:] = viewer.perturb.refpos[:]
+                                mujoco.mj_forward(runner.mj_model, runner.mj_data)
+                            else:
+                                runner.mj_data.mocap_pos[runner.target_mocap_id, 0] += dx
+                                runner.mj_data.mocap_pos[runner.target_mocap_id, 1] += dy
                                 if lock_target_ground:
-                                    viewer.perturb.refpos[2] = rest_z
-                                viewer.perturb.refselpos[0] += dx
-                                viewer.perturb.refselpos[1] += dy
-                                if lock_target_ground:
-                                    viewer.perturb.refselpos[2] = rest_z
+                                    runner.mj_data.mocap_pos[runner.target_mocap_id, 2] = rest_z
+                                if viewer.perturb.select == runner.target_body_id:
+                                    viewer.perturb.refpos[0] += dx
+                                    viewer.perturb.refpos[1] += dy
+                                    if lock_target_ground:
+                                        viewer.perturb.refpos[2] = rest_z
+                                    viewer.perturb.refselpos[0] += dx
+                                    viewer.perturb.refselpos[1] += dy
+                                    if lock_target_ground:
+                                        viewer.perturb.refselpos[2] = rest_z
 
                         if not lock_target_ground:
                             return
 
-                        # 3. Constrain live mouse drag of `target_vis` strictly to ground plane (XY + yaw-only)
+                        # 3a. Constrain live mouse drag of `target_vis` strictly to ground plane (XY + yaw-only)
                         if viewer.perturb.select == runner.target_body_id and (
                             viewer.perturb.active or viewer.perturb.active2
                         ):
@@ -399,6 +430,30 @@ def main() -> None:
                                 viewer.perturb.refselpos[1] += dz * fwd_y
                                 viewer.perturb.refselpos[2] = rest_z
                             viewer.perturb.refquat[:] = runner._project_quat_yaw_only_np(viewer.perturb.refquat)
+
+                        # 3b. When dragging physical box `obj` while resting ungrasped on floor, slide it cleanly
+                        # upright on the ground plane so floor friction cannot flip it onto its side (`roll/pitch=90 deg`)!
+                        if (
+                            viewer.perturb.select == runner.obj_body_id
+                            and (viewer.perturb.active or viewer.perturb.active2)
+                            and obj_grounded_free
+                        ):
+                            dz = float(viewer.perturb.refpos[2]) - rest_z
+                            if abs(dz) > 1e-9:
+                                viewer.perturb.refpos[0] += dz * fwd_x
+                                viewer.perturb.refpos[1] += dz * fwd_y
+                                viewer.perturb.refpos[2] = rest_z
+                                viewer.perturb.refselpos[0] += dz * fwd_x
+                                viewer.perturb.refselpos[1] += dz * fwd_y
+                                viewer.perturb.refselpos[2] = rest_z
+                            viewer.perturb.refquat[:] = runner._project_quat_yaw_only_np(viewer.perturb.refquat)
+                            runner.mj_data.qpos[o_adr] = float(viewer.perturb.refpos[0])
+                            runner.mj_data.qpos[o_adr + 1] = float(viewer.perturb.refpos[1])
+                            runner.mj_data.qpos[o_adr + 2] = rest_z
+                            runner.mj_data.qpos[o_adr + 3 : o_adr + 7] = viewer.perturb.refquat[:]
+                            runner.mj_data.qvel[ov_adr : ov_adr + 6] = 0.0
+                            runner.mj_data.xfrc_applied[runner.obj_body_id, :] = 0.0
+                            mujoco.mj_forward(runner.mj_model, runner.mj_data)
 
                         # 4. Always enforce ground plane on `mocap_pos`/`mocap_quat`
                         runner.mj_data.mocap_pos[runner.target_mocap_id, 2] = rest_z
@@ -421,7 +476,7 @@ def main() -> None:
                     if sel_id == runner.target_body_id:
                         sel_desc = f"{sel_name} [Floor-Locked: Ctrl+Right-Drag / Arrows]"
                     elif sel_id == runner.obj_body_id:
-                        sel_desc = f"{sel_name} [Box: Ctrl+Shift+Right-Drag on floor]"
+                        sel_desc = f"{sel_name} [Box Floor-Slide: Ctrl+Right-Drag / Arrows]"
                     else:
                         sel_desc = sel_name
                     status_str = "PAUSED" if is_paused else "RUNNING"
@@ -430,7 +485,7 @@ def main() -> None:
                             mujoco.mjtFontScale.mjFONTSCALE_100,
                             mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,
                             f"Selected\nState\nControls",
-                            f"{sel_desc}\n{status_str}\nF9: Target | F10: Box | Arrows: Move Target | Backspace/R: Reset | Space: Pause",
+                            f"{sel_desc}\n{status_str}\nF9: Target | F10: Box | Arrows: Move Selected | Backspace/R: Reset | Space: Pause",
                         )
                     ])
                     print(f"[Sim2Sim] Selected: {sel_desc}", flush=True)
@@ -490,6 +545,15 @@ def main() -> None:
                     if (total_steps % render_stride) == 0:
                         _constrain_target_vis_to_ground()
                         viewer.sync()
+                        # Keep grounded box free of spring-vs-friction tumble forces during interactive floor-slide
+                        if (
+                            lock_target_ground
+                            and viewer.perturb.select == runner.obj_body_id
+                            and (viewer.perturb.active or viewer.perturb.active2)
+                            and float(runner.mj_data.qpos[runner.obj_qpos_adr + 2]) < float(runner.rest_obj_z) + 0.14
+                            and float(runner.current_cmd_36_bfs[0, 35].item()) < 0.5
+                        ):
+                            runner.mj_data.xfrc_applied[runner.obj_body_id, :] = 0.0
                         _update_hud_if_needed()
                         if runner.step_count > 0 and runner.mj_data.time < 1e-6:
                             state_flags["reset_requested"] = True

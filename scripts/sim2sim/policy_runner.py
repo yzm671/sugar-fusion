@@ -327,6 +327,7 @@ class MuJoCoSim2SimRunner:
         latch_posture_ramp_steps: int = 40,
         enable_deadlock_escape: bool = True,
         canonicalize_box_c4: bool = False,
+        canonicalize_box_upright: bool = False,
         action_delay_steps: int = 0,
         action_delay_ms: float = 0.0,
         cam_delay_steps: int = 0,
@@ -373,6 +374,8 @@ class MuJoCoSim2SimRunner:
         self.latch_posture_ramp_steps = max(1, int(latch_posture_ramp_steps))
         self.enable_deadlock_escape = bool(enable_deadlock_escape)
         self.canonicalize_box_c4 = bool(canonicalize_box_c4)
+        self.canonicalize_box_upright = bool(canonicalize_box_upright)
+        self._upright_sym_quat: Tensor | None = None
         self.action_delay_steps = max(0, int(action_delay_steps))
         self.action_delay_substeps = (
             max(0, int(round((float(action_delay_ms) * 1.0e-3) / self.sim_dt)))
@@ -785,6 +788,80 @@ class MuJoCoSim2SimRunner:
                 torch.as_tensor(m_quat, dtype=torch.float32, device=self.device).view(1, 4)
             )
 
+    @staticmethod
+    def _compute_upright_box_sym_quat_np(
+        obj_quat_wxyz: np.ndarray,
+        robot_xy: np.ndarray,
+        obj_xy: np.ndarray,
+    ) -> np.ndarray | None:
+        """Compute O(24) cuboid symmetry quaternion mapping a tipped/flipped box back to an upright frame.
+
+        Returns `None` when the box is already upright (`R_obj[2, 2] >= 0.707`, tilt <= 45 deg),
+        leaving normal upright episodes bit-for-bit unchanged. When tipped 90 deg onto a side or
+        flipped 180 deg upside down, picks the signed local axis closest to world +Z as canonical +Z
+        and the orthogonal horizontal local axis closest to the robot->box approach ray as canonical +X.
+        """
+        w, x, y, z = (float(obj_quat_wxyz[0]), float(obj_quat_wxyz[1]), float(obj_quat_wxyz[2]), float(obj_quat_wxyz[3]))
+        n = math.sqrt(w * w + x * x + y * y + z * z)
+        if n < 1e-12:
+            return None
+        w, x, y, z = w / n, x / n, y / n, z / n
+        R = np.array(
+            [
+                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+                [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+                [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+            ],
+            dtype=np.float64,
+        )
+        # Already upright within 45 deg -> keep identity (zero change on normal upright episodes)
+        if R[2, 2] >= 0.7071:
+            return None
+
+        # 1. Pick local signed axis pointing most closely toward world +Z
+        z_scores = R[2, :]  # world-Z component of local +x, +y, +z
+        z_idx = int(np.argmax(np.abs(z_scores)))
+        z_sgn = 1.0 if z_scores[z_idx] >= 0.0 else -1.0
+        ez_loc = np.zeros(3, dtype=np.float64)
+        ez_loc[z_idx] = z_sgn
+
+        # 2. Pick orthogonal local signed axis pointing most closely along horizontal robot -> box approach ray
+        d_xy = np.array([float(obj_xy[0] - robot_xy[0]), float(obj_xy[1] - robot_xy[1])], dtype=np.float64)
+        dn = float(np.linalg.norm(d_xy))
+        app_xy = (d_xy / dn) if dn > 1e-4 else np.array([1.0, 0.0], dtype=np.float64)
+        best_dot = -1e9
+        ex_loc = np.zeros(3, dtype=np.float64)
+        for ax in range(3):
+            if ax == z_idx:
+                continue
+            for sgn in (1.0, -1.0):
+                w_axis_xy = sgn * R[:2, ax]
+                dot = float(w_axis_xy[0] * app_xy[0] + w_axis_xy[1] * app_xy[1])
+                if dot > best_dot:
+                    best_dot = dot
+                    ex_loc[:] = 0.0
+                    ex_loc[ax] = sgn
+        ey_loc = np.cross(ez_loc, ex_loc)
+        S = np.column_stack([ex_loc, ey_loc, ez_loc])  # det(S) = +1, S in O(24)
+
+        # Convert 3x3 orthogonal matrix S to unit wxyz quaternion
+        tr = float(S[0, 0] + S[1, 1] + S[2, 2])
+        if tr > 0.0:
+            s = math.sqrt(max(tr + 1.0, 1e-12)) * 2.0
+            q = np.array([0.25 * s, (S[2, 1] - S[1, 2]) / s, (S[0, 2] - S[2, 0]) / s, (S[1, 0] - S[0, 1]) / s])
+        elif S[0, 0] > S[1, 1] and S[0, 0] > S[2, 2]:
+            s = math.sqrt(max(1.0 + S[0, 0] - S[1, 1] - S[2, 2], 1e-12)) * 2.0
+            q = np.array([(S[2, 1] - S[1, 2]) / s, 0.25 * s, (S[0, 1] + S[1, 0]) / s, (S[0, 2] + S[2, 0]) / s])
+        elif S[1, 1] > S[2, 2]:
+            s = math.sqrt(max(1.0 + S[1, 1] - S[0, 0] - S[2, 2], 1e-12)) * 2.0
+            q = np.array([(S[0, 2] - S[2, 0]) / s, (S[0, 1] + S[1, 0]) / s, 0.25 * s, (S[1, 2] + S[2, 1]) / s])
+        else:
+            s = math.sqrt(max(1.0 + S[2, 2] - S[0, 0] - S[1, 1], 1e-12)) * 2.0
+            q = np.array([(S[1, 0] - S[0, 1]) / s, (S[0, 2] + S[2, 0]) / s, (S[1, 2] + S[2, 1]) / s, 0.25 * s])
+        if q[0] < 0.0:
+            q = -q
+        return q / max(float(np.linalg.norm(q)), 1e-12)
+
     def _read_mujoco_tensors(self) -> dict[str, Tensor]:
         """Extract exact sensor tensors from `mj_data` (must be called after `mj_forward`)."""
         p_adr = self.pelvis_qpos_adr
@@ -812,6 +889,22 @@ class MuJoCoSim2SimRunner:
         obj_quat_w = quat_normalize(
             torch.as_tensor(self.mj_data.qpos[o_adr + 3 : o_adr + 7], dtype=torch.float32, device=self.device).view(1, 4)
         )
+        if self.canonicalize_box_upright and self.spec.task_name == "CarryBox":
+            # Re-evaluate O(24) upright symmetry while box rests ungrasped on floor; latch during grasp/carry
+            cur_c = float(self.current_cmd_36_bfs[0, 35].item()) if getattr(self, "current_cmd_36_bfs", None) is not None else 0.0
+            if float(self.mj_data.qpos[o_adr + 2]) < float(self.rest_obj_z) + 0.08 and (self.step_count == 0 or cur_c < 0.5):
+                q_sym_np = self._compute_upright_box_sym_quat_np(
+                    self.mj_data.qpos[o_adr + 3 : o_adr + 7],
+                    self.mj_data.qpos[p_adr : p_adr + 2],
+                    self.mj_data.qpos[o_adr : o_adr + 2],
+                )
+                self._upright_sym_quat = (
+                    torch.as_tensor(q_sym_np, dtype=torch.float32, device=self.device).view(1, 4)
+                    if q_sym_np is not None
+                    else None
+                )
+            if self._upright_sym_quat is not None:
+                obj_quat_w = quat_normalize(quat_mul(obj_quat_w, self._upright_sym_quat))
         if self.c4_box_quat_mul is not None:
             obj_quat_w = quat_normalize(quat_mul(obj_quat_w, self.c4_box_quat_mul))
         obj_lin_vel_w = torch.as_tensor(
@@ -1041,6 +1134,7 @@ class MuJoCoSim2SimRunner:
         self.placement_err_xy_at_settle = float("nan")
         self.last_cmd_jump_rad = 0.0
         self.c4_box_quat_mul = None
+        self._upright_sym_quat = None
         self._action_delay_queue = [
             np.zeros(29, dtype=np.float64) for _ in range(self.action_delay_steps)
         ]

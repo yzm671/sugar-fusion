@@ -86,9 +86,9 @@ Write-Host " v3.4b SuperMimic x SUGAR Local Interactive MuJoCo Sim2Sim ($Preset)
 Write-Host "   Space              : Pause / Resume"
 Write-Host "   R / Backspace / F8 : Reset episode (or click left-panel Reset button)"
 Write-Host "   F9 (or dbl-click green ball/box) : Select Green Target (Floor-Locked!)"
-Write-Host "     -> Ctrl + Right-Drag or Arrows : Move Green Target strictly on floor"
-Write-Host "     -> Ctrl + Left-Drag            : Rotate Green Target yaw on floor"
-Write-Host "   F10 (or dbl-click brown box)     : Select Physical Box (Ctrl+Shift+Right-Drag)"
+Write-Host "   F10 (or dbl-click brown box)     : Select Physical Box (Upright Floor-Slide!)"
+Write-Host "     -> Ctrl + Right-Drag or Arrows : Slide selected item strictly on floor"
+Write-Host "     -> Ctrl + Left-Drag            : Rotate yaw on floor"
 Write-Host "========================================================================"
 
 Set-Location $FusionRoot
