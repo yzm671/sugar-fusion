@@ -304,9 +304,23 @@ def _fmt_vec(vals: Sequence[float]) -> str:
     return " ".join(f"{float(v):.6g}" for v in vals)
 
 
-def _discover_g1_mesh_dir(descriptions_dir: Path | None) -> Path | None:
+def _discover_g1_mesh_dir(descriptions_dir: Path | None, prefer_lod: bool = False) -> Path | None:
     """Locate directory containing Unitree G1 `.STL` link meshes if available locally."""
     candidates: list[Path] = []
+    if prefer_lod:
+        if descriptions_dir is not None:
+            candidates.extend([
+                descriptions_dir / "robots" / "g1" / "meshes_lod",
+                descriptions_dir / "robots" / "g1" / "meshes_smooth_lod",
+                descriptions_dir / "g1" / "meshes_lod",
+                descriptions_dir / "g1" / "meshes_smooth_lod",
+            ])
+        candidates.extend([
+            _FUSION_ROOT / "descriptions" / "robots" / "g1" / "meshes_lod",
+            _FUSION_ROOT / "descriptions" / "robots" / "g1" / "meshes_smooth_lod",
+            _FUSION_ROOT.parent / "SUGAR-main" / "descriptions" / "robots" / "g1" / "meshes_smooth_lod",
+            _FUSION_ROOT.parent / "SUGAR-main" / "SUGAR-main" / "descriptions" / "robots" / "g1" / "meshes_smooth_lod",
+        ])
     if descriptions_dir is not None:
         candidates.extend([
             descriptions_dir / "robots" / "g1" / "meshes",
@@ -576,35 +590,35 @@ def _append_mesh_link_geoms(body_el: ET.Element, link_name: str) -> None:
             body_el, "geom", type="mesh", mesh="pelvis_contour_link",
             contype="0", conaffinity="0", group="1", density="0", rgba="0.72 0.74 0.76 1",
         )
-        ET.SubElement(body_el, "geom", type="mesh", mesh="pelvis_contour_link", rgba="0.72 0.74 0.76 1")
+        ET.SubElement(body_el, "geom", type="mesh", mesh="pelvis_contour_link", group="3", rgba="0.72 0.74 0.76 1")
     elif link_name in ("left_ankle_roll_link", "right_ankle_roll_link"):
         # 4 contact spheres + thin sole box matching Unitree G1 MJCF foot contact pads
         for px, py in ((-0.05, 0.025), (-0.05, -0.025), (0.12, 0.03), (0.12, -0.03)):
             ET.SubElement(
                 body_el, "geom", type="sphere", size="0.006",
-                pos=f"{px} {py} -0.03", friction="1.0 0.005 0.0001", rgba="0.2 0.2 0.2 1",
+                pos=f"{px} {py} -0.03", friction="1.0 0.005 0.0001", group="3", rgba="0.2 0.2 0.2 1",
             )
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_sole", type="box",
             size="0.082 0.028 0.005", pos="0.035 0 -0.029",
-            friction="1.0 0.005 0.0001", rgba="0.2 0.2 0.2 0.0",
+            friction="1.0 0.005 0.0001", group="3", rgba="0.2 0.2 0.2 0.0",
         )
     elif link_name in ("left_rubber_hand", "right_rubber_hand"):
         # CRITICAL FIX over mocap XML: enable compliant 6mm rubber hand collision mesh + torsional patch grip (`condim="4"`)!
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_col_mesh", type="mesh", mesh=link_name,
             condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
-            rgba="0.22 0.23 0.25 1",
+            group="3", rgba="0.22 0.23 0.25 1",
         )
         sign = 1.0 if "left" in link_name else -1.0
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm_pad", type="box",
             size="0.042 0.012 0.034", pos=f"0.048 {0.005 * sign:.4f} 0.0",
             condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
-            rgba="0.2 0.2 0.2 0.0",
+            group="3", rgba="0.2 0.2 0.2 0.0",
         )
     elif mesh_key is not None and link_name not in ("waist_yaw_link", "waist_roll_link", "pelvis_contour_link"):
-        ET.SubElement(body_el, "geom", type="mesh", mesh=mesh_key, rgba="0.72 0.74 0.76 1")
+        ET.SubElement(body_el, "geom", type="mesh", mesh=mesh_key, group="3", rgba="0.72 0.74 0.76 1")
 
 
 def _build_g1_robot_tree(
@@ -903,6 +917,7 @@ def build_mujoco_scene_xml(
     sim_dt: float = 0.002,
     output_xml_path: str | Path | None = None,
     motion_folder: str | Path | None = None,
+    fast_render: bool = False,
 ) -> tuple[Path, Sim2SimTaskSpec, dict[str, str]]:
     """Build a complete, self-contained MuJoCo scene XML for any of the 6 SUGAR tasks.
 
@@ -919,7 +934,7 @@ def build_mujoco_scene_xml(
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    g1_mesh_dir = _discover_g1_mesh_dir(desc_path)
+    g1_mesh_dir = _discover_g1_mesh_dir(desc_path, prefer_lod=True) if fast_render else _discover_g1_mesh_dir(desc_path)
     obj_mesh_path, obj_center, obj_half_ext, obj_tag, spec_overrides = _discover_object_mesh(
         spec, desc_path, cache_dir / "meshes", motion_folder=motion_path
     )
@@ -952,23 +967,27 @@ def build_mujoco_scene_xml(
     )
 
     vis_el = ET.SubElement(mj_el, "visual")
-    ET.SubElement(vis_el, "headlight", diffuse="0.65 0.65 0.65", ambient="0.25 0.25 0.28", specular="0.4 0.4 0.4")
-    ET.SubElement(vis_el, "rgba", haze="0.18 0.24 0.32 1")
+    ET.SubElement(vis_el, "headlight", diffuse="0.65 0.65 0.65", ambient="0.28 0.28 0.30", specular="0.2 0.2 0.2" if fast_render else "0.4 0.4 0.4")
+    if fast_render:
+        ET.SubElement(vis_el, "quality", shadowsize="0", offsamples="0")
+    else:
+        ET.SubElement(vis_el, "rgba", haze="0.18 0.24 0.32 1")
     ET.SubElement(vis_el, "global", azimuth="-135", elevation="-18", offwidth="1920", offheight="1080")
 
     asset_el = ET.SubElement(mj_el, "asset")
-    ET.SubElement(
-        asset_el, "texture", type="skybox", builtin="gradient",
-        rgb1="0.88 0.92 0.96", rgb2="0.22 0.28 0.36", width="512", height="512",
-    )
+    if not fast_render:
+        ET.SubElement(
+            asset_el, "texture", type="skybox", builtin="gradient",
+            rgb1="0.88 0.92 0.96", rgb2="0.22 0.28 0.36", width="512", height="512",
+        )
     ET.SubElement(
         asset_el, "texture", name="grid_tex", type="2d", builtin="checker",
         rgb1="0.86 0.88 0.90", rgb2="0.74 0.77 0.80", mark="edge", markrgb="0.58 0.62 0.66",
-        width="512", height="512",
+        width="128" if fast_render else "512", height="128" if fast_render else "512",
     )
     ET.SubElement(
         asset_el, "material", name="grid_mat", texture="grid_tex",
-        texrepeat="4 4", texuniform="true", reflectance="0.08",
+        texrepeat="4 4", texuniform="true", reflectance="0" if fast_render else "0.08",
     )
 
     use_stl = g1_mesh_dir is not None
@@ -987,8 +1006,12 @@ def build_mujoco_scene_xml(
         ET.SubElement(asset_el, "mesh", name=vis_obj_mesh_name, file=obj_mesh_path.as_posix())
 
     worldbody_el = ET.SubElement(mj_el, "worldbody")
-    ET.SubElement(worldbody_el, "light", pos="1.5 -2.0 3.5", dir="-0.3 0.4 -0.85", diffuse="0.75 0.75 0.75", castshadow="true")
-    ET.SubElement(worldbody_el, "light", pos="-2.0 2.0 3.0", dir="0.4 -0.4 -0.8", diffuse="0.35 0.38 0.42", castshadow="false")
+    ET.SubElement(
+        worldbody_el, "light", pos="1.5 -2.0 3.5", dir="-0.3 0.4 -0.85",
+        diffuse="0.75 0.75 0.75", castshadow="false" if fast_render else "true",
+    )
+    if not fast_render:
+        ET.SubElement(worldbody_el, "light", pos="-2.0 2.0 3.0", dir="0.4 -0.4 -0.8", diffuse="0.35 0.38 0.42", castshadow="false")
     ET.SubElement(
         worldbody_el,
         "geom",
@@ -1048,6 +1071,8 @@ def build_mujoco_scene_xml(
     ET.SubElement(target_body, "site", name="target_axis_z", type="cylinder", fromto="0 0 0 0 0 0.14", size="0.006", rgba="0.2 0.45 0.98 0.75")
 
     suffix = "" if obj_tag in ("sugar", "default") else f"_{obj_tag}"
+    if fast_render:
+        suffix = f"{suffix}_fast"
     xml_path = (
         Path(output_xml_path).resolve()
         if output_xml_path is not None

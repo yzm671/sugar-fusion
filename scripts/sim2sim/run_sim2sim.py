@@ -88,6 +88,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=None, help="Max 50Hz control steps to run (default: unlimited in viewer, 500 in headless/video).")
     p.add_argument("--headless", action="store_true", help="Run without opening interactive 3D GUI window.")
     p.add_argument("--no_realtime", action="store_true", help="Run as fast as possible in viewer without sleeping to match wall-clock.")
+    p.add_argument("--fast_render", action="store_true", help="Lightweight OpenGL rendering for integrated GPUs: LOD meshes, no shadows/reflections/skybox/haze, hide duplicate collision meshes.")
+    p.add_argument("--render_stride", type=int, default=0, help="Sync MuJoCo viewer every N 50Hz steps (default: 2 when --fast_render else 1).")
+    p.add_argument("--ddim_steps", type=int, default=None, help="Override Generator DDIM denoising steps (default: checkpoint value, e.g. 16).")
+    p.add_argument("--async_gen_thread", action="store_true", help="Run Generator DDIM replanning in a background thread to eliminate 200ms CPU frame hitches.")
     p.add_argument("--record_mp4", type=str, default=None, help="Optional output path to record an offscreen 50fps `.mp4` video.")
     p.add_argument("--video_width", type=int, default=1280, help="Recorded video width (default: 1280).")
     p.add_argument("--video_height", type=int, default=720, help="Recorded video height (default: 720).")
@@ -134,6 +138,9 @@ def main() -> None:
         obj_ori_noise_deg=args.obj_ori_noise_deg,
         imu_ang_vel_noise_std=args.imu_ang_vel_noise_std,
         seed=args.seed,
+        fast_render=args.fast_render,
+        ddim_steps=args.ddim_steps,
+        async_gen_thread=args.async_gen_thread,
     )
 
     custom_obj_pos = tuple(args.obj_pos) if args.obj_pos is not None else None
@@ -222,12 +229,29 @@ def main() -> None:
                 elif keycode == 32:
                     state_flags["paused"] = not state_flags["paused"]
 
-            print("[Sim2Sim] Launching interactive 3D viewer (`R`: Reset, `Space`: Pause, `Ctrl+Drag` green target to move goal)...")
+            render_stride = int(args.render_stride) if int(args.render_stride) > 0 else (2 if args.fast_render else 1)
+            print(
+                f"[Sim2Sim] Launching interactive 3D viewer "
+                f"(fast_render={args.fast_render}, render_stride={render_stride}, async_gen={args.async_gen_thread}; "
+                f"`R`: Reset, `Space`: Pause, `Ctrl+Drag` green target to move goal)..."
+            )
             with mj_viewer.launch_passive(runner.mj_model, runner.mj_data, key_callback=_on_key) as viewer:
                 viewer.cam.lookat[:] = np.array([0.4, 0.0, 0.75], dtype=np.float64)
                 viewer.cam.distance = 2.8
                 viewer.cam.elevation = -18.0
                 viewer.cam.azimuth = 135.0
+                # Always hide group-3 duplicate robot collision meshes so links aren't drawn twice
+                viewer.opt.geomgroup[3] = 0
+                if args.fast_render:
+                    scn_obj = getattr(viewer, "scn", None)
+                    if scn_obj is not None and hasattr(scn_obj, "flags"):
+                        for flag_name in ("mjRND_SHADOW", "mjRND_REFLECTION", "mjRND_SKYBOX", "mjRND_HAZE", "mjRND_FOG"):
+                            flag = getattr(mujoco.mjtRndFlag, flag_name, None)
+                            if flag is not None:
+                                scn_obj.flags[int(flag)] = 0
+                        cull = getattr(mujoco.mjtRndFlag, "mjRND_CULL_FACE", None)
+                        if cull is not None:
+                            scn_obj.flags[int(cull)] = 1
 
                 _capture_frame()
                 while viewer.is_running():
@@ -256,7 +280,8 @@ def main() -> None:
                     info = runner.step()
                     total_steps += 1
                     min_pelvis_z = min(min_pelvis_z, info["pelvis_z"])
-                    viewer.sync()
+                    if (total_steps % render_stride) == 0:
+                        viewer.sync()
                     _capture_frame()
 
                     if runner.step_count % 50 == 0:

@@ -12,6 +12,7 @@ Supports:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -340,6 +341,9 @@ class MuJoCoSim2SimRunner:
         obj_ori_noise_deg: float = 0.0,
         imu_ang_vel_noise_std: float = 0.0,
         seed: int | None = None,
+        fast_render: bool = False,
+        ddim_steps: int | None = None,
+        async_gen_thread: bool = False,
     ) -> None:
         if mode not in ("replay", "autonomous"):
             raise ValueError(f"Unsupported mode '{mode}'. Expected 'replay' or 'autonomous'.")
@@ -387,6 +391,14 @@ class MuJoCoSim2SimRunner:
         self.imu_ang_vel_noise_std = max(0.0, float(imu_ang_vel_noise_std))
         self.default_seed = seed
         self.active_seed: int | None = seed
+        self.fast_render = bool(fast_render)
+        self.async_gen_thread = bool(async_gen_thread)
+        self._gen_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="gen_ddim")
+            if (self.mode == "autonomous" and self.async_gen_thread)
+            else None
+        )
+        self._async_gen_future: tuple[int, Future[Tensor]] | None = None
 
         # 1. Build task-aligned MuJoCo scene XML & compile MjModel / MjData
         self.xml_path, self.spec, self.asset_report = build_mujoco_scene_xml(
@@ -395,6 +407,7 @@ class MuJoCoSim2SimRunner:
             sim_dt=self.sim_dt,
             output_xml_path=scene_xml_out,
             motion_folder=motion_folder,
+            fast_render=self.fast_render,
         )
         self.mj_model = mujoco.MjModel.from_xml_path(str(self.xml_path))
         self.mj_data = mujoco.MjData(self.mj_model)
@@ -420,6 +433,8 @@ class MuJoCoSim2SimRunner:
             self._GeneratorObs = GeneratorObs
             self.downsample_rate = int(DOWNSAMPLE_RATE)
             self.generator = GeneratorWrapper.load(str(generator_ckpt), device=str(self.device))
+            if ddim_steps is not None and int(ddim_steps) > 0:
+                self.generator.policy.num_inference_steps = int(ddim_steps)
             self.supports_stand_start = bool(getattr(self.generator.cfg, "supports_stand_start", False))
             n_obs = int(self.generator.n_obs_steps)
             n_act = int(self.generator.n_action_steps)
@@ -616,7 +631,21 @@ class MuJoCoSim2SimRunner:
         opt.sitegroup[:] = 0  # Hide coordinate triad sites
         self._d435_scene_opt = opt
 
+    def _cancel_async_gen(self) -> None:
+        if self._async_gen_future is not None:
+            _, fut = self._async_gen_future
+            self._async_gen_future = None
+            if not fut.done():
+                try:
+                    fut.result(timeout=5.0)
+                except Exception:
+                    pass
+
     def close(self) -> None:
+        self._cancel_async_gen()
+        if self._gen_executor is not None:
+            self._gen_executor.shutdown(wait=False)
+            self._gen_executor = None
         if self._d435_renderer is not None:
             self._d435_renderer.close()
             self._d435_renderer = None
@@ -1029,6 +1058,7 @@ class MuJoCoSim2SimRunner:
         st_obs = self._noisy_obs_state(st)
         self.is_safe_standing = False
         self._pending_async_gen = None
+        self._cancel_async_gen()
         self._latched_lio_anchor = None
         if self.onboard_depth_sim:
             if not _HAS_SIM2REAL:
@@ -1130,17 +1160,21 @@ class MuJoCoSim2SimRunner:
                 self.gen_obs_buffer[k][:, :-1] = self.gen_obs_buffer[k][:, 1:].clone()
             self.gen_obs_buffer[k][:, -1] = val
 
-    def _predict_raw_generator_plan(self) -> Tensor:
+    def _predict_raw_generator_plan_from_buf(self, obs_buf: dict[str, Tensor]) -> Tensor:
         gen_obs = self._GeneratorObs(
-            obj_pos_b=self.gen_obs_buffer["obj_pos_b"],
-            obj_ori_b=self.gen_obs_buffer["obj_ori_b"],
-            joint_pos=self.gen_obs_buffer["joint_pos"],
-            project_gravity=self.gen_obs_buffer["project_gravity"],
-            target_obj_pos_b=self.gen_obs_buffer["target_obj_pos_b"],
-            target_obj_ori_b=self.gen_obs_buffer["target_obj_ori_b"],
-            last_command=self.gen_obs_buffer["last_command"],
+            obj_pos_b=obs_buf["obj_pos_b"],
+            obj_ori_b=obs_buf["obj_ori_b"],
+            joint_pos=obs_buf["joint_pos"],
+            project_gravity=obs_buf["project_gravity"],
+            target_obj_pos_b=obs_buf["target_obj_pos_b"],
+            target_obj_ori_b=obs_buf["target_obj_ori_b"],
+            last_command=obs_buf["last_command"],
         )
-        return self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
+        with torch.no_grad():
+            return self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
+
+    def _predict_raw_generator_plan(self) -> Tensor:
+        return self._predict_raw_generator_plan_from_buf(self.gen_obs_buffer)
 
     def _install_generator_plan(
         self,
@@ -1178,6 +1212,7 @@ class MuJoCoSim2SimRunner:
         self.is_latched = True
         self.latch_step = self.step_count
         self._pending_async_gen = None
+        self._cancel_async_gen()
         self.latched_target_xy = self.target_pos_w[0, :2].clone()
         self.latched_goal_dist_xy = 999.0
         self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
@@ -1394,6 +1429,7 @@ class MuJoCoSim2SimRunner:
                         )
                 self._init_cmd_exec_hist(guide_cmd)
                 self._fill_generator_obs_buffer(st_next)
+                self._cancel_async_gen()
                 self._run_generator_inference(old_tail_bfs=unlock_tail_bfs)
                 self.gen_plan_step = self.step_count
                 self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
@@ -1488,11 +1524,13 @@ class MuJoCoSim2SimRunner:
                     self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
                     self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
                 elif not escaped_this_step:
-                    # Deliver pending simulated-async Generator plan once `gen_async_delay_steps` elapsed
-                    if self._pending_async_gen is not None:
-                        trig_s, ready_s, pred_async = self._pending_async_gen
-                        if self.step_count >= ready_s:
-                            self._pending_async_gen = None
+                    # Deliver completed real background-thread Generator plan (zero main-thread freeze!)
+                    if self._async_gen_future is not None:
+                        trig_s, fut = self._async_gen_future
+                        buf_near_end = (self.step_count - self.gen_plan_step) >= (int(self.gen_cmd_buffer.shape[1]) - 2)
+                        if fut.done() or buf_near_end:
+                            self._async_gen_future = None
+                            pred_async = fut.result()
                             dk = self.step_count - trig_s
                             old_tail_bfs: Tensor | None = None
                             if self.crossfade_steps > 0:
@@ -1504,8 +1542,35 @@ class MuJoCoSim2SimRunner:
                             self.gen_plan_step = trig_s
                             self._replanned_prev_step = True
 
+                    # Deliver pending simulated-async Generator plan once `gen_async_delay_steps` elapsed
+                    if self._pending_async_gen is not None:
+                        trig_s, ready_s, pred_async = self._pending_async_gen
+                        if self.step_count >= ready_s:
+                            self._pending_async_gen = None
+                            dk = self.step_count - trig_s
+                            old_tail_bfs = None
+                            if self.crossfade_steps > 0:
+                                s0 = min(int(self.step_count - self.gen_plan_step), int(self.gen_cmd_buffer_bfs.shape[1]))
+                                s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
+                                if s1 > s0:
+                                    old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
+                            self._install_generator_plan(pred_async, delta_k=dk, old_tail_bfs=old_tail_bfs)
+                            self.gen_plan_step = trig_s
+                            self._replanned_prev_step = True
+
                     if (
-                        self._pending_async_gen is None
+                        self._gen_executor is not None
+                        and self._async_gen_future is None
+                        and (self.step_count - self.gen_plan_step) >= max(1, self.generator_call_interval - 6)
+                    ):
+                        obs_snap = {k: v.detach().clone() for k, v in self.gen_obs_buffer.items()}
+                        self._async_gen_future = (
+                            self.step_count,
+                            self._gen_executor.submit(self._predict_raw_generator_plan_from_buf, obs_snap),
+                        )
+                    elif (
+                        self._gen_executor is None
+                        and self._pending_async_gen is None
                         and (self.step_count - self.gen_plan_step) >= self.generator_call_interval
                     ):
                         if self.gen_async_delay_steps <= 0:
