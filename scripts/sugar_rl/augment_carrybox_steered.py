@@ -1909,6 +1909,226 @@ def build_all_340_pair_specs(base_src_dir: Path, seed: int = 20261209) -> list[d
     return specs
 
 
+def build_all_660_v35_omni_pair_specs(base_src_dir: Path, seed: int = 20261223) -> list[dict[str, Any]]:
+    """Build 330 bilateral pairs (660 clips) for v3.5 Omnidirectional Generalization:
+      - Group A (77 pairs = 154 clips, 58 tr / 12 va / 7 te): Baseline straight/mild clips (preserves v3.4 precision)
+      - Group B (110 pairs = 220 clips, 90 tr / 10 va / 10 te): Wide off-axis approach (`15..95 deg`) +
+        arbitrary rotated box walk-around (`box_rel_yaw in [-85, +85] deg`, full 360 deg via C2) + steered carry
+      - Group C (63 pairs = 126 clips, 52 tr / 6 va / 5 te): Dedicated empty-hand + loaded turn-in-place (`+-65..175 deg`)
+      - Group D (80 pairs = 160 clips, 68 tr / 6 va / 6 te): Far-fetch (`1.35..2.35 m` across all 4 quadrants,
+        arbitrary box yaw) + 120..180 deg U-turn round-trip return back to starting zone!
+    Total: 268 train pairs (536 clips) / 34 val pairs (68 clips) / 28 test pairs (56 clips).
+    """
+    mf = json.loads((base_src_dir / "manifest.json").read_text(encoding="utf-8"))
+    split_lookup: dict[str, dict[str, Any]] = {}
+    for sp in ("train", "val", "test"):
+        for entry in mf["clips"][sp]:
+            split_lookup[entry["clip_name"]] = entry
+
+    specs: list[dict[str, Any]] = []
+
+    # 1. Group A (77 pairs = 154 clips): Preserved baseline straight/mild geometry
+    for i in range(77):
+        cname = f"data_{2 * i:03d}"
+        m_info = split_lookup[cname]
+        with np.load(base_src_dir / cname / "robot_50hz.npz") as rf:
+            r0 = rf["body_pos_w"][0, 0]
+            q0 = rf["body_quat_w"][0, 0]
+        with open(base_src_dir / cname / "obj_motion_global_50hz.pkl", "rb") as pf:
+            od = pickle.load(pf)
+            op0 = od["obj_trans"][0]
+            op1 = od["obj_trans"][-1]
+            or0 = od["obj_rot"][0]
+            or1 = od["obj_rot"][-1]
+        yr0 = math.atan2(2.0 * (q0[0] * q0[3] + q0[1] * q0[2]), 1.0 - 2.0 * (q0[2] * q0[2] + q0[3] * q0[3]))
+        yb0 = math.atan2(float(or0[1, 0]), float(or0[0, 0]))
+        yb1 = math.atan2(float(or1[1, 0]), float(or1[0, 0]))
+
+        specs.append(
+            {
+                "pair_id": f"base_{i:03d}",
+                "family": "baseline_straight_v35",
+                "parent_id": m_info.get("parent_id", f"base_{i:03d}"),
+                "split": m_info["split"],
+                "subject": m_info["subject"],
+                "robot_start_xy": (float(r0[0]), float(r0[1])),
+                "robot_yaw0_rad": float(yr0),
+                "box_start_xy": (float(op0[0]), float(op0[1])),
+                "box_yaw0_rad": float(yb0),
+                "box_end_xy": (float(op1[0]), float(op1[1])),
+                "carry_net_dyaw_rad": float(_wrap_pi(yb1 - yb0)),
+                "carry_height_m": 0.64,
+                "seed": 2026 + i,
+            }
+        )
+
+    rng = random.Random(seed)
+
+    # 2. Group B (110 pairs = 220 clips): Wide curved off-axis approach + arbitrary rotated box walk-around
+    gb_splits: list[tuple[str, str]] = (
+        [("train", "sub_steered_v35_tr")] * 90
+        + [("val", "sub_steered_v35_va")] * 10
+        + [("test", "sub_steered_v35_te")] * 10
+    )
+    for p_i, (sp_name, subj) in enumerate(gb_splits):
+        tier = p_i % 3
+        sgn_a = 1.0 if (p_i % 2 == 0) else -1.0
+        sgn_b = 1.0 if ((p_i // 2) % 2 == 0) else -1.0
+        if tier == 0:
+            bearing_deg = sgn_a * rng.uniform(15.0, 45.0)
+            box_rel_deg = sgn_b * rng.uniform(15.0, 45.0)
+            carry_gamma_deg = -sgn_a * rng.uniform(18.0, 50.0)
+            extra_yaw_deg = sgn_b * rng.uniform(-18.0, 18.0)
+        elif tier == 1:
+            bearing_deg = sgn_a * rng.uniform(45.0, 75.0)
+            box_rel_deg = -sgn_a * rng.uniform(45.0, 85.0)
+            carry_gamma_deg = sgn_b * rng.uniform(35.0, 80.0)
+            extra_yaw_deg = sgn_b * rng.uniform(-20.0, 20.0)
+        else:
+            bearing_deg = sgn_b * rng.uniform(70.0, 95.0)
+            box_rel_deg = sgn_a * rng.uniform(25.0, 85.0)
+            carry_gamma_deg = -sgn_b * rng.uniform(30.0, 90.0)
+            extra_yaw_deg = sgn_a * rng.uniform(-20.0, 20.0)
+
+        app_dist = rng.uniform(1.20, 2.30)
+        carry_dist = rng.uniform(1.20, 2.40)
+        robot_yaw0 = 0.0
+        bearing_rad = math.radians(bearing_deg)
+        bx0 = app_dist * math.cos(bearing_rad)
+        by0 = app_dist * math.sin(bearing_rad)
+        box_yaw0 = _wrap_pi(bearing_rad + math.radians(box_rel_deg))
+        c_dir = box_yaw0 + math.radians(carry_gamma_deg)
+        bx1 = bx0 + carry_dist * math.cos(c_dir)
+        by1 = by0 + carry_dist * math.sin(c_dir)
+        carry_dyaw = math.radians(max(-115.0, min(115.0, carry_gamma_deg + extra_yaw_deg)))
+
+        specs.append(
+            {
+                "pair_id": f"steered_v35_{p_i:03d}",
+                "family": "steered_omni_v35",
+                "parent_id": f"steered_omni_{p_i:03d}",
+                "split": sp_name,
+                "subject": subj,
+                "robot_start_xy": (0.0, 0.0),
+                "robot_yaw0_rad": robot_yaw0,
+                "box_start_xy": (bx0, by0),
+                "box_yaw0_rad": box_yaw0,
+                "box_end_xy": (bx1, by1),
+                "carry_net_dyaw_rad": carry_dyaw,
+                "carry_height_m": rng.uniform(0.62, 0.66),
+                "seed": seed + 1000 + p_i,
+            }
+        )
+
+    # 3. Group C (63 pairs = 126 clips): Omnidirectional empty-hand + loaded turn-in-place (`+-65..175 deg`)
+    gc_splits: list[tuple[str, str]] = (
+        [("train", "sub_turninplace_v35_tr")] * 52
+        + [("val", "sub_turninplace_v35_va")] * 6
+        + [("test", "sub_turninplace_v35_te")] * 5
+    )
+    for t_i, (sp_name, subj) in enumerate(gc_splits):
+        sgn = 1.0 if (t_i % 2 == 0) else -1.0
+        init_turn_deg = sgn * rng.uniform(65.0, 175.0)
+        carry_turn_deg = (-sgn if (t_i % 3 != 0) else sgn) * rng.uniform(65.0, 175.0)
+        box_rel_deg = (1.0 if ((t_i // 2) % 2 == 0) else -1.0) * rng.uniform(0.0, 82.0)
+
+        robot_yaw0 = 0.0
+        bearing_rad = math.radians(init_turn_deg)
+        app_dist = rng.uniform(0.95, 1.85)
+        bx0 = app_dist * math.cos(bearing_rad)
+        by0 = app_dist * math.sin(bearing_rad)
+        box_yaw0 = _wrap_pi(bearing_rad + math.radians(box_rel_deg))
+
+        carry_dyaw = math.radians(carry_turn_deg)
+        place_yaw2 = box_yaw0 + carry_dyaw
+        grasp_rx = bx0 - 0.410 * math.cos(box_yaw0)
+        grasp_ry = by0 - 0.410 * math.sin(box_yaw0)
+        if t_i % 3 == 0:
+            end_rx, end_ry = grasp_rx, grasp_ry
+        else:
+            short_d = rng.uniform(0.35, 1.25)
+            end_rx = grasp_rx + short_d * math.cos(place_yaw2)
+            end_ry = grasp_ry + short_d * math.sin(place_yaw2)
+        bx1 = end_rx + 0.410 * math.cos(place_yaw2)
+        by1 = end_ry + 0.410 * math.sin(place_yaw2)
+
+        specs.append(
+            {
+                "pair_id": f"turninplace_v35_{t_i:03d}",
+                "family": "turn_in_place_v35",
+                "parent_id": f"turn_in_place_v35_{t_i:03d}",
+                "split": sp_name,
+                "subject": subj,
+                "robot_start_xy": (0.0, 0.0),
+                "robot_yaw0_rad": robot_yaw0,
+                "box_start_xy": (bx0, by0),
+                "box_yaw0_rad": box_yaw0,
+                "box_end_xy": (bx1, by1),
+                "carry_net_dyaw_rad": carry_dyaw,
+                "carry_height_m": rng.uniform(0.62, 0.65),
+                "seed": seed + 2000 + t_i,
+            }
+        )
+
+    # 4. Group D (80 pairs = 160 clips): Far-fetch across all 4 quadrants + 120..180 deg U-turn return to origin zone
+    gd_splits: list[tuple[str, str]] = (
+        [("train", "sub_roundtrip_v35_tr")] * 68
+        + [("val", "sub_roundtrip_v35_va")] * 6
+        + [("test", "sub_roundtrip_v35_te")] * 6
+    )
+    for d_i, (sp_name, subj) in enumerate(gd_splits):
+        sgn = 1.0 if (d_i % 2 == 0) else -1.0
+        quad = d_i % 3
+        if quad == 0:
+            far_bearing_deg = sgn * rng.uniform(35.0, 85.0)     # Front-left / front-right far relocation
+        elif quad == 1:
+            far_bearing_deg = sgn * rng.uniform(85.0, 125.0)    # Sideways far relocation
+        else:
+            far_bearing_deg = sgn * rng.uniform(125.0, 175.0)   # Rear-flank / behind far relocation
+
+        far_dist = rng.uniform(1.35, 2.35)
+        robot_yaw0 = 0.0
+        far_rad = math.radians(far_bearing_deg)
+        bx0 = far_dist * math.cos(far_rad)
+        by0 = far_dist * math.sin(far_rad)
+
+        # Arbitrary box yaw at far spot in [-85, +85] deg relative to outbound bearing (full 360 deg via C2)
+        box_rel_deg = (1.0 if ((d_i // 2) % 2 == 0) else -1.0) * rng.uniform(0.0, 85.0)
+        box_yaw0 = _wrap_pi(far_rad + math.radians(box_rel_deg))
+
+        # Return destination right back near the starting/target zone
+        bx1 = rng.uniform(0.15, 0.65)
+        by1 = rng.uniform(-0.35, 0.35)
+        if math.hypot(bx1 - bx0, by1 - by0) < 1.15:
+            bx1, by1 = 0.35, 0.0
+        ret_heading = math.atan2(by1 - by0, bx1 - bx0)
+        ret_jitter = math.radians(rng.uniform(-18.0, 18.0))
+        raw_dyaw = _wrap_pi(ret_heading + ret_jitter - box_yaw0)
+        # Keep U-turn direction balanced near +-180 deg so left/right loaded pivots are symmetric
+        if abs(raw_dyaw) > math.radians(172.0):
+            raw_dyaw = math.copysign(math.radians(172.0), -sgn)
+
+        specs.append(
+            {
+                "pair_id": f"roundtrip_v35_{d_i:03d}",
+                "family": "roundtrip_return_v35",
+                "parent_id": f"roundtrip_return_{d_i:03d}",
+                "split": sp_name,
+                "subject": subj,
+                "robot_start_xy": (0.0, 0.0),
+                "robot_yaw0_rad": robot_yaw0,
+                "box_start_xy": (bx0, by0),
+                "box_yaw0_rad": box_yaw0,
+                "box_end_xy": (bx1, by1),
+                "carry_net_dyaw_rad": float(raw_dyaw),
+                "carry_height_m": rng.uniform(0.62, 0.65),
+                "seed": seed + 3000 + d_i,
+            }
+        )
+
+    return specs
+
+
 # -----------------------------------------------------------------------------
 # Split-Isolated Disk Writer (Train / Val / Test Directories + Full Metadata)
 # -----------------------------------------------------------------------------
@@ -2213,12 +2433,22 @@ def main() -> None:
         default=False,
         help="Enable v3.4 anti-penguin human gait (narrower stance mid_hw=0.086m, inner-sole ZMP, 23-24f cadence, stand_z=0.758m, exact C2 sin^3 foot clearance cutting lateral sway 9.1->~3cm & knee spikes 68->~25 rad/s^2) on top of v3.3.",
     )
-    ap.add_argument("--prototype_dir", type=str, default=None, help="If set, synthesize 4 representative prototype pairs into this temp dir for fast 500Hz audit.")
+    ap.add_argument(
+        "--v35_omni",
+        action="store_true",
+        default=False,
+        help="Generate v3.5 660-clip (330-pair) omnidirectional suite: Group A baseline (154) + Group B wide rotated-box walk-around (220) + Group C 4x large-angle turn-in-place (126) + Group D 4-quadrant far-fetch & 120-180deg return (160).",
+    )
+    ap.add_argument("--prototype_dir", type=str, default=None, help="If set, synthesize representative prototype pairs into this temp dir for fast 500Hz audit.")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
     base_src = Path(args.base_src).resolve()
-    specs = build_all_340_pair_specs(base_src_dir=base_src, seed=args.seed)
+    specs = (
+        build_all_660_v35_omni_pair_specs(base_src_dir=base_src, seed=args.seed)
+        if args.v35_omni
+        else build_all_340_pair_specs(base_src_dir=base_src, seed=args.seed)
+    )
     if args.v31_smooth:
         for sp in specs:
             sp["v31_smooth"] = True
@@ -2233,8 +2463,8 @@ def main() -> None:
             sp["v34_human"] = True
 
     if args.prototype_dir:
-        # Pick 3 representative pairs (6 clips): straight base, wide curved approach+carry, 150deg turn-in-place
-        proto_specs = [specs[0], specs[78], specs[154]]
+        # Pick representative pairs across all active groups (Group A, B, C, and D when --v35_omni)
+        proto_specs = [specs[0], specs[78], specs[188], specs[252]] if args.v35_omni else [specs[0], specs[78], specs[154]]
         for s in proto_specs:
             s = dict(s)
         proto_dir = Path(args.prototype_dir).resolve()

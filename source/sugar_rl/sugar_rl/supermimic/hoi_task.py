@@ -77,6 +77,60 @@ TRACKER_OBS_DIM = 510
 TRACKER_CMD_DIM = 36
 HISTORY_LEN = 5
 FUTURE_FRAMES = 8
+# Neutral far-field anchor for empty-hand Tracker decoupling:
+# `[obj_pos_b=(0.80, 0.0, -0.55), obj_ori_6d=I_6d=(1, 0, 0, 1, 0, 0)]`
+TRACKER_NEUTRAL_OBJ_9: tuple[float, ...] = (0.80, 0.0, -0.55, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def preprocess_tracker_obj_9(
+    obj_9: Tensor,
+    contact_cmd: Tensor,
+    *,
+    c2_canonicalize_obj: bool = False,
+    empty_obj_mask: bool = False,
+    d_in: float = 0.60,
+    d_out: float = 0.85,
+    empty_rand_prob: float = 0.0,
+) -> Tensor:
+    """Apply C2 180-deg box symmetry folding and/or empty-hand far-field soft decoupling on Tracker `obj_9`.
+
+    Layout of `obj_9`: `[obj_pos_b(3), obj_ori_6d(6)]` where `obj_ori_6d = [R00, R01, R10, R11, R20, R21]`.
+    Right-multiplying `R_obj` by `R_z(pi) = diag(-1, -1, +1)` negates both column 0 and column 1 (i.e. all 6
+    entries of `obj_ori_6d`) while strictly preserving +Z up and the calibrated 0.30 m Y-axis clamping width.
+    """
+    out = obj_9
+    if c2_canonicalize_obj:
+        pos_b = out[..., 0:3]
+        ori_6d = out[..., 3:9]
+        c2_sign = torch.where(ori_6d[..., 0:1] < 0.0, -1.0, 1.0)
+        out = torch.cat([pos_b, ori_6d * c2_sign], dim=-1)
+
+    if empty_obj_mask or empty_rand_prob > 0.0:
+        lead = out.shape[:-1]
+        c = contact_cmd.reshape(*lead, 1)
+        is_empty = (c < 0.2).to(dtype=out.dtype)
+        d_xy = torch.sqrt((out[..., 0:1] ** 2) + (out[..., 1:2] ** 2) + 1e-8)
+        span = max(1e-4, float(d_out) - float(d_in))
+        alpha_dist = ((d_xy - float(d_in)) / span).clamp(0.0, 1.0)
+        alpha = alpha_dist * is_empty
+
+        if empty_obj_mask:
+            neutral = out.new_tensor(TRACKER_NEUTRAL_OBJ_9).view(*([1] * len(lead)), 9)
+            out = (1.0 - alpha) * out + alpha * neutral
+
+        if empty_rand_prob > 0.0:
+            rand_mask = (
+                (torch.rand(lead + (1,), device=out.device, dtype=out.dtype) < float(empty_rand_prob)).to(dtype=out.dtype)
+                * is_empty
+                * (d_xy > float(d_in)).to(dtype=out.dtype)
+            )
+            # Perturb empty-hand far/transition observations so Tracker never relies on far-field box pose
+            jitter_pos = (torch.rand_like(out[..., 0:3]) * 2.0 - 1.0) * 0.12
+            jitter_ori = (torch.rand_like(out[..., 3:9]) * 2.0 - 1.0) * 0.20
+            jitter_9 = torch.cat([jitter_pos, jitter_ori], dim=-1)
+            out = out + rand_mask * jitter_9
+
+    return out
 # 4-substep (200Hz physics / 50Hz control) trapezoidal drift weight `(n + 1) / (2n) = 5/8 = 0.625`:
 # reduces 1-step position integration residual std by ~35% vs pure 1.0*v_next while keeping zero-delta == v_0*dt.
 SUBSTEP_DRIFT_W: float = 0.625
@@ -285,6 +339,7 @@ class SugarHOITask:
         action_snap_weight: float = 0.0,
         ankle_spring_weight: float = 0.0,
         hip_yaw_weight: float = 0.0,
+        turn_relax_hip_yaw: bool = False,
         deep_grasp_pad: bool = False,
     ) -> None:
         self.fk = fk
@@ -306,6 +361,7 @@ class SugarHOITask:
         self.action_snap_weight = float(action_snap_weight)
         self.ankle_spring_weight = float(ankle_spring_weight)
         self.hip_yaw_weight = float(hip_yaw_weight)
+        self.turn_relax_hip_yaw = bool(turn_relax_hip_yaw)
         self.deep_grasp_pad = bool(deep_grasp_pad)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
@@ -1457,7 +1513,14 @@ class SugarHOITask:
                 l_toein = (-dl_yaw).clamp_min(0.0)
                 r_toein = (+dr_yaw).clamp_min(0.0)
                 pen_hy = (dl_yaw ** 2 + dr_yaw ** 2) + 2.5 * (l_toein ** 2 + r_toein ** 2)
-                unscaled_reward = unscaled_reward - self.hip_yaw_weight * pen_hy
+                if self.turn_relax_hip_yaw:
+                    # Keep full anti-toe-in lock on straight walks (|w_z| <= 0.25 rad/s), smoothly relax to 25%
+                    # during sharp pivot turns (|w_z| >= 0.60 rad/s) so feet pivot freely without tripping!
+                    ref_wz = ref_target.body_ang_vel_w[:, 0, 2].abs()
+                    turn_relax = 1.0 - 0.75 * ((ref_wz - 0.25) / 0.35).clamp(0.0, 1.0)
+                    unscaled_reward = unscaled_reward - (self.hip_yaw_weight * turn_relax) * pen_hy
+                else:
+                    unscaled_reward = unscaled_reward - self.hip_yaw_weight * pen_hy
 
             # Fine-grained ankle clearance Z tracking (indices [3, 6] = left/right ankle_roll_link)
             err_fz = ((body_pos_rel_w[:, [3, 6], 2] - fk_next.tracked_pos_w[:, [3, 6], 2]) ** 2).sum(dim=-1)

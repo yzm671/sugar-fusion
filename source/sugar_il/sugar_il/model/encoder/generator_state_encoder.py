@@ -17,6 +17,7 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             use_target: bool,
             use_proprio: bool = False,
             use_goal_delta: bool = False,
+            use_target_ori: bool = True,
         ):
         super().__init__()
 
@@ -24,6 +25,7 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
         self.use_goal_delta = bool(use_goal_delta)
+        self.use_target_ori = bool(use_target_ori)
 
 
         # Create state_net to process robot arm and dexterous hand states
@@ -64,8 +66,9 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             )
         
         if self.use_target:
+            tgt_in_dim = 9 if self.use_target_ori else 3
             self.target_state_net = nn.Sequential(
-                nn.Linear(9, 256),
+                nn.Linear(tgt_in_dim, 256),
                 nn.LayerNorm(256),
                 nn.GELU(),
                 nn.Dropout(0.1),
@@ -164,12 +167,15 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
 
         tokens = [obj_embedding, robot_embedding]
         if self.use_target:
-            target_embedding = self.forward_target_state(
+            tgt_feat_in = (
                 torch.cat([
                     obs_dict['target_obj_pos_b'],  # B, T, 3
                     obs_dict['target_obj_ori_b'],  # B, T, 6
-                ],dim=-1)
-            )  # B, T, 9 -> B, T, 256
+                ], dim=-1)
+                if self.use_target_ori
+                else obs_dict['target_obj_pos_b']  # B, T, 3 (yaw-free position goal)
+            )
+            target_embedding = self.forward_target_state(tgt_feat_in)  # B, T, 256
             tokens.append(target_embedding)
             if self.use_goal_delta:
                 tokens.append(self.forward_goal_delta(obs_dict['goal_delta']))

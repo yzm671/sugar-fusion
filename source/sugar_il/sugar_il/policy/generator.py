@@ -26,6 +26,9 @@ class Generator(ModuleAttrMixin):
             use_proprio: bool = False,
             last_action_drop_prob: float = None,
             last_action_noise_std: float = 0.0,
+            obj_pos_noise_std: float = 0.0,
+            obj_ori_noise_std: float = 0.0,
+            target_pos_noise_std: float = 0.0,
             start_ckpt_path=None,
             # parameters passed to step
             **kwargs):
@@ -68,6 +71,9 @@ class Generator(ModuleAttrMixin):
         self.action_horizon = action_horizon
         self.use_proprio = bool(use_proprio)
         self.last_action_noise_std = float(last_action_noise_std)
+        self.obj_pos_noise_std = float(obj_pos_noise_std)
+        self.obj_ori_noise_std = float(obj_ori_noise_std)
+        self.target_pos_noise_std = float(target_pos_noise_std)
         self.start_ckpt_path = start_ckpt_path
         self.kwargs = kwargs
 
@@ -223,11 +229,23 @@ class Generator(ModuleAttrMixin):
     def compute_loss(self, batch, training=True):
         # normalize input
         assert 'valid_mask' not in batch
-        nobs = self.normalizer.normalize(batch['obs'])
-        nobs = self._append_goal_delta(batch['obs'], nobs)
-        if training and self.last_action_noise_std > 0.0 and 'last_action' in nobs:
+        raw_obs = batch['obs']
+        if training and (self.obj_pos_noise_std > 0.0 or self.target_pos_noise_std > 0.0):
+            raw_obs = dict(raw_obs)
+            if self.obj_pos_noise_std > 0.0 and 'obj_pos_b' in raw_obs:
+                raw_obs['obj_pos_b'] = raw_obs['obj_pos_b'] + torch.randn_like(raw_obs['obj_pos_b']) * self.obj_pos_noise_std
+            if self.target_pos_noise_std > 0.0 and 'target_obj_pos_b' in raw_obs:
+                raw_obs['target_obj_pos_b'] = (
+                    raw_obs['target_obj_pos_b'] + torch.randn_like(raw_obs['target_obj_pos_b']) * self.target_pos_noise_std
+                )
+        nobs = self.normalizer.normalize(raw_obs)
+        nobs = self._append_goal_delta(raw_obs, nobs)
+        if training and (self.last_action_noise_std > 0.0 or self.obj_ori_noise_std > 0.0):
             nobs = dict(nobs)
-            nobs['last_action'] = nobs['last_action'] + torch.randn_like(nobs['last_action']) * self.last_action_noise_std
+            if self.last_action_noise_std > 0.0 and 'last_action' in nobs:
+                nobs['last_action'] = nobs['last_action'] + torch.randn_like(nobs['last_action']) * self.last_action_noise_std
+            if self.obj_ori_noise_std > 0.0 and 'obj_ori_b' in nobs:
+                nobs['obj_ori_b'] = nobs['obj_ori_b'] + torch.randn_like(nobs['obj_ori_b']) * self.obj_ori_noise_std
         # nobs = batch['obs']
         nactions = self.normalizer['action'].normalize(batch['action'])
         trajectory = nactions

@@ -111,6 +111,10 @@ class SuperMimicTrainCfg:
     action_snap_weight: float = 0.0                  # Hard smooth barrier against >3.4 deg/20ms snaps & >35 rad/s^2 qdd spikes
     ankle_spring_weight: float = 0.0                 # Limits stance-ankle PD loaded-spring error (>0.18 rad) preventing toe-off snap
     hip_yaw_weight: float = 0.0                      # Anti-pigeon-toe (内八) hip_yaw tracking + unilateral toe-in penalty
+    turn_relax_hip_yaw: bool = False                 # Smoothly relax hip_yaw lock to 25% during high-|w_z| pivot turns
+    empty_obj_mask: bool = False                     # Soft-decouple Tracker obj_9 toward neutral anchor when empty-handed & far (>0.60-0.85m)
+    c2_canonicalize_obj: bool = False                # Exact 180-deg C2 symmetry fold on Tracker obj_ori_6d (preserves 0.30m grasp face)
+    empty_obj_rand_prob: float = 0.0                 # Training-only empty-hand far-field obj_9 jitter probability in Tracker BPTT
     deep_grasp_pad: bool = False                     # Align wrist->pad & palm->box offsets to v3.2 deep CoM grasp
     grav_bias_lim: float = 0.0                       # Optional episodic IMU tilt bias (0.0 = disabled by default in v2)
     cam_delay2_prob: float = 0.0                     # Optional 2-step camera pose delay (0.0 = disabled by default in v2)
@@ -367,6 +371,9 @@ def load_supermimic_policy(
     has_mask = any(k.endswith("residual_mask") for k in clean_sd)
     legs_res = bool(payload.get("legs_use_residual", not has_mask))
 
+    empty_obj_mask = bool(payload.get("empty_obj_mask", False))
+    c2_canonicalize_obj = bool(payload.get("c2_canonicalize_obj", False))
+
     if arch == "enc_dec":
         enc_dims = tuple(payload.get("enc_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256))))
         dec_dims = tuple(payload.get("dec_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256))))
@@ -380,6 +387,8 @@ def load_supermimic_policy(
             use_ref_residual=bool(payload.get("use_ref_residual", False)),
             joint_names=payload.get("joint_names"),
             legs_use_residual=legs_res,
+            empty_obj_mask=empty_obj_mask,
+            c2_canonicalize_obj=c2_canonicalize_obj,
         ).to(device)
     else:
         policy = SuperMimicPolicy(
@@ -389,6 +398,8 @@ def load_supermimic_policy(
             use_ref_residual=bool(payload.get("use_ref_residual", True)),
             joint_names=payload.get("joint_names"),
             legs_use_residual=legs_res,
+            empty_obj_mask=empty_obj_mask,
+            c2_canonicalize_obj=c2_canonicalize_obj,
         ).to(device)
 
     policy.load_state_dict(_compat_policy_state_dict(clean_sd, policy), strict=True)
@@ -465,6 +476,7 @@ class SuperMimicTrainer:
         self.task.action_snap_weight = float(self.cfg.action_snap_weight)
         self.task.ankle_spring_weight = float(self.cfg.ankle_spring_weight)
         self.task.hip_yaw_weight = float(self.cfg.hip_yaw_weight)
+        self.task.turn_relax_hip_yaw = bool(self.cfg.turn_relax_hip_yaw)
         self.task.set_deep_grasp_pad(bool(self.cfg.deep_grasp_pad))
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
@@ -505,6 +517,8 @@ class SuperMimicTrainer:
         # Build World Model on Actor GPU (`self.device`), and Policy + Critic on Learner GPU (`self.learner_device`)
         self._raw_world_model = JointWorldModel(hidden_dims=self.cfg.wm_hidden_dims).to(self.device)
         pol_arch = str(self.cfg.policy_arch).lower()
+        pol_empty_mask = bool(self.cfg.empty_obj_mask) and (self.stage == "tracker")
+        pol_c2_canon = bool(self.cfg.c2_canonicalize_obj) and (self.stage == "tracker")
         if pol_arch == "enc_dec":
             self._raw_policy: SuperMimicPolicy | EncDecSuperMimicPolicy = EncDecSuperMimicPolicy(
                 obs_dim=policy_obs_dim,
@@ -518,6 +532,8 @@ class SuperMimicTrainer:
                 joint_names=self.fk.env_joint_names,
                 legs_use_residual=self.cfg.legs_use_residual,
                 init_std=self.cfg.init_noise_std,
+                empty_obj_mask=pol_empty_mask,
+                c2_canonicalize_obj=pol_c2_canon,
             ).to(self.learner_device)
         elif pol_arch == "mlp":
             self._raw_policy = SuperMimicPolicy(
@@ -530,6 +546,8 @@ class SuperMimicTrainer:
                 joint_names=self.fk.env_joint_names,
                 legs_use_residual=self.cfg.legs_use_residual,
                 init_std=self.cfg.init_noise_std,
+                empty_obj_mask=pol_empty_mask,
+                c2_canonicalize_obj=pol_c2_canon,
             ).to(self.learner_device)
         else:
             raise ValueError(f"Unsupported policy_arch='{self.cfg.policy_arch}' (expected 'enc_dec' or 'mlp').")
@@ -1606,6 +1624,7 @@ class SuperMimicTrainer:
                     )
                     override_obj_9 = use_fk_fb * fk_obj_9 + (1.0 - use_fk_fb) * override_obj_9
 
+            empty_rand_p = float(self.cfg.empty_obj_rand_prob)
             if pre_z is not None and isinstance(self._raw_policy, EncDecSuperMimicPolicy):
                 state_474 = l_task.build_tracker_state_obs(
                     s_cur,
@@ -1615,7 +1634,13 @@ class SuperMimicTrainer:
                     obj_rotmat_w=R_obj_cur,
                     override_obj_9=override_obj_9,
                 )
-                a_mean, res_cur = self._raw_policy.forward_from_latent(pre_z, state_474, q_ref=ref_jpos)
+                a_mean, res_cur = self._raw_policy.forward_from_latent(
+                    pre_z,
+                    state_474,
+                    q_ref=ref_jpos,
+                    contact_cmd=ref_contact,
+                    train_empty_rand_prob=empty_rand_p,
+                )
             else:
                 cmd_36 = ref_cur.tracker_command_36()
                 obs_pol = l_task.build_tracker_obs(
@@ -1627,7 +1652,9 @@ class SuperMimicTrainer:
                     obj_rotmat_w=R_obj_cur,
                     override_obj_9=override_obj_9,
                 )
-                a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
+                a_mean, res_cur = self._raw_policy.forward_mean_and_residual(
+                    obs_pol, update_rms=False, train_empty_rand_prob=empty_rand_p
+                )
         else:
             obs_pol = l_task.build_privileged_obs(
                 s_cur, prev_a, ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
@@ -2061,7 +2088,9 @@ class SuperMimicTrainer:
                     obs_pol = l_task.build_tracker_obs(
                         s_cur, ref0.tracker_command_36(), hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_w0
                     )
-                    a_mean, _ = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
+                    a_mean, _ = self._raw_policy.forward_mean_and_residual(
+                        obs_pol, update_rms=False, train_empty_rand_prob=float(self.cfg.empty_obj_rand_prob)
+                    )
                     t_fut = l_tmref.get_future_window(m_ids, t_0)
                     with torch.no_grad():
                         obs_teacher = l_task.build_privileged_obs(
@@ -2856,6 +2885,8 @@ class SuperMimicTrainer:
             "hidden_dims": raw_pol.hidden_dims,
             "use_ref_residual": raw_pol.use_ref_residual,
             "legs_use_residual": raw_pol.legs_use_residual,
+            "empty_obj_mask": bool(getattr(raw_pol, "empty_obj_mask", False)),
+            "c2_canonicalize_obj": bool(getattr(raw_pol, "c2_canonicalize_obj", False)),
             "cfg": asdict(self.cfg),
             # Export smooth EMA weights in primary `policy_state_dict` so all eval/rollout/ONNX scripts get EMA automatically
             "policy_state_dict": _strip_compiled_prefix(export_pol.state_dict()),

@@ -47,6 +47,7 @@ from .hoi_task import (
     TRACKER_OBS_DIM,
     WM_STATE_FEAT_DIM,
     XI_DIM,
+    preprocess_tracker_obj_9,
 )
 from .urdf_kinematics import FKResult
 
@@ -324,6 +325,8 @@ class SuperMimicPolicy(nn.Module):
         min_std: float = 0.02,
         max_std: float = 1.0,
         action_limit: float = 8.0,
+        empty_obj_mask: bool = False,
+        c2_canonicalize_obj: bool = False,
     ) -> None:
         super().__init__()
         self.obs_dim = obs_dim
@@ -335,6 +338,8 @@ class SuperMimicPolicy(nn.Module):
         self.min_std = min_std
         self.max_std = max_std
         self.action_limit = action_limit
+        self.empty_obj_mask = bool(empty_obj_mask)
+        self.c2_canonicalize_obj = bool(c2_canonicalize_obj)
 
         self.obs_rms = RunningMeanStd(obs_dim)
         self.backbone = _build_mlp(obs_dim, hidden_dims, out_dim=action_dim, out_gain=0.01)
@@ -372,22 +377,37 @@ class SuperMimicPolicy(nn.Module):
     def std(self) -> Tensor:
         return self.log_std.exp().clamp(self.min_std, self.max_std)
 
+    def _preprocess_obs(self, obs_raw: Tensor, *, train_empty_rand_prob: float = 0.0) -> Tensor:
+        if obs_raw.shape[-1] != TRACKER_OBS_DIM:
+            return obs_raw
+        if not (self.empty_obj_mask or self.c2_canonicalize_obj or train_empty_rand_prob > 0.0):
+            return obs_raw
+        obj_9 = preprocess_tracker_obj_9(
+            obs_raw[..., 501:510],
+            obs_raw[..., 35:36],
+            c2_canonicalize_obj=self.c2_canonicalize_obj,
+            empty_obj_mask=self.empty_obj_mask,
+            empty_rand_prob=train_empty_rand_prob,
+        )
+        return torch.cat([obs_raw[..., :501], obj_9], dim=-1)
+
     @torch.no_grad()
     def update_obs_rms(self, obs_raw: Tensor) -> None:
-        self.obs_rms.update(obs_raw)
+        self.obs_rms.update(self._preprocess_obs(obs_raw))
 
     def forward_mean_and_residual(
-        self, obs_raw: Tensor, update_rms: bool = False
+        self, obs_raw: Tensor, update_rms: bool = False, train_empty_rand_prob: float = 0.0
     ) -> tuple[Tensor, Tensor]:
         """Return `(policy_mean_action, bounded_network_residual)`."""
+        obs_eff = self._preprocess_obs(obs_raw, train_empty_rand_prob=train_empty_rand_prob)
         if update_rms:
-            self.obs_rms.update(obs_raw)
-        obs_n = self.obs_rms(obs_raw)
+            self.obs_rms.update(obs_eff)
+        obs_n = self.obs_rms(obs_eff)
         # Smooth bound on residual to keep exploration and BPTT well-conditioned
         residual = self._core_fn(obs_n)
         if self.use_ref_residual:
             # In both PrivilegedCfg and TrackerCfg/Inference, obs_raw[:, 0:29] is current ref_joint_pos!
-            q_ref = obs_raw[..., 0 : self.action_dim]
+            q_ref = obs_eff[..., 0 : self.action_dim]
             ref_bias = (q_ref - self.default_joint_pos) / self.action_scale.clamp_min(1e-6)
             return ref_bias * self.residual_mask + residual, residual
         return residual, residual
@@ -442,6 +462,8 @@ class EncDecSuperMimicPolicy(nn.Module):
         init_std: float = 0.20,
         min_std: float = 0.02,
         max_std: float = 1.0,
+        empty_obj_mask: bool = False,
+        c2_canonicalize_obj: bool = False,
     ) -> None:
         super().__init__()
         self.obs_dim = int(obs_dim)
@@ -459,6 +481,8 @@ class EncDecSuperMimicPolicy(nn.Module):
         self.legs_use_residual = bool(legs_use_residual)
         self.min_std = float(min_std)
         self.max_std = float(max_std)
+        self.empty_obj_mask = bool(empty_obj_mask)
+        self.c2_canonicalize_obj = bool(c2_canonicalize_obj)
 
         self.goal_rms = RunningMeanStd(self.goal_dim)
         self.state_rms = RunningMeanStd(self.state_dim)
@@ -510,10 +534,45 @@ class EncDecSuperMimicPolicy(nn.Module):
     def std(self) -> Tensor:
         return self.log_std.exp().clamp(self.min_std, self.max_std)
 
+    def _preprocess_state_474(
+        self,
+        state_raw: Tensor,
+        contact_cmd: Tensor | None,
+        *,
+        train_empty_rand_prob: float = 0.0,
+    ) -> Tensor:
+        if state_raw.shape[-1] != (TRACKER_OBS_DIM - TRACKER_CMD_DIM) or contact_cmd is None:
+            return state_raw
+        if not (self.empty_obj_mask or self.c2_canonicalize_obj or train_empty_rand_prob > 0.0):
+            return state_raw
+        obj_9 = preprocess_tracker_obj_9(
+            state_raw[..., 465:474],
+            contact_cmd,
+            c2_canonicalize_obj=self.c2_canonicalize_obj,
+            empty_obj_mask=self.empty_obj_mask,
+            empty_rand_prob=train_empty_rand_prob,
+        )
+        return torch.cat([state_raw[..., :465], obj_9], dim=-1)
+
+    def _preprocess_obs(self, obs_raw: Tensor, *, train_empty_rand_prob: float = 0.0) -> Tensor:
+        if obs_raw.shape[-1] != TRACKER_OBS_DIM:
+            return obs_raw
+        if not (self.empty_obj_mask or self.c2_canonicalize_obj or train_empty_rand_prob > 0.0):
+            return obs_raw
+        obj_9 = preprocess_tracker_obj_9(
+            obs_raw[..., 501:510],
+            obs_raw[..., 35:36],
+            c2_canonicalize_obj=self.c2_canonicalize_obj,
+            empty_obj_mask=self.empty_obj_mask,
+            empty_rand_prob=train_empty_rand_prob,
+        )
+        return torch.cat([obs_raw[..., :501], obj_9], dim=-1)
+
     @torch.no_grad()
     def update_obs_rms(self, obs_raw: Tensor) -> None:
-        self.goal_rms.update(obs_raw[..., : self.goal_dim])
-        self.state_rms.update(obs_raw[..., self.goal_dim :])
+        obs_eff = self._preprocess_obs(obs_raw)
+        self.goal_rms.update(obs_eff[..., : self.goal_dim])
+        self.state_rms.update(obs_eff[..., self.goal_dim :])
 
     def encode_goal(self, goal_or_obs_raw: Tensor) -> Tensor:
         """Encode goal prefix `(..., goal_dim)` or full obs `(..., obs_dim)` into `32-D` tanh latent `z`."""
@@ -527,10 +586,18 @@ class EncDecSuperMimicPolicy(nn.Module):
             return torch.tanh(self.encoder(goal_n)).float()
 
     def forward_from_latent(
-        self, z: Tensor, state_raw: Tensor, q_ref: Tensor | None = None
+        self,
+        z: Tensor,
+        state_raw: Tensor,
+        q_ref: Tensor | None = None,
+        contact_cmd: Tensor | None = None,
+        train_empty_rand_prob: float = 0.0,
     ) -> tuple[Tensor, Tensor]:
         """Decode pre-encoded motion latent `z` + current `state_raw` without re-running `MotionEncoder`."""
-        state_n = self.state_rms(state_raw)
+        state_eff = self._preprocess_state_474(
+            state_raw, contact_cmd, train_empty_rand_prob=train_empty_rand_prob
+        )
+        state_n = self.state_rms(state_eff)
         raw_out = self._decode_normalized(z, state_n)
         if self.use_ref_residual and q_ref is not None:
             ref_bias = (q_ref - self.default_joint_pos) / self.action_scale.clamp_min(1e-6)
@@ -538,15 +605,17 @@ class EncDecSuperMimicPolicy(nn.Module):
         return raw_out, raw_out
 
     def forward_mean_and_residual(
-        self, obs_raw: Tensor, update_rms: bool = False
+        self, obs_raw: Tensor, update_rms: bool = False, train_empty_rand_prob: float = 0.0
     ) -> tuple[Tensor, Tensor]:
+        obs_eff = self._preprocess_obs(obs_raw, train_empty_rand_prob=train_empty_rand_prob)
         if update_rms:
-            self.update_obs_rms(obs_raw)
-        goal_n = self.goal_rms(obs_raw[..., : self.goal_dim])
-        state_n = self.state_rms(obs_raw[..., self.goal_dim :])
+            self.goal_rms.update(obs_eff[..., : self.goal_dim])
+            self.state_rms.update(obs_eff[..., self.goal_dim :])
+        goal_n = self.goal_rms(obs_eff[..., : self.goal_dim])
+        state_n = self.state_rms(obs_eff[..., self.goal_dim :])
         raw_out = self._core_fn(goal_n, state_n)
         if self.use_ref_residual:
-            q_ref = obs_raw[..., 0 : self.action_dim]
+            q_ref = obs_eff[..., 0 : self.action_dim]
             ref_bias = (q_ref - self.default_joint_pos) / self.action_scale.clamp_min(1e-6)
             return ref_bias * self.residual_mask + raw_out, raw_out
         return raw_out, raw_out

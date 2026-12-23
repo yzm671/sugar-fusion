@@ -22,6 +22,8 @@ use_last_action: True
 use_proprio: False
 use_goal_delta: False
 use_target: null
+use_target_ori: True
+c2_canonicalize_obj: False
 supports_stand_start: False
 terminal_upsample_steps: 0
 terminal_upsample_factor: 1
@@ -55,6 +57,7 @@ policy:
     use_target: ${use_target}
     use_proprio: ${use_proprio}
     use_goal_delta: ${use_goal_delta}
+    use_target_ori: ${use_target_ori}
 
 
   num_inference_steps: 16
@@ -65,6 +68,9 @@ policy:
   use_proprio: ${use_proprio}
   last_action_drop_prob: null
   last_action_noise_std: 0.0
+  obj_pos_noise_std: 0.0
+  obj_ori_noise_std: 0.0
+  target_pos_noise_std: 0.0
   start_ckpt_path: null
 
 

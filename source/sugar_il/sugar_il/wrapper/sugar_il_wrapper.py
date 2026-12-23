@@ -41,6 +41,8 @@ class GeneratorWrapper:
                 use_last_action: bool,
                 use_target: bool,
                 use_proprio: bool = False,
+                use_target_ori: bool = True,
+                c2_canonicalize_obj: bool = False,
                 device: str = "cuda"):
 
         self.policy = policy
@@ -53,6 +55,8 @@ class GeneratorWrapper:
         self.use_last_action = use_last_action
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
+        self.use_target_ori = bool(use_target_ori)
+        self.c2_canonicalize_obj = bool(c2_canonicalize_obj)
 
     
     @classmethod
@@ -83,6 +87,8 @@ class GeneratorWrapper:
         policy_cfg = cfg.policy
         use_proprio = bool(cfg.get("use_proprio", policy_cfg.get("use_proprio", False)))
         use_goal_delta = bool(cfg.get("use_goal_delta", policy_cfg.obs_encoder.get("use_goal_delta", False)))
+        use_target_ori = bool(cfg.get("use_target_ori", policy_cfg.obs_encoder.get("use_target_ori", True)))
+        c2_canonicalize_obj = bool(cfg.get("c2_canonicalize_obj", False))
         last_action_drop_prob = policy_cfg.get("last_action_drop_prob", None)
         
         # Build shape_meta (需要包含obs和action)
@@ -103,6 +109,7 @@ class GeneratorWrapper:
             use_target=use_target,
             use_proprio=use_proprio,
             use_goal_delta=use_goal_delta,
+            use_target_ori=use_target_ori,
         )
         
         # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)
@@ -156,12 +163,17 @@ class GeneratorWrapper:
         print(f"  n_obs_steps: {cfg.n_obs_steps}")
         print(f"  n_action_steps: {cfg.n_action_steps}")
         print(f"  horizon: {cfg.n_obs_steps + cfg.n_action_steps - 1}")
-        print(f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | ema: {use_ema_ckpt}")
+        print(
+            f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | "
+            f"use_target_ori: {use_target_ori} | c2_obj: {c2_canonicalize_obj} | ema: {use_ema_ckpt}"
+        )
         
         return cls(policy, cfg, 
                    use_last_action=use_last_action,
                    use_target=use_target,
                    use_proprio=use_proprio,
+                   use_target_ori=use_target_ori,
+                   c2_canonicalize_obj=c2_canonicalize_obj,
                    device = device)
     
     @staticmethod
@@ -257,6 +269,9 @@ class GeneratorWrapper:
         """
         # Convert quaternions to 6D rotation: (num_envs, n_obs_steps, 4) -> (num_envs, n_obs_steps, 6)
         obj_ori_6d = self.quat_to_6d_rotation_col(obs.obj_ori_b)
+        if self.c2_canonicalize_obj:
+            c2_sign = torch.where(obj_ori_6d[..., 0:1] < 0.0, -1.0, 1.0)
+            obj_ori_6d = obj_ori_6d * c2_sign
         target_obj_ori_6d = self.quat_to_6d_rotation_col(obs.target_obj_ori_b)
         # Already have time dimension: (num_envs, n_obs_steps, dim)
 

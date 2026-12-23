@@ -1366,7 +1366,12 @@ class MuJoCoSim2SimRunner:
 
         # 1. Assemble 510-D `TrackerCfg` observation vector
         tracker_obj_pos_b = st_obs["obj_pos_b"]
-        if self.guard_tracker_empty_obj_pos and float(self.current_cmd_36[0, 35].item()) < 0.2:
+        native_empty_mask = bool(getattr(self.tracker.policy, "empty_obj_mask", False))
+        if (
+            self.guard_tracker_empty_obj_pos
+            and (not native_empty_mask)
+            and float(self.current_cmd_36[0, 35].item()) < 0.2
+        ):
             # While empty-handed (`contact=0`), keep Tracker's `obj_pos_b` inside its in-distribution
             # approach cone so side/behind boxes (`|y| > 0.35m` or `x < 0.25m`, >5 sigma in `state_rms`)
             # cannot destabilize low-level balance while Generator steers the turn-in-place.

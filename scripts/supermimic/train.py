@@ -272,6 +272,30 @@ parser.add_argument(
     help="Anti-pigeon-toe hip_yaw tracking + 2.5x unilateral toe-in penalty in BPTT (e.g. 10.0).",
 )
 parser.add_argument(
+    "--turn_relax_hip_yaw",
+    action="store_true",
+    default=False,
+    help="Smoothly relax hip_yaw penalty to 25%% during high-|w_z| pivot turns (>=0.60 rad/s) while keeping full straight-walk lock.",
+)
+parser.add_argument(
+    "--empty_obj_mask",
+    action="store_true",
+    default=False,
+    help="Stage 3 Tracker: smoothly decouple obj_pos_b/obj_ori_6d toward neutral anchor when empty-handed & far (0.60-0.85m).",
+)
+parser.add_argument(
+    "--c2_canonicalize_obj",
+    action="store_true",
+    default=False,
+    help="Stage 3 Tracker: apply exact 180-deg C2 box symmetry fold on obj_ori_6d (preserves calibrated 0.30m clamping width).",
+)
+parser.add_argument(
+    "--empty_obj_rand_prob",
+    type=float,
+    default=0.0,
+    help="Stage 3 Tracker BPTT: probability of randomizing empty-hand far/transition obj_9 to break far-field box reliance (e.g. 0.30).",
+)
+parser.add_argument(
     "--push_scale",
     type=float,
     default=1.0,
@@ -584,6 +608,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         action_snap_weight=args_cli.action_snap_weight,
         ankle_spring_weight=args_cli.ankle_spring_weight,
         hip_yaw_weight=args_cli.hip_yaw_weight,
+        turn_relax_hip_yaw=bool(args_cli.turn_relax_hip_yaw),
+        empty_obj_mask=bool(args_cli.empty_obj_mask),
+        c2_canonicalize_obj=bool(args_cli.c2_canonicalize_obj),
+        empty_obj_rand_prob=max(0.0, min(1.0, float(args_cli.empty_obj_rand_prob))),
         deep_grasp_pad=bool(args_cli.deep_grasp_pad),
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,

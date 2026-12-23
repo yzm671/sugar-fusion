@@ -198,6 +198,12 @@ def check_terminal_physics_gate(data: Any) -> tuple[bool, str]:
     return check_terminal_robot_upright(data)
 
 
+def _canonicalize_rot6d_c2_np(ori_6d: np.ndarray) -> np.ndarray:
+    """Fold 6D rotation `[R00, R01, R10, R11, R20, R21]` by exact C2 `R_z(pi)` whenever `R00 < 0`."""
+    sign = np.where(ori_6d[..., 0:1] < 0.0, -1.0, 1.0).astype(ori_6d.dtype)
+    return ori_6d * sign
+
+
 def process_data_to_dict(
     npz_path: str,
     hindsight_relabel: bool = False,
@@ -206,6 +212,7 @@ def process_data_to_dict(
     q_stand_bfs: np.ndarray | None = None,
     fk_stand: FastTreeKinematics | None = None,
     upright_filter: bool = True,
+    c2_canonicalize: bool = False,
 ) -> tuple[dict[str, np.ndarray] | None, bool, bool, str]:
     """Convert one 50 Hz rollout `.npz` to 10 Hz `sugar_il` episode dict."""
     with np.load(npz_path, allow_pickle=True) as data:
@@ -269,9 +276,13 @@ def process_data_to_dict(
             goal_p_w_single = anc_p0 + quat_apply_np(anc_q0, np.asarray(data["target_obj_pos_b"][0:1], dtype=np.float64))
             goal_q_w_single = quat_mul_np(anc_q0, np.asarray(data["target_obj_quat_b"][0:1], dtype=np.float64))
 
+        obj_ori_b_10 = matrix_from_quat_np(data["obj_quat_b"])[idx_10, :, :2].reshape(-1, 6).astype(np.float32)
+        if c2_canonicalize:
+            obj_ori_b_10 = _canonicalize_rot6d_c2_np(obj_ori_b_10)
+
         episode_data: dict[str, np.ndarray] = {
             "obj_pos_b": data["obj_pos_b"][idx_10].astype(np.float32),
-            "obj_ori_b": matrix_from_quat_np(data["obj_quat_b"])[idx_10, :, :2].reshape(-1, 6).astype(np.float32),
+            "obj_ori_b": obj_ori_b_10,
             "joint_pos": data["joint_pos"][idx_10].astype(np.float32),
             "project_gravity": data["project_gravity"][idx_10].astype(np.float32),
             "target_obj_pos_b": target_pos_b,
@@ -343,7 +354,10 @@ def process_data_to_dict(
                     oq0 = np.broadcast_to(np.asarray(data["obj_quat_w"][0:1], dtype=np.float64), (3, 4))
                     ob_p, ob_q = subtract_frame_transforms_np(anc_p_pre, anc_q_pre, op0, oq0)
                     pre_kin["obj_pos_b"] = ob_p.astype(np.float32)
-                    pre_kin["obj_ori_b"] = matrix_from_quat_np(ob_q)[:, :, :2].reshape(3, 6).astype(np.float32)
+                    pre_obj_ori = matrix_from_quat_np(ob_q)[:, :, :2].reshape(3, 6).astype(np.float32)
+                    if c2_canonicalize:
+                        pre_obj_ori = _canonicalize_rot6d_c2_np(pre_obj_ori)
+                    pre_kin["obj_ori_b"] = pre_obj_ori
                     if goal_p_w_single is not None and goal_q_w_single is not None:
                         gp3 = np.broadcast_to(goal_p_w_single, (3, 3))
                         gq3 = np.broadcast_to(goal_q_w_single, (3, 4))
@@ -542,6 +556,11 @@ def main() -> None:
         action="store_true",
         help="Disable default terminal upright stand-up filtering when `--hindsight_relabel` is not set.",
     )
+    parser.add_argument(
+        "--c2_canonicalize",
+        action="store_true",
+        help="Apply exact 180-deg C2 box symmetry fold on `obj_ori_b` (maps `R00 < 0` to nearest 0.30m grasp face).",
+    )
     args = parser.parse_args()
 
     npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
@@ -600,6 +619,7 @@ def main() -> None:
             q_stand_bfs=q_stand_bfs,
             fk_stand=fk_stand,
             upright_filter=not args.no_upright_filter,
+            c2_canonicalize=args.c2_canonicalize,
         )
         if e_data is None:
             rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
