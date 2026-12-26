@@ -634,6 +634,8 @@ def main() -> None:
     max_obj_z = 0.0
     clutter_contacts = 0
     max_lowstate_dt_ms = 0.0
+    rx_watchdog_latched = False
+    rx_rejected_stale_kp_cmds = 0
     t_wall0 = time.perf_counter()
     last_ls_pub_t = t_wall0
     next_tick = t_wall0
@@ -672,13 +674,24 @@ def main() -> None:
             now_m = time.monotonic()
             if rx_cmd is not None:
                 got_any_cmd = True
-                last_cmd_rx_t = now_m
-                cmd_queue.append(rx_cmd)
-                if hoist_active and float(np.max(rx_cmd[1])) > 10.0 and float(np.max(np.abs(rx_cmd[0] - default_q_sdk))) > 0.025:
-                    hoist_active = False
-                    print("[VirtualG1] Virtual gantry hoist RELEASED at t=%.2fs -> free-standing 500Hz physics!" % sim_t, flush=True)
+                if rx_watchdog_latched and float(np.max(rx_cmd[1])) > 0.0:
+                    # Defense-in-depth receiver interlock: after `>150 ms` comm dropout, refuse stale `kp > 0` packets!
+                    rx_rejected_stale_kp_cmds += 1
+                    cmd_queue.append((mj_data.qpos[sdk_qpos_adrs].copy(), np.zeros(29), damp_kd_sdk.copy()))
+                else:
+                    last_cmd_rx_t = now_m
+                    cmd_queue.append(rx_cmd)
+                    if hoist_active and float(np.max(rx_cmd[1])) > 10.0 and float(np.max(np.abs(rx_cmd[0] - default_q_sdk))) > 0.025:
+                        hoist_active = False
+                        print("[VirtualG1] Virtual gantry hoist RELEASED at t=%.2fs -> free-standing 500Hz physics!" % sim_t, flush=True)
             elif got_any_cmd and (now_m - last_cmd_rx_t) > 0.150:
-                cmd_queue.append((mj_data.qpos[sdk_qpos_adrs].copy(), np.zeros(29), damp_kd_sdk.copy()))
+                if (not hoist_active) and (not rx_watchdog_latched):
+                    rx_watchdog_latched = True
+                    damp_tuple = (mj_data.qpos[sdk_qpos_adrs].copy(), np.zeros(29), damp_kd_sdk.copy())
+                    for _ in range(len(cmd_queue)):
+                        cmd_queue.append(damp_tuple)
+                else:
+                    cmd_queue.append((mj_data.qpos[sdk_qpos_adrs].copy(), np.zeros(29), damp_kd_sdk.copy()))
             else:
                 cmd_queue.append(cmd_queue[-1])
 
@@ -771,6 +784,8 @@ def main() -> None:
             "cam_frames_published": int(cam_n),
             "cam_last_render_ms": round(float(cam_ms), 2),
             "max_lowstate_dt_ms": round(float(max_lowstate_dt_ms), 2),
+            "rx_watchdog_latched": bool(rx_watchdog_latched),
+            "rx_rejected_stale_kp_cmds": int(rx_rejected_stale_kp_cmds),
         }
         print("[VirtualG1] Summary:", json.dumps(summary), flush=True)
         if args.summary_json:

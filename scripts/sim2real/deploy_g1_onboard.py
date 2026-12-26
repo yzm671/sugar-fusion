@@ -21,6 +21,7 @@ import argparse
 from dataclasses import dataclass, field
 import json
 import math
+import multiprocessing as mp
 import os
 from pathlib import Path
 import select
@@ -29,6 +30,7 @@ import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -219,10 +221,146 @@ class ShmGemini335Reader:
         return
 
 
+def _shm_vision_worker_proc(
+    shm_path: str,
+    box_dims_xyz: Tuple[float, float, float],
+    calib_rpy_deg: Tuple[float, float, float],
+    use_rgb_prior: bool,
+    ground_max_tilt_deg: float,
+    ground_max_height_err_m: float,
+    extract_obstacles: bool,
+    min_worker_interval_s: float,
+    conn: Any,
+) -> None:
+    """Isolated child process for SHM Gemini 335 perception & async `c` calibration (ZERO Python GIL impact on 50 Hz loop!)."""
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    reader = ShmGemini335Reader(shm_path)
+    adapter = GeminiLiveVisionAdapter(
+        box_dims_xyz=box_dims_xyz,
+        calib_rpy_deg=calib_rpy_deg,
+        use_rgb_prior=use_rgb_prior,
+        ground_max_tilt_deg=ground_max_tilt_deg,
+        ground_max_height_err_m=ground_max_height_err_m,
+        reader=reader,
+        extract_obstacles=extract_obstacles,
+        min_worker_interval_s=min_worker_interval_s,
+    )
+    latest_state: Optional[Tuple[Any, ...]] = None
+    last_work_t = 0.0
+    try:
+        conn.send(("ready",))
+    except Exception:
+        return
+    try:
+        while True:
+            do_calib_kin: Optional[Any] = None
+            got_stop = False
+            # Block briefly if idle, otherwise non-blocking drain keeping only the freshest state
+            wait_t = 0.015 if (latest_state is None or latest_state[0] == "idle") else 0.002
+            if conn.poll(wait_t):
+                while True:
+                    try:
+                        msg = conn.recv()
+                    except EOFError:
+                        got_stop = True
+                        break
+                    tag = msg[0]
+                    if tag == "stop":
+                        got_stop = True
+                        break
+                    elif tag == "calib":
+                        do_calib_kin = SimpleNamespace(
+                            R_g_torso=msg[1],
+                            z_floor_in_g_torso=float(msg[2]),
+                            arm_sphere_centers_torso=msg[3],
+                        )
+                    elif tag == "state":
+                        latest_state = msg[1:]
+                    if not conn.poll(0.0):
+                        break
+            if got_stop:
+                break
+
+            if do_calib_kin is not None:
+                tv0 = time.perf_counter()
+                try:
+                    cal_tuple = adapter.calibrate_ground(do_calib_kin)
+                    cal_res = (
+                        bool(cal_tuple[0]),
+                        float(cal_tuple[1]),
+                        float(cal_tuple[2]),
+                        tuple(float(v) for v in cal_tuple[3]),
+                        int(adapter.last_calib_num_inliers),
+                    )
+                except Exception:
+                    cal_res = (False, 999.0, 9.99, adapter.calib_rpy_deg, 0)
+                vms = (time.perf_counter() - tv0) * 1000.0
+                last_work_t = time.perf_counter()
+                try:
+                    conn.send(("calib_res", cal_res, vms))
+                except Exception:
+                    break
+                continue
+
+            if latest_state is None:
+                continue
+            mode, R_gt, z_fl, arm_sp, t_cap, reaq, reaq_blk, h_pos, h_quat = latest_state
+            if mode == "idle":
+                continue
+            if min_worker_interval_s > 0.0 and last_work_t > 0.0:
+                since = time.perf_counter() - last_work_t
+                if since < min_worker_interval_s:
+                    time.sleep(min(0.01, min_worker_interval_s - since))
+                    continue
+
+            frame, is_new = adapter._pull_latest_frame()
+            if frame is None or not is_new:
+                continue
+            kin_lite = SimpleNamespace(
+                R_g_torso=R_gt,
+                z_floor_in_g_torso=float(z_fl),
+                arm_sphere_centers_torso=arm_sp,
+            )
+            tv0 = time.perf_counter()
+            det_out: Optional[BoxDetectionResult] = None
+            gchk_out: Optional[Tuple[bool, float, float]] = None
+            creaq_out = False
+            try:
+                if mode == "ground":
+                    gchk_out = adapter.check_ground(kin_lite, frame=frame)
+                else:
+                    det_out, _ = adapter.poll_detection(
+                        kin_lite,
+                        reacquire_requested=bool(reaq),
+                        reacquire_blocked=bool(reaq_blk),
+                        frame=frame,
+                        hint_pos_b=h_pos,
+                        hint_quat_b=h_quat,
+                    )
+                    creaq_out = bool(adapter.consumed_reacquire)
+            except Exception:
+                continue
+            vms = (time.perf_counter() - tv0) * 1000.0
+            last_work_t = time.perf_counter()
+            try:
+                conn.send(("vis_res", det_out, t_cap, gchk_out, creaq_out, vms))
+            except Exception:
+                break
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class GeminiLiveVisionAdapter:
     """Bridges live Orbbec/SHM Gemini 335 D2C frames into `DepthBoxEstimator` + online `GROUND_VERIFY` calibration.
 
     Supports both real hardware streams (`orbbec` / `shm`) and direct synthetic frame injection in unit tests.
+    When `reader` is a `ShmGemini335Reader`, `start_async()` isolates perception into a `multiprocessing` child
+    process so heavy NumPy/SciPy depth clustering causes ZERO Python GIL contention with the 50 Hz control loop!
     """
 
     def __init__(
@@ -236,16 +374,25 @@ class GeminiLiveVisionAdapter:
         reader: Any = None,
         extract_obstacles: bool = True,
         min_worker_interval_s: float = 0.032,
+        use_process_for_shm: bool = True,
     ) -> None:
+        self.box_dims_xyz: Tuple[float, float, float] = (
+            float(box_dims_xyz[0]),
+            float(box_dims_xyz[1]),
+            float(box_dims_xyz[2]),
+        )
         self.calib_rpy_deg: Tuple[float, float, float] = (
             float(calib_rpy_deg[0]),
             float(calib_rpy_deg[1]),
             float(calib_rpy_deg[2]),
         )
+        self.use_rgb_prior = bool(use_rgb_prior)
+        self.extract_obstacles = bool(extract_obstacles)
         self.ground_max_tilt_deg = float(ground_max_tilt_deg)
         self.ground_max_height_err_m = float(ground_max_height_err_m)
         self.reader = reader
         self.min_worker_interval_s = max(0.0, float(min_worker_interval_s))
+        self.use_process_for_shm = bool(use_process_for_shm)
         self.estimator = DepthBoxEstimator(
             box_dims_xyz=box_dims_xyz,
             T_torso_from_opt=compose_calibrated_gemini_extrinsic(self.calib_rpy_deg),
@@ -259,11 +406,15 @@ class GeminiLiveVisionAdapter:
         self.consumed_reacquire: bool = False
         self.last_calib_num_inliers: int = 0
 
-        # Dedicated background vision worker (`5.2`: decouples `DepthBoxEstimator` from 50Hz real-time loop!)
+        # Dedicated background vision worker (`multiprocessing` for SHM -> zero GIL; thread fallback for Orbbec/tests)
         self._async_lock = threading.Lock()
         self._async_evt = threading.Event()
         self._async_running: bool = False
         self._async_thread: Optional[threading.Thread] = None
+        self._proc: Any = None
+        self._proc_conn: Any = None
+        self._proc_last_send_t: float = 0.0
+        self._proc_last_mode: str = ""
         self._req_kin: Optional[OnboardKinematicsState] = None
         self._req_T_W_torso: Optional[np.ndarray] = None
         self._req_mode: str = "idle"
@@ -396,12 +547,67 @@ class GeminiLiveVisionAdapter:
         return det, True
 
     def start_async(self) -> None:
-        """Start background vision worker thread so `DepthBoxEstimator` never blocks the 50 Hz control loop."""
+        """Start background vision worker (isolated child process for SHM -> ZERO Python GIL impact on 50 Hz loop!)."""
         if self._async_running or self.reader is None:
             return
         self._async_running = True
+        if self.use_process_for_shm and isinstance(self.reader, ShmGemini335Reader):
+            ctx = mp.get_context("spawn")
+            p_conn, c_conn = ctx.Pipe(duplex=True)
+            self._proc_conn = p_conn
+            self._proc = ctx.Process(
+                target=_shm_vision_worker_proc,
+                args=(
+                    str(self.reader.shm_path),
+                    self.box_dims_xyz,
+                    self.calib_rpy_deg,
+                    self.use_rgb_prior,
+                    self.ground_max_tilt_deg,
+                    self.ground_max_height_err_m,
+                    self.extract_obstacles,
+                    self.min_worker_interval_s,
+                    c_conn,
+                ),
+                name="gemini_vision_proc",
+                daemon=True,
+            )
+            self._proc.start()
+            c_conn.close()
+            # Wait for child process Python/NumPy boot BEFORE 100 Hz TX watchdog starts (zero cold-start stall!)
+            try:
+                if self._proc_conn.poll(5.0):
+                    _ = self._proc_conn.recv()
+            except Exception:
+                pass
+            return
         self._async_thread = threading.Thread(target=self._async_worker_loop, name="gemini_vision_worker", daemon=True)
         self._async_thread.start()
+
+    def _drain_proc_results(self) -> None:
+        if self._proc_conn is None:
+            return
+        try:
+            while self._proc_conn.poll(0.0):
+                msg = self._proc_conn.recv()
+                tag = msg[0]
+                if tag == "calib_res":
+                    cal_res = msg[1]
+                    vms = float(msg[2])
+                    if cal_res[0]:
+                        self.calib_rpy_deg = cal_res[3]
+                        self.last_calib_num_inliers = int(cal_res[4])
+                        self.estimator.T_torso_opt = compose_calibrated_gemini_extrinsic(self.calib_rpy_deg)
+                    self._res_calib = cal_res
+                    self._res_vision_ms = vms
+                elif tag == "vis_res":
+                    self._res_det = msg[1]
+                    self._res_T_W_torso = msg[2]
+                    self._res_ground = msg[3]
+                    self._res_consumed_reacquire = bool(msg[4])
+                    self._res_vision_ms = float(msg[5])
+                    self._res_seq += 1
+        except Exception:
+            pass
 
     def submit_async_state(
         self,
@@ -414,7 +620,32 @@ class GeminiLiveVisionAdapter:
         hint_pos_b: Optional[np.ndarray] = None,
         hint_quat_b: Optional[np.ndarray] = None,
     ) -> None:
-        """Non-blocking (<0.01ms) deposit of latest kinematics + capture-time `T_W_torso` for background vision worker."""
+        """Non-blocking (<0.03ms) deposit of latest kinematics + capture-time `T_W_torso` for background vision worker."""
+        if self._proc_conn is not None:
+            self._req_kin = kin
+            now = time.perf_counter()
+            mode_s = str(mode)
+            if mode_s != self._proc_last_mode or (mode_s != "idle" and (now - self._proc_last_send_t) >= 0.035):
+                self._proc_last_mode = mode_s
+                self._proc_last_send_t = now
+                try:
+                    self._proc_conn.send(
+                        (
+                            "state",
+                            mode_s,
+                            kin.R_g_torso,
+                            float(kin.z_floor_in_g_torso),
+                            kin.arm_sphere_centers_torso,
+                            None if T_W_torso is None else np.asarray(T_W_torso, dtype=np.float64),
+                            bool(reacquire_requested),
+                            bool(reacquire_blocked),
+                            None if hint_pos_b is None else np.asarray(hint_pos_b, dtype=np.float64),
+                            None if hint_quat_b is None else np.asarray(hint_quat_b, dtype=np.float64),
+                        )
+                    )
+                except Exception:
+                    pass
+            return
         with self._async_lock:
             self._req_kin = kin
             self._req_T_W_torso = None if T_W_torso is None else np.asarray(T_W_torso, dtype=np.float64).copy()
@@ -428,7 +659,20 @@ class GeminiLiveVisionAdapter:
     def pop_async_result(
         self,
     ) -> Tuple[Optional[BoxDetectionResult], bool, Optional[Tuple[bool, float, float]], bool, float, Optional[np.ndarray]]:
-        """Non-blocking (<0.01ms) retrieval of latest completed background vision/ground result + capture-time `T_W_torso`."""
+        """Non-blocking (<0.02ms) retrieval of latest completed background vision/ground result + capture-time `T_W_torso`."""
+        if self._proc_conn is not None:
+            self._drain_proc_results()
+            if self._res_seq == self._consumed_res_seq:
+                return None, False, None, False, 0.0, None
+            self._consumed_res_seq = self._res_seq
+            det = self._res_det
+            t_cap = None if self._res_T_W_torso is None else self._res_T_W_torso.copy()
+            gchk = self._res_ground
+            creaq = self._res_consumed_reacquire
+            vms = self._res_vision_ms
+            self._res_consumed_reacquire = False
+            self._res_ground = None
+            return det, (det is not None), gchk, creaq, vms, t_cap
         with self._async_lock:
             if self._res_seq == self._consumed_res_seq:
                 return None, False, None, False, 0.0, None
@@ -444,12 +688,27 @@ class GeminiLiveVisionAdapter:
 
     def request_async_calibration(self) -> None:
         """Schedule press-`c` RANSAC calibration on background vision worker (0 ms impact on 50 Hz control loop!)."""
+        if self._proc_conn is not None:
+            kin = self._req_kin
+            if kin is not None:
+                try:
+                    self._proc_conn.send(
+                        ("calib", kin.R_g_torso, float(kin.z_floor_in_g_torso), kin.arm_sphere_centers_torso)
+                    )
+                except Exception:
+                    pass
+            return
         with self._async_lock:
             self._req_calibrate = True
         self._async_evt.set()
 
     def pop_async_calib_result(self) -> Optional[Tuple[bool, float, float, Tuple[float, float, float], int]]:
         """Non-blocking retrieval of completed background `c`-key calibration result (or `None`)."""
+        if self._proc_conn is not None:
+            self._drain_proc_results()
+            res = self._res_calib
+            self._res_calib = None
+            return res
         with self._async_lock:
             res = self._res_calib
             self._res_calib = None
@@ -529,6 +788,22 @@ class GeminiLiveVisionAdapter:
     def close(self) -> None:
         self._async_running = False
         self._async_evt.set()
+        if self._proc_conn is not None:
+            try:
+                self._proc_conn.send(("stop",))
+            except Exception:
+                pass
+            try:
+                self._proc_conn.close()
+            except Exception:
+                pass
+            self._proc_conn = None
+        if self._proc is not None:
+            self._proc.join(timeout=1.5)
+            if self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=0.5)
+            self._proc = None
         if self._async_thread is not None:
             self._async_thread.join(timeout=0.5)
             self._async_thread = None
@@ -707,6 +982,7 @@ class UnitreeG1LowLevelBridge:
 
         self._lock = threading.Lock()
         self._tx_io_lock = threading.Lock()
+        self._zero_kp_sdk = np.zeros(29, dtype=np.float64)
         self._cmd_q = np.zeros(29, dtype=np.float64)
         self._cmd_kp = np.zeros(29, dtype=np.float64)
         self._cmd_kd = self.damping_kd_sdk.copy()
@@ -881,9 +1157,35 @@ class UnitreeG1LowLevelBridge:
             q_out = self._cmd_q.copy()
             kp_out = self._cmd_kp.copy()
             kd_out = self._cmd_kd.copy()
-        self._publish_once(q_out, kp_out, kd_out)
+        self._publish_once(q_out, kp_out, kd_out, is_damping=True)
 
-    def _publish_once(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> None:
+    def _build_dds_lowcmd(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> Any:
+        cmd = self._lowcmd_default_fn()
+        cmd.mode_pr = self.expected_mode_pr
+        cmd.mode_machine = self.expected_mode_machine
+        for i in range(29):
+            cmd.motor_cmd[i].mode = 1
+            cmd.motor_cmd[i].q = float(q[i])
+            cmd.motor_cmd[i].dq = 0.0
+            cmd.motor_cmd[i].tau = 0.0
+            cmd.motor_cmd[i].kp = float(kp[i])
+            cmd.motor_cmd[i].kd = float(kd[i])
+        cmd.crc = self._crc.Crc(cmd)
+        return cmd
+
+    def _is_stale_or_latched_now(self) -> Tuple[bool, np.ndarray]:
+        """Re-check command freshness & latch state immediately before wire Write (blocks mid-CRC SIGSTOP leaks!)."""
+        now = time.perf_counter()
+        with self._lock:
+            age = now - self._cmd_update_t
+            if self._watchdog_latched or age > self.watchdog_timeout_s:
+                if age > self.watchdog_timeout_s:
+                    self.watchdog_trips += 1
+                self._watchdog_latched = True
+                return True, self._last_snapshot.q_sdk.copy()
+            return False, self._cmd_q
+
+    def _publish_once(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray, *, is_damping: bool = False) -> None:
         with self._tx_io_lock:
             if self.transport == "udp":
                 if self._udp_tx_sock is None:
@@ -898,6 +1200,17 @@ class UnitreeG1LowLevelBridge:
                         *(float(v) for v in kp),
                         *(float(v) for v in kd),
                     )
+                    if not is_damping:
+                        stale, q_damp = self._is_stale_or_latched_now()
+                        if stale:
+                            pkt = struct.pack(
+                                UDP_LOWCMD_FMT,
+                                b"GCMD",
+                                self._udp_tx_seq,
+                                *(float(v) for v in q_damp),
+                                *(0.0 for _ in range(29)),
+                                *(float(v) for v in self.damping_kd_sdk),
+                            )
                     self._udp_tx_sock.sendto(pkt, (self.udp_host, self.udp_lowcmd_port))
                 except Exception:
                     self.write_failures += 1
@@ -906,17 +1219,13 @@ class UnitreeG1LowLevelBridge:
             if self._lowcmd_pub is None:
                 return
             try:
-                cmd = self._lowcmd_default_fn()
-                cmd.mode_pr = self.expected_mode_pr
-                cmd.mode_machine = self.expected_mode_machine
-                for i in range(29):
-                    cmd.motor_cmd[i].mode = 1
-                    cmd.motor_cmd[i].q = float(q[i])
-                    cmd.motor_cmd[i].dq = 0.0
-                    cmd.motor_cmd[i].tau = 0.0
-                    cmd.motor_cmd[i].kp = float(kp[i])
-                    cmd.motor_cmd[i].kd = float(kd[i])
-                cmd.crc = self._crc.Crc(cmd)
+                cmd = self._build_dds_lowcmd(q, kp, kd)
+                if not is_damping:
+                    # Final freshness & latch gate AFTER 29-joint fill + CRC and IMMEDIATELY BEFORE `Write(cmd)`!
+                    # Eliminates the Round 3 mid-CRC `SIGSTOP/SIGCONT` 1-packet `kp>0` leak!
+                    stale, q_damp = self._is_stale_or_latched_now()
+                    if stale:
+                        cmd = self._build_dds_lowcmd(q_damp, self._zero_kp_sdk, self.damping_kd_sdk)
                 self._lowcmd_pub.Write(cmd)
             except Exception:
                 self.write_failures += 1
@@ -945,6 +1254,7 @@ class UnitreeG1LowLevelBridge:
         next_t = time.perf_counter()
         while self._tx_running:
             now = time.perf_counter()
+            is_damp_pkt = False
             with self._lock:
                 age = now - self._cmd_update_t
                 if self._watchdog_latched or age > self.watchdog_timeout_s:
@@ -952,14 +1262,16 @@ class UnitreeG1LowLevelBridge:
                     if age > self.watchdog_timeout_s:
                         self.watchdog_trips += 1
                     self._watchdog_latched = True
+                    is_damp_pkt = True
                     q_out = self._last_snapshot.q_sdk.copy()
-                    kp_out = np.zeros(29, dtype=np.float64)
+                    kp_out = self._zero_kp_sdk
                     kd_out = self.damping_kd_sdk.copy()
                 else:
                     q_out = self._cmd_q.copy()
                     kp_out = self._cmd_kp.copy()
                     kd_out = self._cmd_kd.copy()
-            self._publish_once(q_out, kp_out, kd_out)
+                    is_damp_pkt = float(np.max(kp_out)) <= 0.0
+            self._publish_once(q_out, kp_out, kd_out, is_damping=is_damp_pkt)
             next_t += dt
             rem = next_t - time.perf_counter()
             if rem > 0.0:
@@ -1035,8 +1347,12 @@ class FastLioUdpReceiver:
         s.setblocking(False)
         self._sock = s
 
-    def drain(self, imu_quat_wxyz: Optional[np.ndarray] = None) -> Tuple[np.ndarray, float]:
-        """Drain queued 10 Hz LIO UDP packets and fuse with 50 Hz IMU orientation for smooth 50 Hz `T_W_torso`."""
+    def drain(
+        self,
+        imu_quat_wxyz: Optional[np.ndarray] = None,
+        R_pelvis_torso: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, float]:
+        """Drain queued 10 Hz LIO UDP packets and fuse with 50 Hz torso orientation (`R_pelvis @ R_pelvis_torso`)."""
         now = time.perf_counter()
         got_new = False
         if self._sock is not None:
@@ -1061,6 +1377,10 @@ class FastLioUdpReceiver:
             if self.mapper.is_calibrated
             else self._last_T_wlio_mid.copy()
         )
+        R_torso_imu: Optional[np.ndarray] = None
+        if imu_quat_wxyz is not None:
+            R_pel = quat_to_rotmat_np(imu_quat_wxyz)
+            R_torso_imu = (R_pel @ np.asarray(R_pelvis_torso, dtype=np.float64)) if R_pelvis_torso is not None else R_pel
         if got_new:
             p_cur = T_lio[:3, 3].copy()
             if self._last_p_w is not None and self._prev_rx_t > 0.0:
@@ -1071,21 +1391,19 @@ class FastLioUdpReceiver:
                 else:
                     self._vel_xy_w[:] = 0.0
             self._last_p_w = p_cur
-            if imu_quat_wxyz is not None:
-                R_imu = quat_to_rotmat_np(imu_quat_wxyz)
+            if R_torso_imu is not None:
                 yaw_lio = math.atan2(float(T_lio[1, 0]), float(T_lio[0, 0]))
-                yaw_imu = math.atan2(float(R_imu[1, 0]), float(R_imu[0, 0]))
+                yaw_imu = math.atan2(float(R_torso_imu[1, 0]), float(R_torso_imu[0, 0]))
                 self._yaw_w_minus_imu = ((yaw_lio - yaw_imu + math.pi) % (2.0 * math.pi)) - math.pi
                 self._has_yaw_offset = True
 
         T_W_torso = T_lio.copy()
-        if self.rx_count > 0 and imu_quat_wxyz is not None and self._has_yaw_offset:
-            # Smooth 50 Hz rotation: exact 50 Hz IMU roll/pitch + gyro-smooth yaw anchored to 10 Hz LIO yaw!
-            R_imu = quat_to_rotmat_np(imu_quat_wxyz)
+        if self.rx_count > 0 and R_torso_imu is not None and self._has_yaw_offset:
+            # Smooth 50 Hz torso orientation: exact 50 Hz pelvis IMU * waist FK (`R_pelvis_torso`), yaw anchored to 10 Hz LIO!
             cy = math.cos(self._yaw_w_minus_imu)
             sy = math.sin(self._yaw_w_minus_imu)
             Rz_off = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-            T_W_torso[:3, :3] = Rz_off @ R_imu
+            T_W_torso[:3, :3] = Rz_off @ R_torso_imu
             dt_extrap = min(max(0.0, age_s), 0.12)
             T_W_torso[:2, 3] = T_lio[:2, 3] + self._vel_xy_w * dt_extrap
         return T_W_torso, age_ms
@@ -1249,11 +1567,14 @@ class OnboardSessionFSM:
             return
         R2 = T_W_torso[:2, :2]
         p2 = T_W_torso[:2, 3]
+        holding_now = self.is_holding_box()
+        min_rob_d = 0.72 if holding_now else 0.36
+        min_box_d = 0.55 if holding_now else 0.36
         for xb, yb, rad in obstacles_b:
-            if math.hypot(float(xb), float(yb)) < 0.36:
+            if math.hypot(float(xb), float(yb)) < min_rob_d:
                 continue
             obs_w = R2 @ np.array([float(xb), float(yb)], dtype=np.float64) + p2
-            if float(np.linalg.norm(obs_w - est_box_xy_w)) < 0.36:
+            if float(np.linalg.norm(obs_w - est_box_xy_w)) < min_box_d:
                 continue
             matched = None
             best_d = 0.38
@@ -1522,11 +1843,15 @@ class OnboardSessionFSM:
                 if has_new_vision_frame:
                     dist_box_xy = float(np.linalg.norm(fused.tracker_obj_pos_b[:2]))
                     in_near_pickup_zone = (dist_box_xy < 0.72) or (float(kin.pelvis_height_above_floor_m) < 0.68)
+                    in_detour_blind = (self.runtime._nav_path_w is not None) or (
+                        self.runtime._active_empty_avoid_pose_b is not None
+                    )
                     if vision_det is not None and vision_det.valid and vision_det.confidence >= self.cfg.min_box_conf:
                         self._vision_loss_frames = 0
                         new_xy_w = (T_vis[:3, :3] @ vision_det.obj_pos_b + T_vis[:3, 3])[:2]
                         if (
                             (not in_near_pickup_zone)
+                            and (not in_detour_blind)
                             and (vision_det.mode == "top_rect")
                             and self._start_box_xy_w is not None
                             and float(np.linalg.norm(new_xy_w - self._start_box_xy_w)) > float(self.cfg.reanchor_move_thresh_m)
@@ -1547,7 +1872,7 @@ class OnboardSessionFSM:
                                 self.last_alert = "Re-anchored relocated box & target (shift > %.2fm)." % self.cfg.reanchor_move_thresh_m
                         else:
                             self._reanchor_streak = 0
-                    elif not in_near_pickup_zone:
+                    elif (not in_near_pickup_zone) and (not in_detour_blind):
                         self._vision_loss_frames += 1
                         if self._vision_loss_frames >= int(self.cfg.reacquire_loss_frames):
                             self.reacquire_requested = True
@@ -1874,8 +2199,13 @@ def main() -> None:
             raise RuntimeError("Timed out waiting for initial LowState packet!")
         time.sleep(0.01)
 
-    bridge.start_tx()
+    try:
+        sys.setswitchinterval(0.001)
+    except Exception:
+        pass
+    # Start isolated SHM vision process BEFORE 100 Hz TX watchdog so worker boot never stalls control loop!
     vision.start_async()
+    bridge.start_tx()
     print("[5_session] LowState synced! In PRE_HANGING (2.5s ramp). Press <Enter> when feet touch ground, `o` to damp.", flush=True)
 
     dt = 1.0 / float(cfg_raw["runtime"]["control_hz"])
@@ -1913,7 +2243,11 @@ def main() -> None:
                     fsm.log_rows["loop_total_ms"][-1] = float(iter_gap_ms)
                 break
 
-            T_W_torso, lio_age_ms = lio_rx.drain(imu_quat_wxyz=ls.imu_quat_wxyz)
+            kin_now: OnboardKinematicsState = fsm.kin_solver.compute_state(ls.q_sdk, pelvis_quat_wxyz=ls.imu_quat_wxyz)
+            T_W_torso, lio_age_ms = lio_rx.drain(
+                imu_quat_wxyz=ls.imu_quat_wxyz,
+                R_pelvis_torso=kin_now.torso_rot_pelvis,
+            )
             key = _poll_stdin_key_nonblocking()
             if (
                 (not auto_entered)
@@ -1924,8 +2258,7 @@ def main() -> None:
                 key = "enter"
                 auto_entered = True
 
-            # Non-blocking background vision & async `c`-key calibration (`< 0.05 ms` in 50 Hz loop; ZERO TX watchdog trips!)
-            kin_now: Optional[OnboardKinematicsState] = None
+            # Non-blocking isolated-process vision & async `c`-key calibration (`< 0.05 ms` in 50 Hz loop; ZERO GIL!)
             vision_det: Optional[BoxDetectionResult] = None
             has_new_vision = False
             ground_chk: Optional[Tuple[bool, float, float]] = None
@@ -1933,8 +2266,13 @@ def main() -> None:
             vis_ms = 0.0
             t_vis_cap: Optional[np.ndarray] = None
             if fsm.state != "PRE_HANGING":
-                kin_now = fsm.kin_solver.compute_state(ls.q_sdk, pelvis_quat_wxyz=ls.imu_quat_wxyz)
-                v_mode = "ground" if fsm.state == "GROUND_VERIFY" else "detect"
+                if fsm.state == "GROUND_VERIFY":
+                    v_mode = "ground"
+                elif (not rt_cfg.enable_avoidance) and fsm.state == "CARRY_ACTIVE" and fsm.fusion.state == "BLIND_FK_LOCK":
+                    # Stage A blind chest-carry does not need depth perception -> free CPU core for 50 Hz Tracker!
+                    v_mode = "idle"
+                else:
+                    v_mode = "detect"
                 use_fusion_hint = fsm.state == "CARRY_ACTIVE"
                 vision.submit_async_state(
                     kin_now,

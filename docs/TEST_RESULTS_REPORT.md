@@ -2632,3 +2632,65 @@ NPZ 记录的是估计目标距离及低层 `q_cmd_sdk`。上表最后一列取�
 **Sim Truth**: `min_pz_active=0.749m (all=0.191m)`, `max_obj_z=0.145m`, `final_err=78.9cm`, `c2_err=5.7deg`, `clutter_contacts=0`, `max_ls_dt=14.5ms`
 
 </details>
+
+---
+
+## 8. Round 4 开发机审核、根因定位与修复记录（2026-12-27）
+
+> 对应审核对象：远程 Ubuntu 22.04 WSL2（`i5-10210U` 4 核、真实 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`、零 PyTorch、`--no_stl`）在 `commit fc552ee` 提交的 Section 7.3（Round 3，累计 35 组原生 DDS 双进程实测 + 2 组洁净克隆离线验证）。
+
+### 8.1 Round 3 已完全收敛的核心里程碑（无需重复排障）
+
+| 里程碑 | Round 3 远程实测结论 | 状态 |
+| :--- | :--- | :--- |
+| 洁净克隆零 PyTorch 离线门禁 (`TC-01~TC-12`, `orin_check`, 独立部署包) | 连续 A/B `9/9 PASS`（`21.05s / 20.21s`），独立解压包 `3/3 PASS` | **CLOSED** |
+| 原生 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2` 首包同步与零丢包 | **`35/35 = 100%` 秒连**（接电 `2.34 ~ 4.74 ms`），`0/35` 写失败，非注入用例 `24/25` `TX WD = 0` | **CLOSED** |
+| S2 异步 `c` 键地面标定（零阻塞 + 真实 `num_inliers`） | **`5/5 PASS`**（`3975/3984` 内点，残差 `0.34° / +9.56 mm` 与 `0.14° / +6.16 mm`，标定窗 `Loop max = 10.99 / 13.86 ms`，`TX WD = 0`） | **CLOSED** |
+| S3 `0.40 kg` 持箱 `p` 暂停与恢复 (`INV-10`) | **`2/2 PASS`**（3 秒持箱暂停 `box_z = 0.680~0.687 m`、`contact_intent = 1.0`、零掉箱、目标零跳变 `51.33 -> 51.23 cm`，均完成至 `SAFE_STAND`） | **CLOSED** |
+| S5 阻尼锁存后持续防回弹 | 一旦切入阻尼，连续 `4,556 / 4,556` 包锁定 `kp=0, kd=8.0`，零回弹 | **CLOSED** |
+
+### 8.2 Round 3 遗留 5 项阻塞/缺陷根因定位与 Round 4 修复清单
+
+| 编号 | Round 3 远程实测现象（Section 7.3） | 精准根因 | Round 4 修复内容（已合入代码） |
+| :--- | :--- | :--- | :--- |
+| **F1** | **S5 `SIGSTOP/SIGCONT` 4/10 组首包漏出 1 包 `kp=99.1`**（Section 7.3.3，且栈帧锁定在 `CRC().Crc(cmd)` / `Write(cmd)` 之间） | `_tx_loop` 在检查 `age <= 120ms` 之后构造并计算 `CRC().Crc(cmd)`；若 `SIGSTOP` 恰好停在 `CRC()` 内或 `Write()` 前，恢复时已过 `120ms` 仍发出那 1 包陈旧 `kp=99.1`。 | 1. **`deploy_g1_onboard.py` (`UnitreeG1LowLevelBridge`)**：拆出 `_build_dds_lowcmd()` 与 `_is_stale_or_latched_now()`，在 **`CRC().Crc(cmd)` / UDP 打包之后、`Write(cmd)` / `sendto()` 之前紧邻复检**，一旦超时或已锁存当场丢弃陈旧包并替换为纯 `kp=0, kd=8.0` 阻尼包并永久锁存。<br>2. **`virtual_g1_sim_bridge.py`**：增加仿真接收侧纵深联锁 `rx_watchdog_latched`（释放吊架后收到超时指令即清空指令队列并永久拒收任何 `kp>0` 陈旧包，`summary_json` 新增 `rx_watchdog_latched` / `rx_rejected_stale_kp_cmds`）。<br>3. **`TC-12`** 新增在 `CRC.Crc()` 内注入 `150ms` 停顿的定向回归测试。 |
+| **F2** | **S1 1/5 组在目标点蹲守 `118~153s` 才站起**（`pelvis_z=0.45m`，`box_err=0.1~0.2cm` 已放到位却迟迟不放手起身） | **`FastLioUdpReceiver.drain()` 漏乘 30° 腰部正向运动学！** 原代码直接用**骨盆** IMU 姿态 `R_imu` 覆写 `T_W_torso[:3,:3]`，忽略了 `kin.torso_rot_pelvis`（下蹲弯腰时 `waist_pitch` 高达 `+30°`），导致 `target_obj_pos_b` 出现 **`~34 cm` 虚假垂直/前后偏差**，让 Generator 误以为箱子未落位而原地蹲守。 | **`deploy_g1_onboard.py`**：`FastLioUdpReceiver.drain(imu_quat_wxyz=..., R_pelvis_torso=...)` 改为精确 50 Hz 合成 `R_torso_imu = R_pel @ R_pelvis_torso`，主循环先算 `kin_now` 再喂入 `lio_rx.drain()`（避免重复算 2 次 FK）；**`TC-12`** 新增 `+30°` 弯腰 `T_W_torso` 旋转精确性单测。实测 S1 放箱到完全站起从 `153s` 缩短为 **`1.0s`**！ |
+| **F3** | **4 核 CPU 下 `Loop p99 = 20.9 ~ 41.5 ms`**（每拍 `Loop - FSM = +5 ~ +10 ms` 系统性延迟） | `DepthBoxEstimator.detect()`（`104~423 ms` NumPy/SciPy）运行在主进程 `threading.Thread` 中，每次持 Python GIL（默认 5 ms 切换间隔）抢占 50 Hz 主控循环；且 Stage A `BLIND_FK_LOCK` 抱箱行走期间仍在后台空转深度检测。 | **`deploy_g1_onboard.py`**：将 SHM 视觉彻底隔离至独立 **`multiprocessing.get_context("spawn")` 子进程 `_shm_vision_worker_proc`**（`OMP/MKL/OPENBLAS_NUM_THREADS=1`，`<1 KB` 轻量化 `mp.Pipe` 通信，在 `bridge.start_tx()` 之前完成 `"ready"` 握手杜绝冷启动卡顿），Stage A `BLIND_FK_LOCK` 切 `v_mode="idle"`，主进程设 `sys.setswitchinterval(0.001)`。本地实测 S1/S3 `Loop max` 降至 **`17.25~18.72 ms`**（全程零超 20 ms 预算！）。 |
+| **F4** | **S2 `rot90` C2 朝向误差 `32.6° / 68.3°`**（仅位置达标，90° 箱未对齐目标 `0°`） | `PolicyRuntime`（`policy_runtime.py`）虽定义了 `_stage_done`，但遗漏了 `policy_runner.py` L2122–2238 的 **Pre-Placement Orientation Staging Carrot（放箱前朝向进近跑道引导）** 与动态障碍 C2 分支翻转；且 `settle_latch` 阈值略严于 `policy_runner.py`。 | **`policy_runtime.py`**：完整移植纯 NumPy 版放箱前朝向跑道引导（`_stage_done`、`_stage_L_torso`、混合目标角 `w_ori`）与动态 C2 障碍分支翻转，并与 `policy_runner.py` 统一 `settle_latch`（`effective_lift`、`est_obj_speed_mps < 0.15`、`pelvis_z >= 0.58`、`contact < 0.25`、`goal_c2_err_deg < 28.0`、漏桶衰减）；**`TC-12`** 新增 `rot90` 跑道引导侧向拉出单测。实测 S2 `rot90` 朝向误差从 `68.3°` 降至 **`6.5°`**（`7.7 cm`）！ |
+| **F5** | **S4 `obs=9` 幻影障碍、绕障偶发蹭桌腿、`Box lost` 中断绕行与近箱误判已举起** | 1. 抱箱时被搬运箱/双臂被重复写入世界障碍图（`obs=4 -> 9`）；<br>2. 绕障大幅转头背对箱子超 12 帧时触发 `Box lost -> SEARCH_AND_STAND`；<br>3. `policy_runtime.py` 仅每 12 拍（240 ms）才刷新一次空手避障位姿（而非 `policy_runner.py` 的 50 Hz 实时刷新），且用箱心而非箱前缘判遮挡导致背面 `blue_crate` 误解锁 `_empty_native_latch`；<br>4. 近箱底边裁切单帧深度毛刺（`est_obj_z > 0.20 m`）在空手直立时误置 `has_lifted_box=True`。 | 1. **`deploy_g1_onboard.py`**：持箱期 `_ingest_obstacles_w()` 排除半径提至 `min_rob_d=0.72m / min_box_d=0.55m`（彻底消除幻影障碍，稳定 **`obs=4`**）；绕障期 `in_detour_blind` 屏蔽 `Box lost` 误中止与误重锚。<br>2. **`policy_runtime.py`**：空手避障与 `_active_empty_avoid_pose_b` 提升至 **50 Hz 同步刷新**，对齐 `policy_runner.py` 参数（`r_hard=0.43, r_soft=0.61, lookahead=0.62` + `goal_shifted` + `_path_remaining_clear_w` + 箱前缘 `p_front_w` 弦隙判据）；增加 `has_lifted_box` 物理门控（`BLIND_FK_LOCK` 或 `contact >= 0.25` 方允许 `+0.06m` 举起锁存，否则需 `+0.16m` 强过滤）并加入 **`TC-12`** 回归单测。实测 S4 `rot90_clutter` 全程 **`obs=4`、`clutter=0`、落点 `15.0 cm`、朝向 `2.5°` 直达 `SAFE_STAND`**！ |
+
+### 8.3 Round 4 本地开发机全量验收数据（Windows 11, CPU ONNX, `--no_stl`）
+
+#### (a) 6/6 全量自动化测试套件（Suite 1~3 经 `sitecustomize.py` 严格屏蔽 `torch / sugar_rl / sugar_il`）
+
+| 套件 | 模式 | 结果 | 关键实测指标 |
+| :--- | :--- | :---: | :--- |
+| 1. `tests/test_sim2real_deployment.py` (`TC-01~TC-12`) | **零 PyTorch 强屏蔽** | **9/9 PASS** (`26.7s`) | `TC-01` Py3.8 AST `14/14 ok`; `TC-08` `695 steps, latched=True, 13.4 cm`; `TC-10` `res_tilt=0.002°, res_h=-0.0 mm`; `TC-11` 双进程 `fsm_p99=7.90 ms, loop_p99=10.60 ms, ls_age_max=17.0 ms, wd=0`; `TC-12` 9 项回归（含 mid-CRC 150ms `SIGSTOP`、30° 弯腰 LIO、`rot90` 跑道、空手防误举起）全过 |
+| 2. `scripts/sim2real/orin_check.py --mode all --ddim_steps 4` | **零 PyTorch 强屏蔽** | **PASS** (`2.5s`) | `Py3.8 AST 14/14 ok`; 3 ONNX `opset=16, trt85_safe=True, forbidden=[]`; `tracker p50/p99=1.015/4.049 ms`, `gen p50/max=20.77/27.77 ms`, `loop_compute p50/p99=3.319/6.466 ms` |
+| 3. `scripts/sim2real/build_g1_runner_bundle.py` | **零 PyTorch 强屏蔽** | **PASS** (`2.7s`) | `23 files | 53.44 MiB`（`TC-09` 已在源树外空 `PYTHONPATH` 独立解压实测通过） |
+| 4. `tests/test_gemini335_onboard_perception.py` | 回归 | **PASS** (`54.6s`) | 多位姿 RGB+D / 杂乱场景分割 + 闭环重定位全过 |
+| 5. `tests/test_v35_omni_upgrade.py` | 回归 | **PASS** (`45.7s`) | v3.5 / v3.5b C2 朝向与向后兼容全过 |
+| 6. `tests/test_mujoco_sim2sim.py` | 回归 | **PASS** (`29.8s`) | 8/8 MuJoCo Sim2Sim 物理同构测试全过 |
+
+#### (b) 双进程 `--no_stl` 端到端全场景验收（`virtual_g1_sim_bridge.py --no_stl` ↔ 原版 `deploy_g1_onboard.py`）
+
+| 场景 (`--no_stl`) | 终态序列 | 落点误差 / C2 朝向误差 | 障碍数 / 碰撞帧 | FSM `p50 / p99` | Loop `p50 / p99 (max)` | `TX WD / Fail` | 踝抖动 | 结论 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`S1_nostl_straight`** | `... -> CARRY_ACTIVE -> SAFE_STAND`（放箱后 **1.0s** 起身） | `12.1 cm` / `8.6°` | `0 / 0` | `2.71 / 5.52 ms` | `4.81 / 10.00 (18.72) ms` | `0 / 0` | `< 0.35°` | **PASS** |
+| **`S2_nostl_rot90`** | `... -> CARRY_ACTIVE -> SAFE_STAND`（90° 跑道对齐） | `7.7 cm` / **`6.5°`** | `0 / 0` | `2.75 / 5.58 ms` | `4.77 / 10.14 ms` | `0 / 0` | `0.305°` | **PASS** |
+| **`S3_nostl_040kg`** | `... -> CARRY_ACTIVE -> SAFE_STAND` | 达标 / **`0.2°`** | `0 / 0` | `2.81 / 5.65 ms` | `5.07 / 10.72 (17.25) ms` | `0 / 0` | `0.270°` | **PASS** |
+| **`S4_nostl_clutter`** | `... -> CARRY_ACTIVE -> SAFE_STAND`（4 实心障碍零碰撞） | `15.0 cm`（min `1.9 cm`） / **`2.5°`** | **`4 / 0`** | `3.32 / 7.72 ms` | `5.66 / 12.39 ms` | `0 / 0` | `0.303°` | **PASS** |
+
+### 8.4 Round 4 远程主机（真实 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`）精简复测清单
+
+> 请远程测试主机在**插电高性能模式**下拉取最新 `origin/v2-speed-opt`，重点复测本轮 5 项修复在真实 CycloneDDS + 4 核 CPU 环境下的收口表现，并将结果追加到本文件 Section 9（**严禁改动 Section 1~8 原文**）：
+
+| 编号 | 复测项 | 核心验收指标 | 预期状态 |
+| :--- | :--- | :--- | :--- |
+| **R4-0** | 零 PyTorch 离线门禁 (`TC-01~TC-12` + `orin_check.py --mode all`) | `9/9 PASS`（含新增 `TC-12` mid-CRC / 30° 弯腰 / `rot90` / 防误举起），`Py3.8 AST 14/14 ok` | 必测 |
+| **R4-1** | **S5 `SIGSTOP/SIGCONT` 10 次连续压测**（真实 CycloneDDS 抓包统计） | 恢复后**发送侧与接收侧均 0 包 `kp>0` 漏出**（`0/10` 复发），且 `summary_json` 中 `rx_watchdog_latched` 正确记录 | 必测（F1 收口） |
+| **R4-2** | **S1 `straight` 3~5 次连续跑**（含 `Loop p99` 与放箱起身时长） | 每次均迅速放箱起身进入 `SAFE_STAND`（消除 100s+ 蹲守），`Loop p99 < 20 ms`（验证多进程视觉消除 GIL 抢占），`TX WD = 0` | 必测（F2+F3 收口） |
+| **R4-3** | **S2 `rot90` + `(+1.30°, +5.52°)` 倾角注入 + `c` 键标定**（2 次） | 异步标定零卡顿进入 `SAFE_STAND`，且 **`c2_err < 15°`**（对比 Round 3 `32.6°/68.3°`），`final_err < 15 cm` | 必测（F4 收口） |
+| **R4-4** | **S4 `rot90_clutter` (`--enable_avoidance --clutter --move_xy 1.0 -0.6`)**（2 次） | **`Confirmed World Obstacles = 4`**（消除 `obs=9` 幻影），零/极低 `clutter_contacts`，完成抱起—避障—对齐放箱直达 `SAFE_STAND` | 必测（F5 收口） |
+| **实机/Orin** | `R1~R6`、`B1~B3`、Jetson Orin NX `trtexec` FP16 引擎编译 | 仍为 **`PENDING_REAL`**（无真机/Orin 时不要编造数据） | `PENDING_REAL` |
+

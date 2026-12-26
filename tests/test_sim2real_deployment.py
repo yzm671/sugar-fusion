@@ -789,7 +789,7 @@ class TestSim2RealDeployment(unittest.TestCase):
             self.assertIn("[READY]", fsm3.last_alert)
             self.assertIn("num_inliers: 5120", cp_async.read_text(encoding="utf-8"))
 
-        # 6. Watchdog / process-stall (`SIGSTOP/SIGCONT`) damping latch blocks ANY post-recovery `kp > 0` (Report 6.3.3)
+        # 6. Watchdog / process-stall (`SIGSTOP/SIGCONT`) damping latch + mid-CRC freshness gate (Report 6.3.3 / 7.3.3)
         br = UnitreeG1LowLevelBridge(transport="udp", lowcmd_watchdog_timeout_ms=120.0)
         br.set_command(q0, np.full(29, 99.0), np.full(29, 4.0))
         self.assertFalse(br.watchdog_latched)
@@ -802,6 +802,144 @@ class TestSim2RealDeployment(unittest.TestCase):
         br.clear_watchdog_latch()
         self.assertFalse(br.watchdog_latched)
         br.close()
+
+        # 6b. Exact Round 3 `SIGSTOP` mid-CRC reproduction: pause >120 ms INSIDE `CRC.Crc(cmd)` AFTER `_tx_loop`
+        #     copied `kp=99.1` -> pre-Write freshness check MUST abort stale `kp>0` and write `kp=0, kd=8.0` instead!
+        class _FakeMotor:
+            def __init__(self) -> None:
+                self.mode = 0
+                self.q = 0.0
+                self.dq = 0.0
+                self.tau = 0.0
+                self.kp = 0.0
+                self.kd = 0.0
+
+        class _FakeLowCmd:
+            def __init__(self) -> None:
+                self.mode_pr = 0
+                self.mode_machine = 0
+                self.motor_cmd = [_FakeMotor() for _ in range(29)]
+                self.crc = 0
+
+        class _SlowCrcStall:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def Crc(self, cmd: _FakeLowCmd) -> int:
+                self.calls += 1
+                if self.calls == 1:
+                    # Simulate OS `SIGSTOP` pausing TX thread inside `CRC().Crc(cmd)` for 150 ms (> 120 ms watchdog!)
+                    time.sleep(0.15)
+                return 123456
+
+        written_cmds: list = []
+
+        class _FakePub:
+            def Write(self, cmd: _FakeLowCmd) -> None:
+                written_cmds.append(([m.kp for m in cmd.motor_cmd], [m.kd for m in cmd.motor_cmd]))
+
+        br_dds = UnitreeG1LowLevelBridge(transport="dds", lowcmd_watchdog_timeout_ms=100.0)
+        br_dds._lowcmd_pub = _FakePub()
+        br_dds._lowcmd_default_fn = _FakeLowCmd
+        br_dds._crc = _SlowCrcStall()
+        br_dds._last_snapshot.q_sdk = q0.copy()
+        br_dds.set_command(q0, np.full(29, 99.1), np.full(29, 4.0))
+        # Direct call to `_publish_once` with copied `kp=99.1`: stall hits inside `Crc()`, so `Write()` MUST ONLY see `kp=0, kd=8.0`!
+        br_dds._publish_once(q0, np.full(29, 99.1), np.full(29, 4.0), is_damping=False)
+        self.assertEqual(len(written_cmds), 1)
+        self.assertTrue(all(kp == 0.0 for kp in written_cmds[0][0]))
+        self.assertTrue(all(abs(kd - 8.0) < 1e-6 for kd in written_cmds[0][1]))
+        self.assertTrue(br_dds.watchdog_latched)
+        self.assertGreaterEqual(br_dds.watchdog_trips, 1)
+
+        # 7. `FastLioUdpReceiver.drain()` MUST compose `R_pelvis @ R_pelvis_torso` so 30-deg waist bend is exact!
+        from scripts.sim2real.deploy_g1_onboard import FastLioUdpReceiver
+        from scripts.sim2real.kinematics_np import rpy_to_rotmat_np, rotmat_to_quat_np
+
+        lio = FastLioUdpReceiver(inverted_roll_pi=False)
+        R_torso_true = rpy_to_rotmat_np(0.0, math.radians(30.0), 0.0)
+        lio._last_T_wlio_mid = np.eye(4, dtype=np.float64)
+        lio._last_T_wlio_mid[:3, :3] = R_torso_true
+        lio._last_T_wlio_mid[:3, 3] = np.array([1.2, 0.0, 0.56])
+        lio._last_rx_t = time.perf_counter()
+        lio.rx_count = 1
+        lio._has_yaw_offset = True
+        lio._yaw_w_minus_imu = 0.0
+        T_fused, _ = lio.drain(
+            imu_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),  # Level pelvis IMU
+            R_pelvis_torso=R_torso_true,                   # +30 deg waist_pitch FK
+        )
+        self.assertTrue(np.allclose(T_fused[:3, :3], R_torso_true, atol=1e-6))
+
+        # 8. `rot90` pre-placement orientation staging gate MUST activate (`_stage_done=False`) on 90-deg cross-track target!
+        rt.reset_state()
+        rt.set_target_world([1.80, 0.0, 0.14], [1.0, 0.0, 0.0, 0.0])  # target_yaw = 0 deg
+        rt.has_lifted_box = True
+        rt.c4_box_quat_mul = np.array([math.cos(-math.pi / 4.0), 0.0, 0.0, math.sin(-math.pi / 4.0)])  # -90 deg C4
+        T_rot = np.eye(4, dtype=np.float64)
+        T_rot[:3, 3] = np.array([0.85, 0.0, 0.76])
+        inp_rot = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=T_rot,
+            obj_pos_b=np.array([0.36, 0.0, -0.05]),
+            obj_quat_b=np.array([math.cos(math.pi / 4.0), 0.0, 0.0, math.sin(math.pi / 4.0)]),  # box_yaw = +90 deg
+            gen_obj_pos_b=np.array([0.36, 0.0, -0.05]),
+            gen_obj_quat_b=np.array([math.cos(math.pi / 4.0), 0.0, 0.0, math.sin(math.pi / 4.0)]),
+            est_obj_z_m=0.70,
+            est_obj_speed_mps=0.0,
+            pelvis_z_m=0.75,
+            max_ankle_z_m=0.04,
+            fusion_state="BLIND_FK_LOCK",
+        )
+        gen_q_rot = np.array([1.0, 0.0, 0.0, 0.0])
+        gen_kw, _ = rt._build_generator_inputs(inp_rot, inp_rot.gen_obj_pos_b, gen_q_rot)
+        self.assertFalse(rt._stage_done)
+        # Staged target carrot MUST pull laterally (`|y| > 0.20 m`) onto the 90-deg approach runway instead of walking straight!
+        self.assertGreater(abs(float(gen_kw["target_obj_pos_b"][1])), 0.20)
+
+        # 9. Empty-hand close-range depth clip spike (`VISION_TRACK`, `contact=0`, `est_obj_z_m=0.24`) MUST NOT falsely latch lift!
+        rt.reset_state()
+        rt.set_target_world([2.0, 0.0, 0.14], [1.0, 0.0, 0.0, 0.0])
+        rt.init_history_from_measurement(q0, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+        inp_spike = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=np.eye(4, dtype=np.float64),
+            obj_pos_b=np.array([0.48, 0.0, -0.52]),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.array([0.48, 0.0, -0.52]),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.24,
+            est_obj_speed_mps=0.0,
+            pelvis_z_m=0.75,
+            max_ankle_z_m=0.04,
+            fusion_state="VISION_TRACK",
+        )
+        rt.step(inp_spike, active_carry=False)
+        self.assertFalse(rt.has_lifted_box)
+        inp_lift = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=np.eye(4, dtype=np.float64),
+            obj_pos_b=np.array([0.36, 0.0, -0.20]),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.array([0.36, 0.0, -0.20]),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.25,
+            est_obj_speed_mps=0.0,
+            pelvis_z_m=0.65,
+            max_ankle_z_m=0.04,
+            fusion_state="BLIND_FK_LOCK",
+        )
+        rt.step(inp_lift, active_carry=False)
+        self.assertTrue(rt.has_lifted_box)
         rt.close()
 
 

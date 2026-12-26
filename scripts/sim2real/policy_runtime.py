@@ -442,6 +442,7 @@ class PolicyRuntime:
         self.gen_plan_step: int = 0
 
         self.has_lifted_box: bool = False
+        self.max_obj_z_m: float = float(self.cfg.rest_obj_z_m)
         self.is_latched: bool = False
         self.settle_counter: int = 0
         self.c4_box_quat_mul: Optional[np.ndarray] = None
@@ -706,8 +707,91 @@ class PolicyRuntime:
             self._c2_tgt_sign = 1.0 if (base_score + pen_diff) >= 0.0 else -1.0
             self._carry_c2_latched = True
 
+            # Pre-placement orientation staging gate (`policy_runner.py` L2122-2138):
+            # On large target yaw rotations (e.g. `rot90`: 90-deg box -> 0-deg target), route onto the
+            # target's approach runway (`0.68..0.88 m` behind target along `-u_tgt_xy`) so the Generator
+            # turns smoothly onto target orientation BEFORE final placement (`c2_err < 10 deg`)!
+            u_chosen = u_tgt_raw * float(self._c2_tgt_sign)
+            t_al0 = float(np.dot(v_travel, u_chosen))
+            t_la0 = float(np.linalg.norm(v_travel - t_al0 * u_chosen))
+            cross0_deg = math.degrees(math.atan2(t_la0, max(t_al0, -2.0))) if dist_tr > 0.08 else 0.0
+            stand_d0 = float(np.linalg.norm(v_travel - 0.43 * u_chosen))
+            if (cross0_deg <= 25.0 and t_al0 >= 0.36) or stand_d0 < 0.16:
+                self._stage_done = True
+            else:
+                self._stage_done = False
+                if obs_w:
+                    self._stage_L_torso = min(0.64, max(0.45, 0.85 * dist_tr))
+                else:
+                    ideal_L = min(0.88, max(0.68, 0.68 + 0.20 * ((cross0_deg - 45.0) / 45.0)))
+                    self._stage_L_torso = min(ideal_L, max(0.43, 0.88 * dist_tr))
+        elif obs_w and (not self._stage_done):
+            # Dynamic C2 branch flip if newly confirmed obstacle blocks the chosen 0.43m placement standpoint
+            if float(np.linalg.norm(t_pos_b[:2])) > 0.60:
+                u_cur_w = u_tgt_w_pos * float(self._c2_tgt_sign)
+                if _c2_branch_obs_pen(u_cur_w) >= 6.0 and _c2_branch_obs_pen(-u_cur_w) < 1.5:
+                    self._c2_tgt_sign = -self._c2_tgt_sign
+                    self._stage_L_torso = 0.62
+                    self._carry_nav_done = False
+                    self._nav_path_w = None
+
         if self._c2_tgt_sign < 0.0:
             t_ori_b = quat_normalize_np(quat_mul_np(t_ori_b, np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)))
+
+        # Pre-placement orientation staging carrot (`policy_runner.py` L2155-2236)
+        if self.generator.use_target_ori:
+            t6_f = _quat_to_6d_col_np(t_ori_b)
+            u_tgt_xy = t6_f[[0, 2]].astype(np.float64)
+            u_tgt_xy /= max(float(np.linalg.norm(u_tgt_xy)), 1e-6)
+            if not self.has_lifted_box:
+                box_to_tgt0 = t_pos_b[:2].astype(np.float64) - obj_p_b[:2].astype(np.float64)
+                d_bt0 = float(np.linalg.norm(box_to_tgt0))
+                cos_al0 = max(-1.0, min(1.0, float(np.dot(u_box_xy, u_tgt_xy))))
+                dpsi0_deg = math.degrees(math.acos(cos_al0))
+                if d_bt0 < 0.52 and (dpsi0_deg > 18.0 or d_bt0 > 0.16):
+                    t_pos_b = t_pos_b.copy()
+                    t_pos_b[:2] = obj_p_b[:2] + 0.58 * u_tgt_xy
+            elif not self._stage_done:
+                torso_to_tgt = t_pos_b[:2].astype(np.float64)
+                dist_torso_tgt = float(np.linalg.norm(torso_to_tgt))
+                t_along = float(np.dot(torso_to_tgt, u_tgt_xy))
+                t_lat = float(np.linalg.norm(torso_to_tgt - t_along * u_tgt_xy))
+                t_cross_deg = math.degrees(math.atan2(t_lat, max(t_along, -2.0))) if dist_torso_tgt > 0.08 else 0.0
+                L_tor = min(float(self._stage_L_torso), max(0.43, 0.92 * dist_torso_tgt))
+                torso_stage_delta = torso_to_tgt - L_tor * u_tgt_xy
+                d_t_stage = float(np.linalg.norm(torso_stage_delta))
+                if d_t_stage < 0.18 or (t_along > 0.48 and t_lat < 0.12 and t_cross_deg < 14.0):
+                    self._stage_done = True
+                else:
+                    dir_stage = torso_stage_delta / max(d_t_stage, 1e-4)
+                    box_to_tgt = t_pos_b[:2].astype(np.float64) - obj_p_b[:2].astype(np.float64)
+                    w_st = (
+                        min(1.0, max(0.0, (d_t_stage - 0.16) / 0.48))
+                        if obs_w
+                        else min(1.0, max(0.0, (d_t_stage - 0.15) / 0.18))
+                    )
+                    rem_len = (
+                        min(1.10, max(0.48, d_t_stage + 0.22))
+                        if obs_w
+                        else max(0.56, d_t_stage + max(0.22, L_tor - 0.35))
+                    )
+                    carrot_delta = w_st * (rem_len * dir_stage) + (1.0 - w_st) * box_to_tgt
+                    t_pos_b = t_pos_b.copy()
+                    t_pos_b[:2] = obj_p_b[:2] + carrot_delta
+
+                    w_ori = (
+                        min(1.0, max(0.0, (d_t_stage - 0.45) / 0.42))
+                        if obs_w
+                        else min(1.0, max(0.0, (d_t_stage - 0.26) / 0.34))
+                    )
+                    if w_ori > 0.0:
+                        u_blend = w_ori * dir_stage + (1.0 - w_ori) * u_tgt_xy
+                        u_blend /= max(float(np.linalg.norm(u_blend)), 1e-6)
+                        yaw_tgt = math.atan2(float(u_tgt_xy[1]), float(u_tgt_xy[0]))
+                        yaw_bl = math.atan2(float(u_blend[1]), float(u_blend[0]))
+                        dy_b = ((yaw_bl - yaw_tgt + math.pi) % (2.0 * math.pi)) - math.pi
+                        dq_b = np.array([math.cos(0.5 * dy_b), 0.0, 0.0, math.sin(0.5 * dy_b)], dtype=np.float64)
+                        t_ori_b = quat_normalize_np(quat_mul_np(dq_b, t_ori_b))
 
         # Optional Stage B world-frame A* ESDF + Pure-Pursuit avoidance
         self._active_empty_avoid_pose_b = None
@@ -821,11 +905,12 @@ class PolicyRuntime:
 
         p_nat_w = p_box_w + 0.47 * u_b2r
         psq_nat_w = p_box_w + 0.58 * u_b2r
+        p_front_w = p_box_w + 0.16 * u_b2r
         if self._empty_native_latch:
             ok = (
-                min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.24
+                min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.24
                 if d_box <= 0.58
-                else (min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= 0.35 and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.28)
+                else (min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= 0.35 and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.26)
             )
             if ok and (d_box > 0.88 or cos_head >= 0.72):
                 return None
@@ -833,13 +918,13 @@ class PolicyRuntime:
 
         face_align = max(float(nk.dot(u_b2r)) for nk in normals_w)
         req_chord = 0.38 if d_box <= 1.25 else 0.54
-        req_box_chord = 0.36 if d_box > 0.65 else 0.28
+        req_box_chord = 0.34 if d_box > 0.65 else 0.26
         if (
             face_align >= 0.78
             and min_point_gap_2d(p_nat_w, obs_w) >= 0.23
             and min_point_gap_2d(psq_nat_w, obs_w) >= 0.23
             and min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= req_chord
-            and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= req_box_chord
+            and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= req_box_chord
         ):
             if heading_ready:
                 self._empty_native_latch = True
@@ -854,8 +939,16 @@ class PolicyRuntime:
         rem_arc = d_box
         if not need_replan and self._nav_path_w is not None and self._nav_goal_w is not None:
             p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
-            cooldown_ok = (self.step_count - self._nav_last_replan_step) >= 25
-            if cooldown_ok and (cte > 0.36 or (len(obs_w) != self._nav_obs_count)):
+            goal_shifted = False
+            if self._empty_grasp_face_k is not None:
+                cur_pk_w = p_box_w + 0.48 * normals_w[self._empty_grasp_face_k]
+                goal_shifted = float(np.linalg.norm(cur_pk_w - self._nav_goal_w)) > 0.12
+            obs_changed = (
+                goal_shifted
+                or (len(obs_w) != self._nav_obs_count)
+                or (not self._path_remaining_clear_w(p_rob_w, self._nav_path_w, obs_w, min_req=0.35))
+            )
+            if cte > 0.34 or (obs_changed and (self.step_count - self._nav_last_replan_step) >= 12):
                 need_replan = True
 
         if need_replan:
@@ -872,7 +965,7 @@ class PolicyRuntime:
                     psq_w = p_box_w + 0.58 * nk
                     g_pk = min_point_gap_2d(pk_w, obs_w)
                     g_psq = min_point_gap_2d(psq_w, obs_w)
-                    g_ch = min_chord_gap_2d(pk_w, p_box_w, obs_w)
+                    g_ch = min_chord_gap_2d(pk_w, p_box_w + 0.16 * nk, obs_w)
                     if g_pk < 0.23 or g_psq < psq_min_try or g_ch < 0.23:
                         continue
                     cand_faces.append((min(g_pk, g_psq), k, nk, pk_w, psq_w))
@@ -888,11 +981,16 @@ class PolicyRuntime:
                     if path_k is None or cost_k >= 1e8:
                         continue
                     prox = sum(max(0.0, (ro + 0.55) - math.hypot(float(psq_w[0] - ox), float(psq_w[1] - oy))) * 2.4 for ox, oy, ro in obs_w)
-                    hyst = -0.85 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
+                    hyst = -0.45 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
                     if cost_k + prox + hyst < best_score:
                         best_score, best_path, best_goal, best_k = cost_k + prox + hyst, path_k, pk_w, k
                 if best_path is not None:
                     break
+            if best_path is None:
+                _, best_path = plan_world_path_astar_esdf(
+                    p_rob_w, p_box_w, obs_w, r_hard=0.41, r_soft=0.59, soft_weight=0.85, init_heading_xy=(c_yaw, s_yaw)
+                )
+                best_goal = p_box_w.copy()
             self._nav_obs_count = len(obs_w)
             self._nav_last_replan_step = self.step_count
             if best_path is None:
@@ -906,7 +1004,7 @@ class PolicyRuntime:
         dist_g = float(np.linalg.norm(p_rob_w - self._nav_goal_w)) if self._nav_goal_w is not None else rem_arc
         in_quad = True if self._empty_grasp_face_k is None else (float(normals_w[self._empty_grasp_face_k].dot(u_b2r)) >= 0.72)
         if (rem_arc <= 0.24 or dist_g <= 0.24) or (in_quad and (rem_arc <= 0.38 or dist_g <= 0.34)):
-            if heading_ready and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.24:
+            if heading_ready and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.24:
                 self._empty_native_latch = True
                 self._nav_path_w = None
                 return None
@@ -915,6 +1013,23 @@ class PolicyRuntime:
         dx_w = float(p_look_w[0] - p_rob_w[0])
         dy_w = float(p_look_w[1] - p_rob_w[1])
         return np.array([c_yaw * dx_w + s_yaw * dy_w, -s_yaw * dx_w + c_yaw * dy_w], dtype=np.float64)
+
+    @staticmethod
+    def _path_remaining_clear_w(
+        rob_xy_w: np.ndarray,
+        path_w: np.ndarray,
+        obs_w: List[Tuple[float, float, float]],
+        min_req: float,
+    ) -> bool:
+        if path_w.shape[0] <= 2 or not obs_w:
+            return True
+        diffs = path_w - rob_xy_w[None, :]
+        idx_near = int(np.argmin(np.hypot(diffs[:, 0], diffs[:, 1])))
+        sub = path_w[min(idx_near + 1, path_w.shape[0] - 1) : max(idx_near + 1, path_w.shape[0] - 2)]
+        for pt in sub:
+            if min_point_gap_2d(pt, obs_w) < min_req:
+                return False
+        return True
 
     def _plan_carry_avoid_b(
         self,
@@ -1006,11 +1121,27 @@ class PolicyRuntime:
         self.hist_proj_g[:-1] = self.hist_proj_g[1:]
         self.hist_proj_g[-1] = np.asarray(inp.project_gravity_b, dtype=np.float32).reshape(3)
 
-        # 2. Lift / settle status (strictly onboard estimates, zero GT)
-        if inp.est_obj_z_m > float(self.cfg.rest_obj_z_m) + 0.06:
+        # 2. Lift / settle status (strictly onboard estimates, zero GT).
+        # Gate lift latch so a close-range bottom-FOV depth clip spike during empty-hand approach
+        # (`VISION_TRACK` & `contact < 0.25`) CANNOT falsely switch into carry-to-target mode!
+        in_grasp_contact = (inp.fusion_state == "BLIND_FK_LOCK") or (float(self.current_cmd_36_pol[35]) >= 0.25)
+        if in_grasp_contact or self.has_lifted_box:
+            self.max_obj_z_m = max(self.max_obj_z_m, float(inp.est_obj_z_m))
+        if (in_grasp_contact and inp.est_obj_z_m > float(self.cfg.rest_obj_z_m) + 0.06) or (
+            inp.est_obj_z_m > float(self.cfg.rest_obj_z_m) + 0.16
+        ):
             self.has_lifted_box = True
         est_box_w = inp.T_W_torso[:3, :3] @ inp.obj_pos_b + inp.T_W_torso[:3, 3]
         goal_dist_xy = float(np.linalg.norm(est_box_w[:2] - self.target_pos_w[:2]))
+        R_wb_est = inp.T_W_torso[:3, :3] @ quat_to_rotmat_np(inp.obj_quat_b)
+        est_yaw_w = math.atan2(float(R_wb_est[1, 0]), float(R_wb_est[0, 0]))
+        tq_w = self.target_quat_w
+        tgt_yaw_w = math.atan2(
+            2.0 * float(tq_w[0] * tq_w[3] + tq_w[1] * tq_w[2]),
+            1.0 - 2.0 * float(tq_w[2] * tq_w[2] + tq_w[3] * tq_w[3]),
+        )
+        dy_c2 = ((tgt_yaw_w - est_yaw_w + math.pi) % (2.0 * math.pi)) - math.pi
+        goal_c2_err_deg = abs(math.degrees(0.5 * math.atan2(math.sin(2.0 * dy_c2), math.cos(2.0 * dy_c2))))
 
         in_grasp = (
             self.has_lifted_box
@@ -1039,19 +1170,27 @@ class PolicyRuntime:
             self.current_cmd_36_pol = self._bfs_cmd_to_pol(self.current_cmd_36_bfs)
         else:
             # Check placement completion latch (`INV-05`: latches into 50Hz closed-loop standing, NEVER auto-damps!)
-            if (
+            # Aligned with `policy_runner.py` L2729-2751 (onboard stereo speed tol `0.15 m/s`, `pelvis_z >= 0.58`,
+            # `contact < 0.25`, `effective_lift`, C2 orientation sanity `< 28 deg`, and leaky counter decay).
+            effective_lift = self.max_obj_z_m > (float(self.cfg.rest_obj_z_m) + 0.15)
+            cond_box = (
                 (not self.is_latched)
                 and self.has_lifted_box
+                and effective_lift
                 and (inp.est_obj_z_m < self.cfg.rest_obj_z_m + 0.04)
-                and (inp.est_obj_speed_mps < 0.08)
+                and (inp.est_obj_speed_mps < 0.15)
                 and (goal_dist_xy < self.cfg.settle_latch_xy_thresh_m)
-                and (inp.pelvis_z_m > 0.65)
-                and (inp.max_ankle_z_m < 0.09)
-            ):
+                and ((not self.generator.use_target_ori) or (goal_c2_err_deg < 28.0))
+            )
+            cond_rel = float(self.current_cmd_36_pol[35]) < 0.25
+            cond_rob = (inp.pelvis_z_m >= 0.58) and (inp.max_ankle_z_m < 0.09)
+            if cond_box and cond_rel and cond_rob:
                 self.settle_counter += 1
                 if self.settle_counter >= int(self.cfg.settle_latch_frames):
                     self.is_latched = True
                     self.pause_to_stand(holding_box=False)
+            elif cond_box:
+                self.settle_counter = max(0, self.settle_counter - 1)
             else:
                 self.settle_counter = 0
 
@@ -1079,7 +1218,10 @@ class PolicyRuntime:
                     )
                     self.planner.cancel()
 
-                nav_active = (self._nav_path_w is not None) or (self._active_empty_avoid_pose_b is not None)
+                # Refresh navigation & `_active_empty_avoid_pose_b` at 50 Hz (`policy_runner.py` parity)
+                # so Tracker's detour mask & native-grasp handoff never suffer 240 ms lag during turns!
+                gen_kwargs_now, is_detour_now = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
+                nav_active = bool(is_detour_now) or (self._nav_path_w is not None) or (self._active_empty_avoid_pose_b is not None)
                 eff_interval = (
                     int(self.cfg.detour_generator_call_interval)
                     if nav_active
@@ -1087,12 +1229,11 @@ class PolicyRuntime:
                 )
                 age = self.step_count - self.gen_plan_step
                 if sync_first_plan and self.gen_plan_step < 0 and self.planner.can_request():
-                    gen_kwargs, _ = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
-                    plan_bfs = self.generator.predict(rng=self.rng, **gen_kwargs)
+                    plan_bfs = self.generator.predict(rng=self.rng, **gen_kwargs_now)
                     self._install_plan(plan_bfs, delta_k=0)
                     self.gen_plan_step = self.step_count
                 elif (self.gen_plan_step < 0 or age >= eff_interval) and self.planner.can_request():
-                    gen_kwargs, _ = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
+                    gen_kwargs = dict(gen_kwargs_now)
                     gen_kwargs["rng"] = self.rng
                     self.planner.request(self.step_count, gen_kwargs)
 
