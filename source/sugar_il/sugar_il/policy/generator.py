@@ -12,6 +12,29 @@ from sugar_il.model.encoder.generator_state_encoder import *
 import pickle
 
 
+def surgically_expand_generator_state_dict(
+    cur_sd: Dict[str, torch.Tensor],
+    src_sd: Dict[str, torch.Tensor],
+) -> tuple[Dict[str, torch.Tensor], list[str]]:
+    """Zero-pad newly appended input columns on 2D encoder Linear weights (zero-disturbance step-0 warm-start)."""
+    out_sd = dict(src_sd)
+    expanded_layers: list[str] = []
+    for k, cur_t in cur_sd.items():
+        if k in out_sd:
+            src_t = out_sd[k]
+            if (
+                cur_t.ndim == 2
+                and src_t.ndim == 2
+                and cur_t.shape[0] == src_t.shape[0]
+                and cur_t.shape[1] > src_t.shape[1]
+            ):
+                merged_w = torch.zeros_like(cur_t.detach().cpu())
+                merged_w[:, : src_t.shape[1]] = src_t.detach().cpu()
+                out_sd[k] = merged_w
+                expanded_layers.append(f"{k}({tuple(src_t.shape)}->{tuple(cur_t.shape)})")
+    return out_sd, expanded_layers
+
+
 class Generator(ModuleAttrMixin):
     def __init__(self, 
             shape_meta: dict,
@@ -82,10 +105,21 @@ class Generator(ModuleAttrMixin):
         self.num_inference_steps = num_inference_steps
     
     # ========= inference  ============
-    def conditional_sample(self, cond=None, gen_attn_map=True, **kwargs):
+    def conditional_sample(self, cond=None, gen_attn_map=True, drop_last_action: bool = False, **kwargs):
         model = self.model
         scheduler = self.noise_scheduler
         B = cond.shape[0]
+        attn_mask = None
+        if (
+            drop_last_action
+            and getattr(model, "use_attn_mask", False)
+            and getattr(model, "obs_part_length", None) is not None
+        ):
+            tc = cond.shape[1] + 1
+            r_start = model.obs_part_length[0]
+            r_end = r_start + model.obs_part_length[1]
+            attn_mask = torch.ones((B, 1, 1, tc), dtype=torch.bool, device=self.device)
+            attn_mask[:, :, :, r_start:r_end] = False
 
         trajectory = torch.randn(
             size=(B, self.action_horizon, self.action_dim), 
@@ -109,6 +143,7 @@ class Generator(ModuleAttrMixin):
                 cond,
                 training=False,
                 gen_attn_map=gen_attn_map,
+                attn_mask=attn_mask,
             )
             if gen_attn_map:
                 all_timestep_attention_maps[int(t)] = attention_maps
@@ -133,20 +168,44 @@ class Generator(ModuleAttrMixin):
             return nobs
         d_pos = (raw_obs["target_obj_pos_b"] - raw_obs["obj_pos_b"]).to(dtype=self.dtype)
         d_xy = torch.sqrt((d_pos[..., :2] ** 2).sum(dim=-1, keepdim=True) + 1e-8)
-        goal_delta = torch.cat(
-            [
-                torch.tanh(d_pos / 0.15),
-                torch.tanh(d_pos / 0.60),
-                torch.tanh(d_pos / 2.50),
-                torch.tanh(d_xy / 0.15),
-            ],
-            dim=-1,
-        )
+        parts = [
+            torch.tanh(d_pos / 0.15),
+            torch.tanh(d_pos / 0.60),
+            torch.tanh(d_pos / 2.50),
+            torch.tanh(d_xy / 0.15),
+        ]
+        if (
+            getattr(self.obs_encoder, "use_c2_ori_delta", False)
+            and getattr(self.obs_encoder, "use_target_ori", True)
+            and ("obj_ori_b" in raw_obs)
+            and ("target_obj_ori_b" in raw_obs)
+        ):
+            o6 = raw_obs["obj_ori_b"].to(dtype=self.dtype)
+            t6 = raw_obs["target_obj_ori_b"].to(dtype=self.dtype)
+            c_o, s_o = o6[..., 0:1], o6[..., 2:3]
+            c_t, s_t = t6[..., 0:1], t6[..., 2:3]
+            cos_d = c_o * c_t + s_o * s_t
+            sin_d = c_o * s_t - s_o * c_t
+            norm_sq = cos_d * cos_d + sin_d * sin_d + 1e-8
+            cos_2d = (cos_d * cos_d - sin_d * sin_d) / norm_sq
+            sin_2d = (2.0 * sin_d * cos_d) / norm_sq
+            dpsi_c2 = 0.5 * torch.atan2(sin_2d, cos_2d)
+            parts.extend([
+                sin_2d,
+                0.5 * (1.0 - cos_2d),
+                torch.tanh(dpsi_c2 / 0.25),
+            ])
+        goal_delta = torch.cat(parts, dim=-1)
         out = dict(nobs)
         out["goal_delta"] = goal_delta
         return out
 
-    def predict_action(self, obs_dict: Dict[str, torch.Tensor], output_path: str = None) -> Dict[str, torch.Tensor]:
+    def predict_action(
+        self,
+        obs_dict: Dict[str, torch.Tensor],
+        output_path: str = None,
+        drop_last_action: bool = False,
+    ) -> Dict[str, torch.Tensor]:
         """
         obs_dict: must include "obs" key
         action_pred: predicted action
@@ -166,6 +225,7 @@ class Generator(ModuleAttrMixin):
         nsample, all_timestep_attention_maps = self.conditional_sample(
             cond=obs_tokens,
             gen_attn_map=True if output_path is not None else False,
+            drop_last_action=drop_last_action,
             **self.kwargs)
 
         # unnormalize prediction
@@ -246,6 +306,10 @@ class Generator(ModuleAttrMixin):
                 nobs['last_action'] = nobs['last_action'] + torch.randn_like(nobs['last_action']) * self.last_action_noise_std
             if self.obj_ori_noise_std > 0.0 and 'obj_ori_b' in nobs:
                 nobs['obj_ori_b'] = nobs['obj_ori_b'] + torch.randn_like(nobs['obj_ori_b']) * self.obj_ori_noise_std
+            if self.obj_ori_noise_std > 0.0 and getattr(self.obs_encoder, 'use_target_ori', True) and 'target_obj_ori_b' in nobs:
+                nobs['target_obj_ori_b'] = (
+                    nobs['target_obj_ori_b'] + torch.randn_like(nobs['target_obj_ori_b']) * (0.5 * self.obj_ori_noise_std)
+                )
         # nobs = batch['obs']
         nactions = self.normalizer['action'].normalize(batch['action'])
         trajectory = nactions

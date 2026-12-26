@@ -183,6 +183,7 @@ def test_yaw_free_c2_generator() -> None:
         num_inference_steps=4,
         n_layer=2,
         n_head=4,
+        use_attn_mask=True,
         obj_pos_noise_std=0.02,
         obj_ori_noise_std=0.03,
         target_pos_noise_std=0.015,
@@ -220,6 +221,15 @@ def test_yaw_free_c2_generator() -> None:
     t1 = gen.obs_encoder(n1, training=False)
     t2 = gen.obs_encoder(n2, training=False)
     assert torch.allclose(t1, t2, atol=1e-6), "Yaw-free encoder still depends on target_obj_ori_b!"
+
+    # 2b. Inference-time `drop_last_action=True` makes prediction strictly invariant to `last_action`!
+    obs3 = {k: v.clone() for k, v in batch["obs"].items()}
+    obs3["last_action"] = -obs3["last_action"] * 2.5 + 0.7
+    torch.manual_seed(123)
+    p1 = gen.predict_action(obs1, drop_last_action=True)
+    torch.manual_seed(123)
+    p3 = gen.predict_action(obs3, drop_last_action=True)
+    assert torch.allclose(p1, p3, atol=1e-5), f"drop_last_action=True leaked last_action: {(p1 - p3).abs().max()}"
 
     # 3. C2 parity between sugar_il_wrapper and process_tracker_rollout numpy helper
     q_a = _yaw_quat_t(145.0).unsqueeze(1)  # (1, 1, 4), r00 < 0
@@ -290,6 +300,7 @@ def test_v35_660_dataset_specs_and_synthesis() -> None:
 def test_legacy_v34b_checkpoints_backward_compat() -> None:
     trk_p = _FUSION_ROOT / "outputs" / "CarryBox_sm_v3_4b_ft" / "ckpts" / "tracker.pt"
     gen_p = _FUSION_ROOT / "outputs" / "CarryBox_sm_v3_4b_ft" / "ckpts" / "generator_54d_v3_4_goaldelta.ckpt"
+    gen_v35_p = _FUSION_ROOT / "outputs" / "CarryBox_sm_v3_5_omni" / "ckpts" / "generator_48d_v3_5_omni.ckpt"
     if trk_p.is_file():
         pol = load_supermimic_policy(trk_p, device="cpu")
         assert pol.empty_obj_mask is False and pol.c2_canonicalize_obj is False
@@ -297,7 +308,216 @@ def test_legacy_v34b_checkpoints_backward_compat() -> None:
         assert out.shape == (1, 29) and torch.all(torch.isfinite(out))
     if gen_p.is_file():
         gw = GeneratorWrapper.load(str(gen_p), device="cpu")
-        assert gw.use_target_ori is True and gw.c2_canonicalize_obj is False
+        assert gw.use_target_ori is True and gw.c2_canonicalize_obj is False and gw.c2_canonicalize_target is False
+    if gen_v35_p.is_file():
+        gw35 = GeneratorWrapper.load(str(gen_v35_p), device="cpu")
+        assert gw35.use_target_ori is False and gw35.c2_canonicalize_obj is True and gw35.c2_canonicalize_target is False
+
+
+def test_v35b_c2_target_ori_and_surgical_warmstart() -> None:
+    import dill
+    from omegaconf import OmegaConf
+    from sugar_il.policy.generator import surgically_expand_generator_state_dict
+    from sugar_il.wrapper.sugar_il_wrapper import fold_target_rot6d_c2_to_obj_np as _fold_target_rot6d_c2_to_obj_np
+
+    torch.manual_seed(7)
+    shape_meta = {"obs": {"n_obs_steps": 1}, "action": {"shape": [36], "horizon": 8}}
+
+    # 1. Base 48D Yaw-Free (10-D goal_delta) Generator -> save checkpoint for surgical warm-start
+    enc_48 = GeneratorStateObsEncoder(
+        shape_meta=shape_meta,
+        feature_dim=64,
+        use_last_action=True,
+        use_target=True,
+        use_proprio=False,
+        use_goal_delta=True,
+        use_target_ori=False,
+        use_c2_ori_delta=False,
+    )
+    sched_48 = DDIMScheduler(num_train_timesteps=20, beta_schedule="squaredcos_cap_v2", prediction_type="epsilon")
+    gen_48 = Generator(
+        shape_meta=shape_meta,
+        noise_scheduler=sched_48,
+        obs_encoder=enc_48,
+        num_inference_steps=4,
+        n_layer=2,
+        n_head=4,
+        use_attn_mask=True,
+    )
+    B = 6
+    q_obj = _yaw_quat_t(20.0).unsqueeze(1).repeat(B, 1, 1)
+    q_tgt = _yaw_quat_t(55.0).unsqueeze(1).repeat(B, 1, 1)
+    q_tgt_180 = quat_mul(_yaw_quat_t(55.0), _yaw_quat_t(180.0)).unsqueeze(1).repeat(B, 1, 1)
+    q_tgt_other = _yaw_quat_t(-15.0).unsqueeze(1).repeat(B, 1, 1)
+
+    o6 = GeneratorWrapper.quat_to_6d_rotation_col(q_obj)
+    t6 = GeneratorWrapper.quat_to_6d_rotation_col(q_tgt)
+    t6_180 = GeneratorWrapper.quat_to_6d_rotation_col(q_tgt_180)
+    assert np.allclose(_fold_target_rot6d_c2_to_obj_np(o6.numpy(), t6.numpy()), _fold_target_rot6d_c2_to_obj_np(o6.numpy(), t6_180.numpy()), atol=1e-6)
+
+    fake_data = {
+        "obj_pos_b": torch.randn(B, 1, 3),
+        "obj_ori_b": o6,
+        "target_obj_pos_b": torch.randn(B, 1, 3),
+        "target_obj_ori_b": torch.cat([t6[:3], -t6[3:]], dim=0),
+        "last_action": torch.randn(B, 1, 36),
+        "action": torch.randn(B, 8, 36),
+    }
+    norm = LinearNormalizer()
+    norm.fit({k: v.reshape(-1, v.shape[-1]) for k, v in fake_data.items()})
+    gen_48.set_normalizer(norm)
+    gen_48.eval()
+
+    with tempfile.TemporaryDirectory() as td:
+        base_ckpt = Path(td) / "base_48d.ckpt"
+        cfg_48 = OmegaConf.create({
+            "n_obs_steps": 1,
+            "n_action_steps": 8,
+            "use_target": True,
+            "use_last_action": True,
+            "use_proprio": False,
+            "use_goal_delta": True,
+            "use_c2_ori_delta": False,
+            "use_target_ori": False,
+            "c2_canonicalize_obj": True,
+            "c2_canonicalize_target": False,
+            "training": {"use_ema": True, "seed": 7, "resume": False},
+            "policy": {"start_ckpt_path": None},
+        })
+        with open(base_ckpt, "wb") as f:
+            torch.save({"cfg": cfg_48, "state_dicts": {"model": gen_48.state_dict(), "ema_model": gen_48.state_dict()}, "pickles": {}}, f, pickle_module=dill)
+
+        # 2. Surgically warm-start 54D C2-Ori (13-D goal_delta) Generator from 48D base_ckpt!
+        enc_54 = GeneratorStateObsEncoder(
+            shape_meta=shape_meta,
+            feature_dim=64,
+            use_last_action=True,
+            use_target=True,
+            use_proprio=False,
+            use_goal_delta=True,
+            use_target_ori=True,
+            use_c2_ori_delta=True,
+        )
+        sched_54 = DDIMScheduler(num_train_timesteps=20, beta_schedule="squaredcos_cap_v2", prediction_type="epsilon")
+        gen_54 = Generator(
+            shape_meta=shape_meta,
+            noise_scheduler=sched_54,
+            obs_encoder=enc_54,
+            num_inference_steps=4,
+            n_layer=2,
+            n_head=4,
+            use_attn_mask=True,
+        )
+        merged_sd, expanded = surgically_expand_generator_state_dict(gen_54.state_dict(), gen_48.state_dict())
+        assert len(expanded) == 2, f"Expected 2 expanded encoder layers, got {expanded}"
+        gen_54.load_state_dict(merged_sd, strict=True)
+        gen_54.set_normalizer(norm)
+        gen_54.eval()
+        cfg_54 = OmegaConf.create({
+            "n_obs_steps": 1,
+            "n_action_steps": 8,
+            "use_target": True,
+            "use_last_action": True,
+            "use_proprio": False,
+            "use_goal_delta": True,
+            "use_c2_ori_delta": True,
+            "use_target_ori": True,
+            "c2_canonicalize_obj": True,
+            "c2_canonicalize_target": True,
+            "training": {"use_ema": True, "seed": 7, "resume": False},
+            "policy": {
+                "shape_meta": shape_meta,
+                "noise_scheduler": {
+                    "_target_": "diffusers.DDIMScheduler",
+                    "num_train_timesteps": 20,
+                    "beta_start": 0.0001,
+                    "beta_end": 0.02,
+                    "beta_schedule": "squaredcos_cap_v2",
+                    "clip_sample": True,
+                    "set_alpha_to_one": True,
+                    "steps_offset": 0,
+                    "prediction_type": "epsilon",
+                },
+                "obs_encoder": {
+                    "feature_dim": 64,
+                    "use_goal_delta": True,
+                    "use_target_ori": True,
+                    "use_c2_ori_delta": True,
+                },
+                "num_inference_steps": 4,
+                "n_layer": 2,
+                "n_head": 4,
+                "p_drop_attn": 0.1,
+                "use_attn_mask": True,
+            },
+        })
+        assert gen_54.obs_encoder.target_state_net[0].in_features == 9
+        assert gen_54.obs_encoder.goal_delta_net[0].in_features == 13
+
+        # 2a. Zero-disturbance step-0 equivalence: before gradient updates, 54D prediction == 48D prediction!
+        obs_eval = {k: v.clone() for k, v in fake_data.items() if k != "action"}
+        torch.manual_seed(999)
+        pred_48 = gen_48.predict_action(obs_eval)
+        torch.manual_seed(999)
+        pred_54 = gen_54.predict_action(obs_eval)
+        assert torch.allclose(pred_48, pred_54, atol=1e-5), f"Warm-start disturbed step-0 output: {(pred_48 - pred_54).abs().max()}"
+
+        # 2b. Step-1 gradient flow into newly expanded orientation columns (`[:, 3:9]` and `[:, 10:13]`)
+        gen_54.train()
+        loss_54 = gen_54.compute_loss({"obs": obs_eval, "action": fake_data["action"]}, training=True)
+        loss_54.backward()
+        g_tgt_new = gen_54.obs_encoder.target_state_net[0].weight.grad[:, 3:9]
+        g_del_new = gen_54.obs_encoder.goal_delta_net[0].weight.grad[:, 10:13]
+        assert g_tgt_new is not None and float(g_tgt_new.abs().max()) > 1e-6, "Zero gradient on new target_ori columns!"
+        assert g_del_new is not None and float(g_del_new.abs().max()) > 1e-6, "Zero gradient on new c2_ori_delta columns!"
+
+        # 3. Verify GeneratorWrapper exact C2 180-deg target invariance + sensitivity to 70-deg target rotation
+        # Inject non-zero random weights into orientation columns so orientation actively modulates tokens
+        with torch.no_grad():
+            gen_54.obs_encoder.target_state_net[0].weight[:, 3:9].normal_(0.0, 0.25)
+            gen_54.obs_encoder.goal_delta_net[0].weight[:, 10:13].normal_(0.0, 0.25)
+        gen_54.eval()
+        c2_ckpt = Path(td) / "v35b_c2ori.ckpt"
+        with open(c2_ckpt, "wb") as f:
+            torch.save({"cfg": cfg_54, "state_dicts": {"model": gen_54.state_dict(), "ema_model": gen_54.state_dict()}, "pickles": {}}, f, pickle_module=dill)
+
+        gw_c2 = GeneratorWrapper.load(str(c2_ckpt), device="cpu")
+        assert gw_c2.use_target_ori is True and gw_c2.c2_canonicalize_target is True and gw_c2.use_c2_ori_delta is True
+        g_obs_0 = GeneratorObs(
+            obj_pos_b=fake_data["obj_pos_b"],
+            obj_ori_b=q_obj,
+            joint_pos=torch.zeros(B, 1, 29),
+            project_gravity=torch.tensor([0.0, 0.0, -1.0]).view(1, 1, 3).repeat(B, 1, 1),
+            target_obj_pos_b=fake_data["target_obj_pos_b"],
+            target_obj_ori_b=q_tgt,
+            last_command=fake_data["last_action"],
+        )
+        g_obs_180 = GeneratorObs(
+            obj_pos_b=fake_data["obj_pos_b"],
+            obj_ori_b=q_obj,
+            joint_pos=torch.zeros(B, 1, 29),
+            project_gravity=torch.tensor([0.0, 0.0, -1.0]).view(1, 1, 3).repeat(B, 1, 1),
+            target_obj_pos_b=fake_data["target_obj_pos_b"],
+            target_obj_ori_b=q_tgt_180,
+            last_command=fake_data["last_action"],
+        )
+        g_obs_diff = GeneratorObs(
+            obj_pos_b=fake_data["obj_pos_b"],
+            obj_ori_b=q_obj,
+            joint_pos=torch.zeros(B, 1, 29),
+            project_gravity=torch.tensor([0.0, 0.0, -1.0]).view(1, 1, 3).repeat(B, 1, 1),
+            target_obj_pos_b=fake_data["target_obj_pos_b"],
+            target_obj_ori_b=q_tgt_other,
+            last_command=fake_data["last_action"],
+        )
+        torch.manual_seed(42)
+        act_0 = gw_c2.predict(g_obs_0)
+        torch.manual_seed(42)
+        act_180 = gw_c2.predict(g_obs_180)
+        torch.manual_seed(42)
+        act_diff = gw_c2.predict(g_obs_diff)
+        assert torch.allclose(act_0, act_180, atol=1e-5), f"C2 180-deg target was not invariant: {(act_0 - act_180).abs().max()}"
+        assert float((act_0 - act_diff).abs().max()) > 1e-3, "C2-Ori Generator ignored 70-deg target yaw difference!"
 
 
 if __name__ == "__main__":
@@ -311,4 +531,6 @@ if __name__ == "__main__":
     print("[PASS] test_v35_660_dataset_specs_and_synthesis")
     test_legacy_v34b_checkpoints_backward_compat()
     print("[PASS] test_legacy_v34b_checkpoints_backward_compat")
-    print("ALL v3.5 UPGRADE TESTS PASSED!")
+    test_v35b_c2_target_ori_and_surgical_warmstart()
+    print("[PASS] test_v35b_c2_target_ori_and_surgical_warmstart")
+    print("ALL v3.5 & v3.5b UPGRADE TESTS PASSED!")

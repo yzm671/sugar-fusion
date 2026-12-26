@@ -1,0 +1,614 @@
+"""Comprehensive Offline Deployment, Safety Invariant & Zero-PyTorch ONNX Closed-Loop Test Suite (`TC-01` ~ `TC-09`).
+
+Verifies every hard invariant from `AI_CONTEXT_G1_SIM2REAL_ISSUES_AND_INVARIANTS.md` (`INV-01` ~ `INV-12`)
+without requiring real Unitree G1 hardware or ROS 2:
+  - TC-01: Python 3.8.10 AST compatibility on all onboard deployment modules (`INV-01`)
+  - TC-02: `SafetyGuard` hard-fault survival trips, slew clamp & uniform `kd=8.0` damping (`INV-03/04/05`)
+  - TC-03: `5_session` `PRE_HANGING -> GROUND_VERIFY (press c calib) -> SEARCH_AND_STAND (1.5s settle)` (`INV-05/06`)
+  - TC-04: `INV-08` minimum `>= 0.55 m` net carry distance guard vs `--move_xy 0.90 0`
+  - TC-05: Mid-approach box relocation re-anchor, 6-frame dropout recovery & holding reacquire block (`ISS-08 / INV-10`)
+  - TC-06: Dual-state `PAUSED_STAND` (empty full-stand vs holding arms-locked SDK `15..28` + `contact=1.0`) & `AsyncPlanner` (`INV-07/10`)
+  - TC-07: Global `o` / remote `L2+B` 1-frame damping + `run.npz` black-box persistence (`INV-04/05`)
+  - TC-08: Zero-PyTorch ONNX (`tracker.onnx` + `generator_*.onnx`) closed-loop MuJoCo carry verification
+  - TC-09: `orin_check` latency budgets + `build_g1_runner_bundle` tarball & `SHA256SUMS` self-verification (`INV-11/12`)
+  - TC-10: `ShmGemini335Reader` binary roundtrip & `GeminiLiveVisionAdapter` online `GROUND_VERIFY` calibration (`+1.30°/+5.52°`)
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+from pathlib import Path
+import struct
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+
+import numpy as np
+
+_FUSION_ROOT = Path(__file__).resolve().parents[1]
+if str(_FUSION_ROOT) not in sys.path:
+    sys.path.insert(0, str(_FUSION_ROOT))
+
+from scripts.sim2real.build_g1_runner_bundle import build_bundle  # noqa: E402
+from scripts.sim2real.depth_box_perception import BoxDetectionResult  # noqa: E402
+from scripts.sim2real.deploy_g1_onboard import (  # noqa: E402
+    GeminiLiveVisionAdapter,
+    LowStateSnapshot,
+    OnboardSessionFSM,
+    REMOTE_BIT_B,
+    REMOTE_BIT_L2,
+    SessionConfig,
+    ShmGemini335Reader,
+    compose_calibrated_gemini_extrinsic,
+    load_local_gemini_calib_rpy_deg,
+)
+from scripts.sim2real.gemini335_camera import (  # noqa: E402
+    GEMINI335_D2C_848X480,
+    Gemini335D2CFrame,
+    meters_to_depth_y16_mm,
+)
+from scripts.sim2real.kinematics_np import G1NumpyKinematics, make_se3, quat_to_rotmat_np, sugar_rot6d_from_quat_np  # noqa: E402
+from scripts.sim2real.orin_check import benchmark_runtime, check_bundle_integrity, check_py38_ast  # noqa: E402
+from scripts.sim2real.policy_runtime import (  # noqa: E402
+    AsyncPlanner,
+    OnboardRuntimeConfig,
+    OnnxGeneratorBackend,
+    OnnxTrackerBackend,
+    PolicyRuntime,
+    RuntimeStepInput,
+)
+from scripts.sim2real.pose_fusion_fsm import BoxPoseFusionFSM  # noqa: E402
+from scripts.sim2real.safety_guard import SafetyGuard, SafetyGuardConfig, compute_damping_kd_sdk  # noqa: E402
+
+
+def _load_onnx_runtime(enable_avoidance: bool = False) -> PolicyRuntime:
+    onnx_dir = _FUSION_ROOT / "sim2real" / "models" / "v35b_onnx"
+    tracker = OnnxTrackerBackend(onnx_dir / "tracker.onnx", onnx_dir / "tracker_meta.json", intra_threads=2)
+    generator = OnnxGeneratorBackend(
+        onnx_dir / "generator_obs_encoder.onnx",
+        onnx_dir / "generator_denoiser.onnx",
+        onnx_dir / "generator_meta.json",
+        ddim_steps=4,
+        intra_threads=2,
+    )
+    return PolicyRuntime(tracker, generator, OnboardRuntimeConfig(enable_avoidance=enable_avoidance), seed=0)
+
+
+def _make_lowstate(
+    q_sdk: np.ndarray,
+    *,
+    qd_sdk: np.ndarray | None = None,
+    imu_quat: np.ndarray | None = None,
+    age_ms: float = 2.0,
+    remote_keys: int = 0,
+    t_s: float = 1.0,
+) -> LowStateSnapshot:
+    return LowStateSnapshot(
+        valid=True,
+        timestamp_s=t_s,
+        age_ms=age_ms,
+        q_sdk=np.asarray(q_sdk, dtype=np.float64).copy(),
+        qd_sdk=(np.zeros(29, dtype=np.float64) if qd_sdk is None else np.asarray(qd_sdk, dtype=np.float64).copy()),
+        imu_quat_wxyz=(
+            np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            if imu_quat is None
+            else np.asarray(imu_quat, dtype=np.float64).copy()
+        ),
+        imu_gyro_b=np.zeros(3, dtype=np.float64),
+        remote_keys=int(remote_keys),
+    )
+
+
+def _make_det(pos_b: tuple[float, float, float], conf: float = 0.90) -> BoxDetectionResult:
+    q = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    return BoxDetectionResult(
+        valid=True,
+        obj_pos_b=np.array(pos_b, dtype=np.float64),
+        obj_quat_b=q,
+        obj_ori_6d=sugar_rot6d_from_quat_np(q),
+        confidence=float(conf),
+        num_cluster_points=120,
+        mode="top_rect",
+    )
+
+
+class TestSim2RealDeployment(unittest.TestCase):
+    """End-to-end offline deployment & invariant regression suite."""
+
+    def test_tc01_python38_ast_compatibility(self) -> None:
+        res = check_py38_ast(_FUSION_ROOT)
+        self.assertTrue(res["ok"], "Py3.8 AST failures: %s" % res["failures"])
+        # Also check this test file itself (`INV-01`)
+        ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__, feature_version=(3, 8))
+
+    def test_tc02_safety_guard_hard_faults_and_damping(self) -> None:
+        kd = compute_damping_kd_sdk()
+        self.assertEqual(kd.shape, (29,))
+        self.assertTrue(np.allclose(kd, 8.0))
+
+        guard = SafetyGuard(SafetyGuardConfig())
+        q0 = np.zeros(29, dtype=np.float64)
+        qd0 = np.zeros(29, dtype=np.float64)
+        kp = np.full(29, 100.0, dtype=np.float64)
+        kd_run = np.full(29, 4.0, dtype=np.float64)
+        q_ok = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        # Normal command passes and obeys per-step slew limit
+        guard.reset(q0)
+        r_ok = guard.filter_command(
+            q_cmd_sdk=np.full(29, 1.0), kp_sdk=kp, kd_sdk=kd_run, imu_quat_wxyz=q_ok, q_meas_sdk=q0, qd_meas_sdk=qd0, lowstate_age_ms=5.0
+        )
+        self.assertTrue(r_ok.ok and (not r_ok.hard_fault))
+        self.assertLessEqual(float(np.max(np.abs(r_ok.q_target_sdk - q0))), 0.45 + 1e-6)
+
+        # Hard fault 1: Roll > 45 deg -> immediate kp=0, kd=8.0 damping
+        guard.reset(q0)
+        ang = math.radians(52.0)
+        q_roll = np.array([math.cos(0.5 * ang), math.sin(0.5 * ang), 0.0, 0.0], dtype=np.float64)
+        r_roll = guard.filter_command(
+            q_cmd_sdk=q0, kp_sdk=kp, kd_sdk=kd_run, imu_quat_wxyz=q_roll, q_meas_sdk=q0, qd_meas_sdk=qd0, lowstate_age_ms=5.0
+        )
+        self.assertTrue(r_roll.hard_fault and "roll_exceeded" in r_roll.fault_reason)
+        self.assertTrue(np.allclose(r_roll.kp_sdk, 0.0) and np.allclose(r_roll.kd_sdk, 8.0))
+
+        # Hard fault 2: LowState timeout > 100 ms
+        guard.reset(q0)
+        r_to = guard.filter_command(
+            q_cmd_sdk=q0, kp_sdk=kp, kd_sdk=kd_run, imu_quat_wxyz=q_ok, q_meas_sdk=q0, qd_meas_sdk=qd0, lowstate_age_ms=115.0
+        )
+        self.assertTrue(r_to.hard_fault and "lowstate_timeout" in r_to.fault_reason)
+
+        # Hard fault 3: Joint velocity > 28 rad/s
+        guard.reset(q0)
+        qd_bad = np.zeros(29, dtype=np.float64)
+        qd_bad[3] = 30.5
+        r_vel = guard.filter_command(
+            q_cmd_sdk=q0, kp_sdk=kp, kd_sdk=kd_run, imu_quat_wxyz=q_ok, q_meas_sdk=q0, qd_meas_sdk=qd_bad, lowstate_age_ms=5.0
+        )
+        self.assertTrue(r_vel.hard_fault and "joint_vel_exceeded" in r_vel.fault_reason)
+
+        # Hard fault 4: NaN command
+        guard.reset(q0)
+        q_nan = q0.copy()
+        q_nan[0] = float("nan")
+        r_nan = guard.filter_command(
+            q_cmd_sdk=q_nan, kp_sdk=kp, kd_sdk=kd_run, imu_quat_wxyz=q_ok, q_meas_sdk=q0, qd_meas_sdk=qd0, lowstate_age_ms=5.0
+        )
+        self.assertTrue(r_nan.hard_fault and "nan" in r_nan.fault_reason)
+
+    def test_tc03_tc04_session_workflow_calib_settle_and_min_move_guard(self) -> None:
+        rt = _load_onnx_runtime(enable_avoidance=False)
+        q0 = rt.default_q_sdk.astype(np.float64)
+        T_eye = np.eye(4, dtype=np.float64)
+        T_eye[2, 3] = 0.76
+        with tempfile.TemporaryDirectory() as td:
+            calib_p = Path(td) / "gemini335_calib.yaml"
+            # Case A: Static target too close (`0.13 m < 0.55 m`, `ISS-01 / INV-08`) MUST refuse start without damping!
+            fsm = OnboardSessionFSM(
+                rt,
+                SafetyGuard(),
+                BoxPoseFusionFSM(),
+                G1NumpyKinematics(),
+                SessionConfig(static_target_pos_w=(1.13, 0.0, 0.14), box_settle_sec=0.10),
+                calib_path=calib_p,
+            )
+            # Stay in PRE_HANGING for 150 steps -> NEVER auto-damps (`INV-05`)
+            for i in range(150):
+                res = fsm.step(lowstate=_make_lowstate(q0, t_s=0.02 * i), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=False)
+                self.assertFalse(res.hard_fault)
+            self.assertEqual(fsm.state, "PRE_HANGING")
+
+            # Press Enter -> GROUND_VERIFY -> press 'c' -> writes gemini335_calib.yaml -> SEARCH_AND_STAND
+            fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=False, key_pressed="enter")
+            self.assertEqual(fsm.state, "GROUND_VERIFY")
+            fsm.step(
+                lowstate=_make_lowstate(q0),
+                T_W_torso=T_eye,
+                lio_age_ms=10.0,
+                vision_det=None,
+                has_new_vision_frame=False,
+                key_pressed="c",
+                on_calibrate_ground=lambda: (True, 0.04, 0.003, (1.30, 5.52, 0.0)),
+            )
+            self.assertEqual(fsm.state, "SEARCH_AND_STAND")
+            self.assertTrue(calib_p.exists())
+            self.assertAlmostEqual(load_local_gemini_calib_rpy_deg(calib_p)[1], 5.52, places=2)
+
+            # Feed stationary valid box at x=1.00 m -> target at 1.13 m (gdist=0.13 < 0.55) -> MUST refuse start!
+            det_box = _make_det((1.00, 0.0, -0.62), conf=0.92)
+            for _ in range(12):
+                res = fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=det_box, has_new_vision_frame=True)
+                self.assertFalse(res.hard_fault)
+            self.assertEqual(fsm.state, "SEARCH_AND_STAND")
+            self.assertIn("REFUSED", fsm.last_alert)
+
+            # Switch to default `--move_xy 0.90 0` (`INV-08`) -> starts CARRY_ACTIVE cleanly after settle window!
+            fsm.cfg.static_target_pos_w = None
+            fsm.cfg.move_xy = (0.90, 0.0)
+            for _ in range(8):
+                fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=det_box, has_new_vision_frame=True)
+            self.assertEqual(fsm.state, "CARRY_ACTIVE")
+            self.assertAlmostEqual(float(rt.target_pos_w[0]), 1.90, places=2)
+        rt.close()
+
+    def test_tc05_tc06_tc07_reacquire_dual_pause_async_mutex_and_estop(self) -> None:
+        # 1. AsyncPlanner strict single-thread mutual exclusion (`INV-07`)
+        def _slow_predict(**kwargs: object) -> np.ndarray:
+            time.sleep(0.05)
+            return np.zeros((36, 36), dtype=np.float32)
+
+        ap = AsyncPlanner(_slow_predict)
+        self.assertTrue(ap.can_request())
+        self.assertTrue(ap.request(10, {}))
+        self.assertFalse(ap.can_request())
+        self.assertFalse(ap.request(11, {}))
+        ap.cancel()
+        time.sleep(0.08)
+        self.assertIsNone(ap.poll())  # Cancelled result discarded cleanly!
+        self.assertTrue(ap.can_request())
+        ap.close()
+
+        # 2. Mid-approach relocation + 6-frame dropout + holding-box reacquire block + dual-state pause + `o`/L2+B
+        rt = _load_onnx_runtime(enable_avoidance=False)
+        q0 = rt.default_q_sdk.astype(np.float64)
+        T_eye = np.eye(4, dtype=np.float64)
+        T_eye[2, 3] = 0.76
+        fsm = OnboardSessionFSM(rt, SafetyGuard(), BoxPoseFusionFSM(), G1NumpyKinematics(), SessionConfig(box_settle_sec=0.06))
+        fsm.state = "SEARCH_AND_STAND"
+        rt.init_history_from_measurement(q0, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+
+        det1 = _make_det((0.90, 0.0, -0.62))
+        for _ in range(5):
+            fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=det1, has_new_vision_frame=True)
+        self.assertEqual(fsm.state, "CARRY_ACTIVE")
+
+        # Relocate box by +0.30 m laterally -> re-anchors target without damping (`ISS-08`)
+        det_moved = _make_det((0.90, 0.30, -0.62))
+        fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=det_moved, has_new_vision_frame=True)
+        self.assertEqual(fsm.state, "CARRY_ACTIVE")
+        self.assertAlmostEqual(float(rt.target_pos_w[1]), 0.30, places=2)
+
+        # Lose box for 6 consecutive frames -> returns to SEARCH_AND_STAND + requests reacquire (`ISS-08`)
+        for _ in range(6):
+            res = fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=True)
+            self.assertFalse(res.hard_fault)
+        self.assertEqual(fsm.state, "SEARCH_AND_STAND")
+        self.assertTrue(fsm.reacquire_requested)
+
+        # Simulate holding box (`BLIND_FK_LOCK`) + pressing `p` -> arms SDK 15..28 MUST stay locked & contact=1.0 (`INV-10`)
+        fsm.state = "CARRY_ACTIVE"
+        fsm.fusion.state = "BLIND_FK_LOCK"
+        rt.has_lifted_box = True
+        grasp_cmd_bfs = rt.build_stand_cmd_bfs(rt.default_q_pol, contact=1.0)
+        grasp_cmd_bfs[:29][rt.arm_mask_bfs] = 0.77  # Distinct arm clamp posture
+        rt.current_cmd_36_bfs = grasp_cmd_bfs.copy()
+        rt.current_cmd_36_pol = rt._bfs_cmd_to_pol(grasp_cmd_bfs)
+
+        fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=True, key_pressed="p")
+        self.assertEqual(fsm.state, "PAUSED_STAND")
+        self.assertTrue(fsm.reacquire_blocked)
+        self.assertTrue(rt.pause_holding_box)
+        # Step 45 times to finish posture ramp: arms MUST remain locked at 0.77 and contact MUST stay 1.0!
+        for _ in range(45):
+            fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=False)
+        self.assertTrue(np.allclose(rt.current_cmd_36_bfs[:29][rt.arm_mask_bfs], 0.77, atol=1e-5))
+        self.assertAlmostEqual(float(rt.current_cmd_36_bfs[35]), 1.0, places=5)
+
+        # Press `p` again -> resumes CARRY_ACTIVE directly with `has_lifted_box=True`
+        fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=False, key_pressed="p")
+        self.assertEqual(fsm.state, "CARRY_ACTIVE")
+        self.assertTrue(rt.has_lifted_box)
+
+        # Remote `L2+B` instant 1-frame damping + `run.npz` black-box persistence (`INV-04/05`)
+        res_stop = fsm.step(
+            lowstate=_make_lowstate(q0, remote_keys=(REMOTE_BIT_L2 | REMOTE_BIT_B)),
+            T_W_torso=T_eye,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+        )
+        self.assertEqual(fsm.state, "DAMPING_HOLD")
+        self.assertTrue(np.allclose(res_stop.kp_sdk, 0.0) and np.allclose(res_stop.kd_sdk, 8.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            npz_p = fsm.save_run_npz(Path(td) / "run.npz")
+            with np.load(str(npz_p)) as data:
+                for k in ("t_s", "fsm_state", "q_sdk", "q_cmd_sdk", "compute_ms", "fault_reason"):
+                    self.assertIn(k, data)
+                self.assertGreater(data["q_sdk"].shape[0], 50)
+        rt.close()
+
+    def test_tc08_zero_pytorch_onnx_closed_loop_mujoco_carry(self) -> None:
+        """Verify exported opset-16 ONNX models drive G1 through a complete lift + carry + place in 500Hz MuJoCo!"""
+        import mujoco
+        from scripts.sim2sim.scene_builder import build_mujoco_scene_xml
+
+        rt = _load_onnx_runtime(enable_avoidance=False)
+        xml_path, spec, _ = build_mujoco_scene_xml("CarryBox", descriptions_dir=_FUSION_ROOT / "descriptions")
+        mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
+        mj_data = mujoco.MjData(mj_model)
+        mujoco.mj_resetData(mj_model, mj_data)
+
+        from scripts.sim2real.kinematics_np import G1_29DOF_SDK_JOINT_NAMES, rotmat_to_quat_np, subtract_frame_transforms_np
+
+        sdk_qpos_adrs = [int(mj_model.jnt_qposadr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, n)]) for n in G1_29DOF_SDK_JOINT_NAMES]
+        sdk_dof_adrs = [int(mj_model.jnt_dofadr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, n)]) for n in G1_29DOF_SDK_JOINT_NAMES]
+        sdk_ctrl_ids = [int(mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_ACTUATOR, n)) for n in G1_29DOF_SDK_JOINT_NAMES]
+        pel_q = int(mj_model.jnt_qposadr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, "pelvis_freejoint")])
+        pel_v = int(mj_model.jnt_dofadr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, "pelvis_freejoint")])
+        obj_q = int(mj_model.jnt_qposadr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, "obj_freejoint")])
+        obj_v = int(mj_model.jnt_dofadr[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, "obj_freejoint")])
+        torso_bid = int(mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link"))
+        l_ank_bid = int(mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "left_ankle_roll_link"))
+        r_ank_bid = int(mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "right_ankle_roll_link"))
+
+        mj_data.qpos[pel_q : pel_q + 3] = [0.0, 0.0, 0.76]
+        mj_data.qpos[pel_q + 3 : pel_q + 7] = [1.0, 0.0, 0.0, 0.0]
+        mj_data.qpos[sdk_qpos_adrs] = rt.default_q_sdk
+        mj_data.qpos[obj_q : obj_q + 3] = [0.90, 0.0, 0.14]
+        mj_data.qpos[obj_q + 3 : obj_q + 7] = [1.0, 0.0, 0.0, 0.0]
+        mj_data.ctrl[sdk_ctrl_ids] = rt.default_q_sdk
+        mujoco.mj_forward(mj_model, mj_data)
+
+        rt.init_history_from_measurement(rt.default_q_sdk, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+        ok_t, _ = rt.set_target_world([1.85, 0.0, 0.14], [1.0, 0.0, 0.0, 0.0], box_pos_w=[0.90, 0.0, 0.14])
+        self.assertTrue(ok_t)
+
+        min_pz = 9.0
+        max_oz = 0.0
+        for s in range(1400):
+            q_sdk = mj_data.qpos[sdk_qpos_adrs].copy()
+            qd_sdk = mj_data.qvel[sdk_dof_adrs].copy()
+            rq = mj_data.qpos[pel_q + 3 : pel_q + 7].copy()
+            R_wp = quat_to_rotmat_np(rq)
+            proj_g = R_wp.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            ang_vel_b = mj_data.qvel[pel_v + 3 : pel_v + 6].copy()
+
+            t_p = mj_data.xpos[torso_bid].copy()
+            t_R = mj_data.xmat[torso_bid].reshape(3, 3).copy()
+            t_q = rotmat_to_quat_np(t_R)
+            T_W_torso = make_se3(t_R, t_p)
+            op_w = mj_data.qpos[obj_q : obj_q + 3].copy()
+            oq_w = mj_data.qpos[obj_q + 3 : obj_q + 7].copy()
+            op_b, oq_b = subtract_frame_transforms_np(t_p, t_q, op_w, oq_w)
+            o_spd = float(np.linalg.norm(mj_data.qvel[obj_v : obj_v + 3]))
+
+            inp = RuntimeStepInput(
+                q_sdk=q_sdk,
+                qd_sdk=qd_sdk,
+                base_ang_vel_b=ang_vel_b,
+                project_gravity_b=proj_g,
+                T_W_torso=T_W_torso,
+                obj_pos_b=op_b,
+                obj_quat_b=oq_b,
+                gen_obj_pos_b=op_b,
+                gen_obj_quat_b=oq_b,
+                est_obj_z_m=float(op_w[2]),
+                est_obj_speed_mps=o_spd,
+                pelvis_z_m=float(mj_data.qpos[pel_q + 2]),
+                max_ankle_z_m=float(max(mj_data.xpos[l_ank_bid, 2], mj_data.xpos[r_ank_bid, 2])),
+                fusion_state="VISION_TRACK",
+            )
+            # Simulate realistic 40 ms (2-step) async Generator latency in unpaced headless CPU loop
+            if rt.planner.is_pending() and rt.planner.pending_age_steps(rt.step_count) >= 2:
+                while rt.planner.is_pending():
+                    time.sleep(0.001)
+            out = rt.step(inp, active_carry=True, sync_first_plan=(s == 0))
+            mj_data.ctrl[sdk_ctrl_ids] = out.q_target_sdk
+            for _ in range(10):
+                mujoco.mj_step(mj_model, mj_data)
+            min_pz = min(min_pz, float(mj_data.qpos[pel_q + 2]))
+            max_oz = max(max_oz, float(mj_data.qpos[obj_q + 2]))
+            if out.is_latched:
+                break
+
+        final_dist_cm = float(np.linalg.norm(mj_data.qpos[obj_q : obj_q + 2] - np.array([1.85, 0.0]))) * 100.0
+        print(
+            "  [TC-08 Zero-PyTorch ONNX Closed-Loop] steps=%d latched=%s min_pz=%.3fm max_oz=%.3fm final_err=%.1fcm"
+            % (s + 1, rt.is_latched, min_pz, max_oz, final_dist_cm),
+            flush=True,
+        )
+        rt.close()
+        self.assertGreaterEqual(min_pz, 0.40)
+        self.assertGreater(max_oz, 0.55)
+        self.assertTrue(rt.is_latched)
+        self.assertLess(final_dist_cm, 20.0)
+
+    def test_tc09_orin_check_and_bundle_self_verification(self) -> None:
+        cfg_p = _FUSION_ROOT / "sim2real" / "configs" / "g1edu_u2_v6_v35b.yaml"
+        chk = benchmark_runtime(cfg_p, ddim_steps=4, n_tracker=40, n_gen=4)
+        print("  [TC-09 OrinCheck]", chk["metrics"], flush=True)
+        self.assertTrue(chk["ok"], "orin_check failed: %s" % chk)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            bundle_p, sha, n_files = build_bundle(td_p / "dist", root=_FUSION_ROOT)
+            self.assertTrue(bundle_p.exists())
+            self.assertEqual(len(sha), 64)
+            self.assertGreaterEqual(n_files, 20)
+            extract_dir = td_p / "unpacked"
+            with tarfile.open(str(bundle_p), "r:gz") as tf:
+                tf.extractall(str(extract_dir))
+            integ = check_bundle_integrity(extract_dir / "fusion-g1-runner")
+            self.assertTrue(integ["ok"], "Bundle integrity failed: %s" % integ)
+            self.assertEqual(integ["warnings"], [])
+
+    def test_tc10_live_vision_adapter_shm_and_ground_calibration(self) -> None:
+        """Verify SHM binary reader roundtrip + online ground calibration recovering `(roll=+1.30°, pitch=+5.52°)`."""
+        kin = G1NumpyKinematics().compute_state(np.zeros(29, dtype=np.float64), pelvis_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]))
+        spec = GEMINI335_D2C_848X480
+        true_rpy = (1.30, 5.52, 0.0)
+        T_true = compose_calibrated_gemini_extrinsic(true_rpy)
+
+        # Ray-cast a noiseless level floor plane `z_gt == kin.z_floor_in_g_torso` through the tilted camera!
+        uu, vv = np.meshgrid(np.arange(spec.width, dtype=np.float64), np.arange(spec.height, dtype=np.float64))
+        rays_opt = np.stack([(uu - spec.cx) / spec.fx, (vv - spec.cy) / spec.fy, np.ones_like(uu)], axis=-1)
+        R_gt_opt = kin.R_g_torso @ T_true[:3, :3]
+        cam_gt = kin.R_g_torso @ T_true[:3, 3]
+        ray_z_gt = rays_opt[..., 0] * R_gt_opt[2, 0] + rays_opt[..., 1] * R_gt_opt[2, 1] + rays_opt[..., 2] * R_gt_opt[2, 2]
+        denom = np.where(ray_z_gt < -1e-4, ray_z_gt, -1.0)
+        z_opt = (float(kin.z_floor_in_g_torso) - float(cam_gt[2])) / denom
+        depth_m = np.where((ray_z_gt < -1e-4) & (z_opt >= 0.45) & (z_opt <= 3.00), z_opt, 0.0).astype(np.float32)
+        depth_u16 = meters_to_depth_y16_mm(depth_m)
+        rgb_u8 = np.full((spec.height, spec.width, 3), 120, dtype=np.uint8)
+
+        with tempfile.TemporaryDirectory() as td:
+            shm_p = Path(td) / "fusion-gemini335-1000.v1"
+            hdr = struct.pack(
+                ShmGemini335Reader.HEADER_FMT,
+                b"FG35",
+                1,
+                7,
+                int(1.234e9),
+                spec.width,
+                spec.height,
+                1.0,
+                1,
+            )
+            shm_p.write_bytes(hdr + depth_u16.tobytes() + rgb_u8.tobytes())
+            reader = ShmGemini335Reader(str(shm_p))
+            frm = reader.get_latest_frame()
+            self.assertIsNotNone(frm)
+            assert frm is not None
+            self.assertEqual(frm.frame_index, 7)
+            self.assertEqual(frm.depth_m.shape, (480, 848))
+            self.assertIsNotNone(frm.color_rgb)
+
+            adapter = GeminiLiveVisionAdapter(calib_rpy_deg=(0.0, 0.0, 0.0), reader=reader)
+            # Before calibration: nominal extrinsic MUST flag large tilt (~5.6 deg > 1.0 deg)
+            chk0 = adapter.check_ground(kin)
+            self.assertIsNotNone(chk0)
+            assert chk0 is not None
+            self.assertTrue(chk0[0])
+            self.assertGreater(chk0[1], 4.5)
+
+            # Online press-`c` iterative calibration MUST recover `(+1.30°, +5.52°)` with residual `< 0.25°` & `< 5 mm`!
+            ok_cal, tilt_res, h_res, cal_rpy = adapter.calibrate_ground(kin)
+            print(
+                "  [TC-10 GroundCalib] ok=%s recovered_rpy=(%.2f, %.2f, %.2f)deg res_tilt=%.3fdeg res_h=%.1fmm"
+                % (ok_cal, cal_rpy[0], cal_rpy[1], cal_rpy[2], tilt_res, h_res * 1000.0),
+                flush=True,
+            )
+            self.assertTrue(ok_cal)
+            self.assertLess(tilt_res, 0.25)
+            self.assertLess(abs(h_res), 0.005)
+            self.assertAlmostEqual(cal_rpy[0], 1.30, delta=0.25)
+            self.assertAlmostEqual(cal_rpy[1], 5.52, delta=0.25)
+
+            # Verify reacquire_blocked protects cached prior when holding box (`INV-10`), whereas unblocked clears it!
+            adapter._last_valid_pos_b = np.array([0.85, 0.0, -0.60], dtype=np.float64)
+            adapter._last_valid_quat_b = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            adapter.poll_detection(kin, reacquire_requested=True, reacquire_blocked=True, frame=frm)
+            self.assertFalse(adapter.consumed_reacquire)
+            self.assertIsNotNone(adapter._last_valid_pos_b)
+
+            adapter.poll_detection(kin, reacquire_requested=True, reacquire_blocked=False, frame=frm)
+            self.assertTrue(adapter.consumed_reacquire)
+            self.assertIsNone(adapter._last_valid_pos_b)
+
+    def test_tc11_dual_process_virtual_g1_udp_shm_end_to_end(self) -> None:
+        """Launch VirtualG1 simulator + unmodified `deploy_g1_onboard.py` in 2 separate processes over UDP + LIO + SHM!"""
+        import subprocess
+        from scripts.sim2real.analyze_run_npz import analyze_run_npz
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            shm_p = td_p / "fusion-gemini335-1000.v1"
+            log_dir = td_p / "logs"
+            sum_p = td_p / "sim_truth.json"
+
+            # Use dedicated high ports so tests never collide with active services
+            p_ls, p_lc, p_lio = 29520, 29521, 29510
+            sim_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    str(_FUSION_ROOT / "scripts" / "sim2real" / "virtual_g1_sim_bridge.py"),
+                    "--transport",
+                    "udp",
+                    "--udp_lowstate_port",
+                    str(p_ls),
+                    "--udp_lowcmd_port",
+                    str(p_lc),
+                    "--lio_port",
+                    str(p_lio),
+                    "--shm_path",
+                    str(shm_p),
+                    "--preset",
+                    "straight",
+                    "--noise_scale",
+                    "0.5",
+                    "--max_sec",
+                    "8.0",
+                    "--summary_json",
+                    str(sum_p),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            dep_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    str(_FUSION_ROOT / "scripts" / "sim2real" / "deploy_g1_onboard.py"),
+                    "--lowlevel_transport",
+                    "udp",
+                    "--udp_lowstate_port",
+                    str(p_ls),
+                    "--udp_lowcmd_port",
+                    str(p_lc),
+                    "--lio_port",
+                    str(p_lio),
+                    "--camera_source",
+                    "shm",
+                    "--shm_path",
+                    str(shm_p),
+                    "--move_xy",
+                    "0.90",
+                    "0.0",
+                    "--auto_enter_after_sec",
+                    "0.6",
+                    "--max_sim_sec",
+                    "6.5",
+                    "--no_exit_prompt",
+                    "--log_dir",
+                    str(log_dir),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            dep_out, _ = dep_proc.communicate(timeout=45)
+            sim_out, _ = sim_proc.communicate(timeout=45)
+            self.assertEqual(dep_proc.returncode, 0, "deploy_g1_onboard failed:\n%s\nSIM:\n%s" % (dep_out, sim_out))
+            self.assertEqual(sim_proc.returncode, 0, "virtual_g1_sim_bridge failed:\n%s" % sim_out)
+
+            npz_files = list(log_dir.glob("session_*/run.npz"))
+            self.assertEqual(len(npz_files), 1, "Expected 1 run.npz, got %s\nOUT:\n%s" % (npz_files, dep_out))
+            rep = analyze_run_npz(npz_files[0], sum_p)
+            print(
+                "  [TC-11 Dual-Process Sim2Sim] states=%s steps=%d p99=%.2fms req/del=%d/%d min_pz_active=%.3fm"
+                % (
+                    "->".join(rep["state_sequence"]),
+                    rep["steps"],
+                    rep["compute_p99_ms"],
+                    rep["planner_req"],
+                    rep["planner_delivered"],
+                    rep["sim_truth"]["min_pelvis_z_active_m"],
+                ),
+                flush=True,
+            )
+            self.assertIn("GROUND_VERIFY", rep["state_sequence"])
+            self.assertIn("SEARCH_AND_STAND", rep["state_sequence"])
+            self.assertIn("CARRY_ACTIVE", rep["state_sequence"])
+            self.assertGreater(rep["planner_delivered"], 0)
+            self.assertGreater(rep["sim_truth"]["min_pelvis_z_active_m"], 0.45)
+            self.assertTrue(rep["sim_truth"]["got_any_cmd"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

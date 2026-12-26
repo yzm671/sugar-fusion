@@ -21,12 +21,15 @@ obs_as_cond: True
 use_last_action: True
 use_proprio: False
 use_goal_delta: False
+use_c2_ori_delta: False
 use_target: null
 use_target_ori: True
 c2_canonicalize_obj: False
+c2_canonicalize_target: False
 supports_stand_start: False
 terminal_upsample_steps: 0
 terminal_upsample_factor: 1
+ori_align_upsample_factor: 1
 num_epochs: null
 dataset_path: null
 log_path: null
@@ -58,6 +61,7 @@ policy:
     use_proprio: ${use_proprio}
     use_goal_delta: ${use_goal_delta}
     use_target_ori: ${use_target_ori}
+    use_c2_ori_delta: ${use_c2_ori_delta}
 
 
   num_inference_steps: 16
@@ -115,6 +119,8 @@ training:
   # EMA destroys performance when used with BatchNorm
   # replace BatchNorm with GroupNorm.
   use_ema: False
+  gpu_preload: False
+  compile_model: False
   # training loop control
   # in epochs
   rollout_every: 10
@@ -143,7 +149,7 @@ checkpoint:
     monitor_key: val_loss
     mode: min
     k: 5
-    format_str: 'epoch={epoch:04d}-val_loss={val_loss:.4f}.ckpt'
+    format_str: 'epoch={epoch:04d}-val_loss={val_loss:.5f}.ckpt'
   save_last_ckpt: True
   save_last_snapshot: False
 

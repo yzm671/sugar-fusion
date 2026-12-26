@@ -19,6 +19,13 @@ from sugar_il.model.encoder.generator_state_encoder import GeneratorStateObsEnco
 
 DOWNSAMPLE_RATE = 5
 
+def fold_target_rot6d_c2_to_obj_np(obj_ori_6d: np.ndarray, tgt_ori_6d: np.ndarray) -> np.ndarray:
+    """Fold target 6D rotation `[R00, R01, R10, R11, R20, R21]` by C2 `R_z(pi)` to nearest branch of `obj_ori_6d`."""
+    dot_xy = np.sum(obj_ori_6d[..., :4] * tgt_ori_6d[..., :4], axis=-1, keepdims=True)
+    sign = np.where(dot_xy < 0.0, -1.0, 1.0).astype(tgt_ori_6d.dtype)
+    return tgt_ori_6d * sign
+
+
 @dataclass
 class GeneratorObs:
 
@@ -43,6 +50,8 @@ class GeneratorWrapper:
                 use_proprio: bool = False,
                 use_target_ori: bool = True,
                 c2_canonicalize_obj: bool = False,
+                c2_canonicalize_target: bool = False,
+                use_c2_ori_delta: bool = False,
                 device: str = "cuda"):
 
         self.policy = policy
@@ -57,6 +66,8 @@ class GeneratorWrapper:
         self.use_proprio = bool(use_proprio)
         self.use_target_ori = bool(use_target_ori)
         self.c2_canonicalize_obj = bool(c2_canonicalize_obj)
+        self.c2_canonicalize_target = bool(c2_canonicalize_target)
+        self.use_c2_ori_delta = bool(use_c2_ori_delta)
 
     
     @classmethod
@@ -88,7 +99,9 @@ class GeneratorWrapper:
         use_proprio = bool(cfg.get("use_proprio", policy_cfg.get("use_proprio", False)))
         use_goal_delta = bool(cfg.get("use_goal_delta", policy_cfg.obs_encoder.get("use_goal_delta", False)))
         use_target_ori = bool(cfg.get("use_target_ori", policy_cfg.obs_encoder.get("use_target_ori", True)))
+        use_c2_ori_delta = bool(cfg.get("use_c2_ori_delta", policy_cfg.obs_encoder.get("use_c2_ori_delta", False)))
         c2_canonicalize_obj = bool(cfg.get("c2_canonicalize_obj", False))
+        c2_canonicalize_target = bool(cfg.get("c2_canonicalize_target", False))
         last_action_drop_prob = policy_cfg.get("last_action_drop_prob", None)
         
         # Build shape_meta (需要包含obs和action)
@@ -110,6 +123,7 @@ class GeneratorWrapper:
             use_proprio=use_proprio,
             use_goal_delta=use_goal_delta,
             use_target_ori=use_target_ori,
+            use_c2_ori_delta=use_c2_ori_delta,
         )
         
         # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)
@@ -165,7 +179,8 @@ class GeneratorWrapper:
         print(f"  horizon: {cfg.n_obs_steps + cfg.n_action_steps - 1}")
         print(
             f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | "
-            f"use_target_ori: {use_target_ori} | c2_obj: {c2_canonicalize_obj} | ema: {use_ema_ckpt}"
+            f"use_target_ori: {use_target_ori} | c2_obj: {c2_canonicalize_obj} | "
+            f"c2_tgt: {c2_canonicalize_target} | c2_ori_delta: {use_c2_ori_delta} | ema: {use_ema_ckpt}"
         )
         
         return cls(policy, cfg, 
@@ -174,6 +189,8 @@ class GeneratorWrapper:
                    use_proprio=use_proprio,
                    use_target_ori=use_target_ori,
                    c2_canonicalize_obj=c2_canonicalize_obj,
+                   c2_canonicalize_target=c2_canonicalize_target,
+                   use_c2_ori_delta=use_c2_ori_delta,
                    device = device)
     
     @staticmethod
@@ -260,7 +277,7 @@ class GeneratorWrapper:
 
 
     
-    def _prepare_obs_dict(self, obs: GeneratorObs) -> Dict[str, torch.Tensor]:
+    def _prepare_obs_dict(self, obs: GeneratorObs, *, c2_hysteresis_margin: float = 0.0) -> Dict[str, torch.Tensor]:
         """
         Convert GeneratorObs to model input format.
         
@@ -273,6 +290,10 @@ class GeneratorWrapper:
             c2_sign = torch.where(obj_ori_6d[..., 0:1] < 0.0, -1.0, 1.0)
             obj_ori_6d = obj_ori_6d * c2_sign
         target_obj_ori_6d = self.quat_to_6d_rotation_col(obs.target_obj_ori_b)
+        if self.c2_canonicalize_target:
+            dot_xy = (obj_ori_6d[..., :4] * target_obj_ori_6d[..., :4]).sum(dim=-1, keepdim=True)
+            tgt_sign = torch.where(dot_xy < -float(c2_hysteresis_margin), -1.0, 1.0)
+            target_obj_ori_6d = target_obj_ori_6d * tgt_sign
         # Already have time dimension: (num_envs, n_obs_steps, dim)
 
         obs_dict = {
@@ -334,17 +355,17 @@ class GeneratorWrapper:
         return action_interp
     
     @torch.no_grad()
-    def predict(self, obs: GeneratorObs):
+    def predict(
+        self,
+        obs: GeneratorObs,
+        *,
+        drop_last_action: bool = False,
+        c2_hysteresis_margin: float = 0.0,
+    ):
         """
         Run planner inference.
-        
-        Args:
-            obs: GeneratorObs containing observation tensors with shape (num_envs, n_obs_steps, dim)
-        
-        Returns:
-            GeneratorOutput with predicted actions (only last n_action_steps)
         """
-        obs_dict = self._prepare_obs_dict(obs)
-        action = self.policy.predict_action(obs_dict)  # (B, horizon, action_dim)
+        obs_dict = self._prepare_obs_dict(obs, c2_hysteresis_margin=c2_hysteresis_margin)
+        action = self.policy.predict_action(obs_dict, drop_last_action=drop_last_action)  # (B, horizon, action_dim)
         return self._parse_action(action)
     

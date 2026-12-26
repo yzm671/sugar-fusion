@@ -23,7 +23,7 @@ import dill
 
 from sugar_il.common.pytorch_util import dict_apply
 from sugar_il.workspace.base_workspace import BaseWorkspace
-from sugar_il.policy.generator import Generator
+from sugar_il.policy.generator import Generator, surgically_expand_generator_state_dict
 from sugar_il.dataset.base_dataset import BaseLowdimDataset
 from sugar_il.env_runner.generator_runner import GeneratorRunner
 from sugar_il.common.checkpoint_util import TopKCheckpointManager
@@ -90,13 +90,19 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                 self.ema_model = copy.deepcopy(self.model)
 
     def _load_start_checkpoint_compat(self, ckpt_path: str) -> None:
-        """Load `start_ckpt_path`, supporting surgical 54D (`use_proprio=False`) -> 86D (`use_proprio=True`) warm-start."""
+        """Load `start_ckpt_path`, supporting surgical warm-starts:
+          - 54D (`use_proprio=False`) -> 86D (`use_proprio=True`)
+          - 48D Yaw-Free (`use_target_ori=False`, 10D delta) -> 54D C2-Ori (`use_target_ori=True`, 13D delta)
+        """
         p = pathlib.Path(ckpt_path)
         with p.open('rb') as f:
             payload = torch.load(f, pickle_module=dill, map_location='cpu')
         sd_dict = payload.get('state_dicts', {})
         use_ckpt_ema = bool(payload.get('cfg', {}).get('training', {}).get('use_ema', False)) and ('ema_model' in sd_dict)
         src_sd = copy.deepcopy(sd_dict['ema_model'] if use_ckpt_ema else sd_dict['model'])
+
+        # 1. Check for input-column expansions on existing encoder Linear layers (e.g. target_state_net 3->9, goal_delta_net 10->13)
+        src_sd, expanded_layers = surgically_expand_generator_state_dict(self.model.state_dict(), src_sd)
 
         cur_cond_pos = self.model.model.cond_pos_emb
         old_cond_pos = src_sd.get('model.cond_pos_emb')
@@ -120,6 +126,19 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                 f"(transferred backbone & normalizer; initialized {len(missing)} proprio encoder tensors).",
                 flush=True,
             )
+        elif expanded_layers:
+            missing, unexpected = self.model.load_state_dict(src_sd, strict=False)
+            bad_missing = [k for k in missing if not k.startswith('normalizer.')]
+            bad_unexp = [k for k in unexpected if not k.startswith('normalizer.')]
+            if bad_missing or bad_unexp:
+                raise RuntimeError(
+                    f"Surgical warm-start state_dict mismatch: bad_missing={bad_missing}, unexpected={bad_unexp}"
+                )
+            print(
+                f"[Generator Warm-Start] Zero-disturbance surgical column expansion from {ckpt_path}: "
+                + ", ".join(expanded_layers),
+                flush=True,
+            )
         else:
             self.load_payload(payload, exclude_keys=('optimizer',), include_keys=())
 
@@ -137,7 +156,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
             project_dir=self.output_dir,
             logging_dir=os.path.join(self.output_dir,"tb")
         )
-        mp_mode = 'bf16' if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else 'fp16'
+        mp_mode = ('bf16' if torch.cuda.is_bf16_supported() else 'fp16') if torch.cuda.is_available() else 'no'
         accelerator = Accelerator(
             log_with='tensorboard', # wandb
             project_config=project_config,
@@ -170,14 +189,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         # configure dataset
         dataset: BaseLowdimDataset
         dataset = hydra.utils.instantiate(cfg.task.dataset)
-        if hasattr(dataset, "get_batch"):
-            train_dataloader = DataLoader(
-                _VectorizedBatchDataset(dataset),
-                collate_fn=_fast_batch_collate,
-                **cfg.dataloader,
-            )
-        else:
-            train_dataloader = DataLoader(dataset, **cfg.dataloader)
+        use_gpu_cache = bool(cfg.training.get("gpu_preload", False)) and torch.cuda.is_available()
 
         # compute normalizer on the main process and save to disk (or reuse pre-exported union normalizer)
         normalizer_path = os.path.join(self.output_dir, 'normalizer.pkl')
@@ -227,14 +239,41 @@ class TrainGeneratorWorkspace(BaseWorkspace):
 
         # configure validation dataset
         val_dataset = dataset.get_validation_dataset()
+        gpu_cached_ok = False
+        if use_gpu_cache and hasattr(dataset, "to_gpu_cache"):
+            gpu_cached_ok = bool(dataset.to_gpu_cache(accelerator.device))
+            if gpu_cached_ok and hasattr(val_dataset, "to_gpu_cache"):
+                val_dataset.to_gpu_cache(accelerator.device)
+            if gpu_cached_ok and accelerator.is_main_process:
+                print(f"[Generator] Pinned replay buffer & indices onto {accelerator.device} (zero-PCIe batch gather).", flush=True)
+
+        dl_cfg = dict(OmegaConf.to_container(cfg.dataloader, resolve=True))
+        val_dl_cfg = dict(OmegaConf.to_container(cfg.val_dataloader, resolve=True))
+        if gpu_cached_ok:
+            dl_cfg.update({"num_workers": 0, "pin_memory": False, "persistent_workers": False})
+            val_dl_cfg.update({"num_workers": 0, "pin_memory": False, "persistent_workers": False})
+        if int(dl_cfg.get("num_workers", 0)) <= 0:
+            dl_cfg["persistent_workers"] = False
+        if int(val_dl_cfg.get("num_workers", 0)) <= 0:
+            val_dl_cfg["persistent_workers"] = False
+
+        if hasattr(dataset, "get_batch"):
+            train_dataloader = DataLoader(
+                _VectorizedBatchDataset(dataset),
+                collate_fn=_fast_batch_collate,
+                **dl_cfg,
+            )
+        else:
+            train_dataloader = DataLoader(dataset, **dl_cfg)
+
         if hasattr(val_dataset, "get_batch"):
             val_dataloader = DataLoader(
                 _VectorizedBatchDataset(val_dataset),
                 collate_fn=_fast_batch_collate,
-                **cfg.val_dataloader,
+                **val_dl_cfg,
             )
         else:
-            val_dataloader = DataLoader(val_dataset, **cfg.val_dataloader)
+            val_dataloader = DataLoader(val_dataset, **val_dl_cfg)
 
         self.model.set_normalizer(normalizer)
         if cfg.training.use_ema:
@@ -319,6 +358,16 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         device = self.model.device
         if self.ema_model is not None:
             self.ema_model.to(device)
+
+        if bool(cfg.training.get("compile_model", False)) and hasattr(torch, "compile"):
+            try:
+                raw_backbone = accelerator.unwrap_model(self.model).model
+                raw_backbone.forward = torch.compile(raw_backbone.forward, mode="default")
+                if accelerator.is_main_process:
+                    print("[Generator] Compiled TransformerForActionDiffusion.forward via torch.compile(mode='default').", flush=True)
+            except Exception as exc:
+                if accelerator.is_main_process:
+                    print(f"[Generator] WARNING: torch.compile skipped ({exc}); continuing eager.", flush=True)
 
         # save batch for sampling
         train_sampling_batch = None

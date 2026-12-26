@@ -1,0 +1,213 @@
+# SUGAR v3.5b Unitree G1 EDU — SDK 级 Sim2Sim 与实机部署交接指南
+
+> **适用对象**：已配好 Ubuntu / Linux 环境（含 `unitree_sdk2py`、`cyclonedds`、`mujoco`、`onnxruntime`，及可选 Jetson Orin NX `TensorRT 8.5.2` / G1 实机）的远程测试主机或 AI 协作代理。
+> **协作闭环**：拉取本仓库最新代码 → 按本文档依次执行 **离线体检 → 双进程 SDK/DDS Sim2Sim →（如有实机）PC2 渐进验证** → 将实测数据与异常现象填入 [TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md) 并 `git push` 回仓库，主开发机将拉取该报告并针对性调优。
+
+---
+
+## 0. 仓库拉取与环境核对
+
+```bash
+# 首次拉取（如已克隆则直接 git fetch && git checkout && git pull）
+git clone -b v2-speed-opt https://github.com/yzm671/sugar-fusion.git
+cd sugar-fusion
+git pull origin v2-speed-opt
+```
+
+> **重要说明**：本仓库已直接附带 **3 个 Jetson TensorRT 8.5.2 安全 Opset-16 ONNX 模型**（位于 `sim2real/models/v35b_onnx/`，总计 ~57.5 MB），**无需拷贝 PyTorch 训练权重（`outputs/`）即可直接跑全套 ONNX 机载推理与双进程 SDK Sim2Sim**。
+> 若测试机已有 G1 STL 网格文件（`descriptions/robots/g1/...`），放到仓库根目录 `descriptions/` 下会自动加载精细 STL；若没有，[scene_builder.py](../scripts/sim2sim/scene_builder.py) 会自动退化为精确 CAD 惯量 + 6 mm 柔顺橡胶手几何体，不影响动力学验证。
+
+激活你的目标 Python 环境（PC2 上为 Python `3.8.10` 的 `~/fusion-venv`，开发机可为 Python `3.8 ~ 3.11`），先检查依赖：
+
+```bash
+python -c "import importlib.util as u; print({m: u.find_spec(m) is not None for m in ['numpy','scipy','yaml','mujoco','onnxruntime','unitree_sdk2py','cyclonedds']})"
+```
+
+---
+
+## 阶段 1：零电机离线自检与 TensorRT 8.5.2 FP16 编译（必做）
+
+### 1.1 跑通 11 项离线部署与安全不变量测试 (`TC-01 ~ TC-11`)
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -u tests/test_sim2real_deployment.py
+```
+
+验收点：
+- `TC-01`：全部 12+ 个机载脚本通过 **Python 3.8.10 AST** 语法门禁（`INV-01`）。
+- `TC-02 ~ TC-07`：硬故障毫秒滤网、统一 `kd=8.0` 阻尼、`>= 0.55 m` 搬距门禁、持箱锁臂暂停（`SDK 15..28` + `contact=1.0`）、单线程互斥 `AsyncPlanner`、`L2+B` 1 帧阻尼、`run.npz` 落盘。
+- `TC-08`：零 PyTorch ONNX 500 Hz MuJoCo 闭环完整抱起—搬运—放箱（参考基线：落点误差 `5.7 cm`）。
+- `TC-10`：Gemini 335 SHM 二进制读写 + `(+1.30°, +5.52°)` 支架倾角在线地面标定恢复（残差 `< 0.01°`）。
+- `TC-11`：真实双进程（`virtual_g1_sim_bridge.py` ↔ `deploy_g1_onboard.py`）跨进程 UDP + LIO + SHM 端到端闭环。
+
+### 1.2 运行机载算力与 ONNX 算子体检 (`orin_check.py`)
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -u scripts/sim2real/orin_check.py --mode all --ddim_steps 4
+```
+
+**硬预算门槛（`INV-11`）**：
+- 所有 3 个 ONNX：`opset <= 16`、`trt85_safe=True`、`forbidden=[]`（零 `LayerNormalization` / `ScaledDotProductAttention` / `IsNaN`）。
+- `tracker_p99_ms < 6.0 ms`、`generator_max_ms < 120.0 ms`、`loop_compute_p99_ms < 14.0 ms`。
+
+### 1.3 （仅 Jetson Orin NX / 装有 TensorRT 的机器）验证 TensorRT 8.5.2 FP16 编译与精度
+
+```bash
+mkdir -p sim2real/models/v35b_trt_fp16
+trtexec --onnx=sim2real/models/v35b_onnx/tracker.onnx \
+        --saveEngine=sim2real/models/v35b_trt_fp16/tracker_fp16.engine --fp16
+trtexec --onnx=sim2real/models/v35b_onnx/generator_obs_encoder.onnx \
+        --saveEngine=sim2real/models/v35b_trt_fp16/obs_encoder_fp16.engine --fp16
+trtexec --onnx=sim2real/models/v35b_onnx/generator_denoiser.onnx \
+        --saveEngine=sim2real/models/v35b_trt_fp16/denoiser_fp16.engine --fp16
+```
+
+请把 `trtexec` 输出的 GPU Compute `median / p99` 耗时记录到 [TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md)。
+
+---
+
+## 阶段 2：双进程 SDK2 CycloneDDS 虚拟真机 Sim2Sim（最贴近实物链路）
+
+此阶段把 **MuJoCo 虚拟 G1 机器人** 与 **一字不改的真机主控 `deploy_g1_onboard.py`** 彻底拆成两个独立进程，通过真实的 **Unitree SDK2 CycloneDDS（`rt/lowstate` 500 Hz / `rt/lowcmd` 100 Hz CRC32）+ Mid-360S UDP `28510` + Gemini 335 30 Hz SHM** 联调：
+
+```text
+[终端 1: virtual_g1_sim_bridge.py]              [终端 2: deploy_g1_onboard.py]
+  500Hz MuJoCo 虚拟 G1 + 橡胶手 + 纸箱           生产级 5_session 单进程主控 (零 PyTorch)
+    ├── CycloneDDS rt/lowstate (500Hz) ────────► KeepLast(1) 50Hz 无回调 Read()
+    ├── UDP 127.0.0.1:28510    (10Hz)  ────────► FastLioUdpReceiver (T_W_torso)
+    ├── SHM /tmp/fusion-gemini335-1000.v1 ─────► ShmGemini335Reader -> DepthBoxEstimator
+    └── CycloneDDS rt/lowcmd   (100Hz) ◄──────── SafetyGuard -> 100Hz TX + 120ms 看门狗
+```
+
+> **提示**：
+> - 若主机装有 `unitree_sdk2py` + `cyclonedds`（推荐）：两侧均使用 **`--transport dds` / `--lowlevel_transport dds` + `--dds_domain_id 1 --dds_interface lo`**（本地回环，不干扰物理网口 `eth0`）。
+> - 若未装 CycloneDDS 仅想测跨进程链路：把 `dds` 替换为 `udp` 即可。
+
+### 2.1 用例 S1 — 空场直行搬运（Stage A 基线，`straight`）
+
+**终端 1（启动虚拟 G1 机器人）**：
+```bash
+python -u scripts/sim2real/virtual_g1_sim_bridge.py \
+    --transport dds --dds_domain_id 1 --dds_interface lo \
+    --preset straight --noise_scale 1.0 --action_delay_ms 12.0 \
+    --shm_path /tmp/fusion-gemini335-1000.v1 \
+    --summary_json logs/sim2real/s1_straight_truth.json --viewer
+```
+
+**终端 2（启动生产主控程序）**：
+```bash
+python -u scripts/sim2real/deploy_g1_onboard.py \
+    --lowlevel_transport dds --dds_domain_id 1 --dds_interface lo \
+    --camera_source shm --shm_path /tmp/fusion-gemini335-1000.v1 \
+    --move_xy 0.90 0.0
+```
+
+**操作流程**（和真机操作 100% 一致）：
+1. 终端 2 打印 `LowState synced! In PRE_HANGING (2.5s ramp)` → 等待 2.5 秒后按 **`Enter`**；
+2. 自动进入 `GROUND_VERIFY` → 地面校验通过后自动进入 `SEARCH_AND_STAND` → 静止 1.5 秒后自动进入 `CARRY_ACTIVE` 完成抱起、搬运 0.90 m、放下 → 自动进入 `SAFE_STAND` 闭环站立（**不自动瘫软**）；
+3. 放箱完成后在终端 2 按 **`o`** 触发全 29 关节 `kd=8.0` 软阻尼 → 再按 **`Enter`** 退出保存 `run.npz`。
+
+### 2.2 用例 S2 — 支架倾角注入 + 按 `c` 在线地面标定 + `90°` 旋转箱 (`rot90`)
+
+验证真实 G1 头部支架存在 `(+1.30°, +5.52°)` 倾角误差时的在线标定与 90° 横向箱抱起：
+
+**终端 1**：
+```bash
+python -u scripts/sim2real/virtual_g1_sim_bridge.py \
+    --transport dds --dds_domain_id 1 --dds_interface lo \
+    --preset rot90 --noise_scale 1.0 --calib_err_rpy_deg 1.30 5.52 0.0 \
+    --shm_path /tmp/fusion-gemini335-1000.v1 \
+    --summary_json logs/sim2real/s2_rot90_calib_truth.json --viewer
+```
+
+**终端 2**：同 S1 启动；按 `Enter` 进入 `GROUND_VERIFY` 后，因注入了 5.5° 倾角会停在 `GROUND_VERIFY` 安全站立，此时按 **`c`** 键触发在线地面标定，观察终端打印 `Calibrated gemini335_calib.yaml (tilt=<0.2deg)` 并自动转入 `SEARCH_AND_STAND` 完成 90° 箱搬运。
+
+> **注意**：S2 结束后，请删除或重置 `sim2real/configs/gemini335_calib.yaml`（回到 `[0, 0, 0]`），再跑后续不注入倾角的用例！
+
+### 2.3 用例 S3 — 持箱锁臂暂停（`p` 键）与续搬 + 轻箱 (`0.40 kg`)
+
+在 S1 启动参数中加上 `--box_mass 0.40`；当机器人抱起箱子走在半路时：
+1. 在终端 2 按 **`p`**（或空格）→ 观察机器人腿腰平滑回站姿、**双臂锁死在抓握位且不掉箱**；
+2. 保持 3 秒后再次按 **`p`** → 观察机器人原地恢复 `CARRY_ACTIVE` 继续搬到终点放下。
+
+### 2.4 用例 S4 — Stage B 实体杂物世界系 A* ESDF 避障 (`rot90 + --clutter`)
+
+**终端 1**：
+```bash
+python -u scripts/sim2real/virtual_g1_sim_bridge.py \
+    --transport dds --dds_domain_id 1 --dds_interface lo \
+    --preset rot90 --clutter --noise_scale 1.0 \
+    --shm_path /tmp/fusion-gemini335-1000.v1 \
+    --summary_json logs/sim2real/s4_clutter_truth.json --viewer
+```
+
+**终端 2**（加上 `--enable_avoidance`）：
+```bash
+python -u scripts/sim2real/deploy_g1_onboard.py \
+    --lowlevel_transport dds --dds_domain_id 1 --dds_interface lo \
+    --camera_source shm --shm_path /tmp/fusion-gemini335-1000.v1 \
+    --move_xy 0.90 0.0 --enable_avoidance
+```
+
+验收点：不误抓蓝色杂物箱、空手绕过桌腿立柱、抱箱后绕过障碍送达目标、`clutter_contact_substeps == 0`。
+
+### 2.5 用例 S5 — 进程卡顿 / 看门狗 (`120 ms`) 与 `o` 键急停安全测试
+
+在 S1 运行途中测试：
+- 终端 2 按 `o`：确认 1 帧进入 `kp=0, kd=8.0` 软阻尼；
+- 或在 `CARRY_ACTIVE` 时暂停终端 2（`Ctrl+Z` 或直接 `kill -9`）：确认虚拟机器人检测到 `cmd_age > 150 ms` 自动跌回 `kd=8.0` 软阻尼。
+
+### 2.6 自动提取 `run.npz` 诊断报告
+
+每跑完一个用例，运行分析工具一键生成可粘贴的 Markdown 表格：
+
+```bash
+python -u scripts/sim2real/analyze_run_npz.py \
+    logs/sim2real/session_<时间戳>/run.npz \
+    --sim_truth logs/sim2real/s1_straight_truth.json
+```
+
+---
+
+## 阶段 3：实机 PC2 部署 SOP（仅当连接物理 Unitree G1 EDU 时执行）
+
+### 3.1 打包与分发到 PC2
+
+```bash
+# 在构建机生成自校验部署包（自动验 Py3.8 AST + 真实 UTC REVISION.txt + SHA256SUMS）
+python -u scripts/sim2real/build_g1_runner_bundle.py
+scp sim2real/dist/fusion-g1-runner-v35b.tar.gz unitree@<PC2_IP>:~/
+
+# 在 PC2 解压并验签
+ssh unitree@<PC2_IP>
+tar -xzf ~/fusion-g1-runner-v35b.tar.gz -C ~
+cd ~/fusion-g1-runner && sha256sum -c SHA256SUMS
+bash run_real.sh preflight
+bash run_real.sh check --ddim_steps 4
+```
+
+### 3.2 实机必须死守的 12 条安全铁律（`INV-01 ~ INV-12`）
+
+1. **严禁切回 `SelectMode("ai")` 或 `LocoClient.Damp()`**：全程停在底层 Debug 模式，退出保持 100 Hz `kp=0, kd=8.0` 直到人工挂稳吊绳按 `Enter`。
+2. **绝不自动进阻尼**：`max_steps` 或 `is_latched` 完成后进入 `SAFE_STAND` 闭环站立，只有 `o` / `L2+B` 或硬生存故障（`|Roll|>45°`, `Pitch<-35°/>95°`, `|qd|>28`, `LowState>100ms`, `NaN`）才进纯阻尼。
+3. **龙门架松绳要求**：`GROUND_VERIFY` 通过进入 `SEARCH_AND_STAND` 后，**先预留 40–45 cm 松绳再放箱子**，防止弯腰被吊绳拽倒。
+4. **先空场再避障**：Stage A（`R1 ~ R6`）用 `bash run_real.sh session`（关闭避障），全通后再跑 Stage B（`B1 ~ B3`）`bash run_real.sh session-clutter`。
+5. **实箱尺寸校准**：若实验室纸箱尺寸与默认 `0.34 × 0.30 × 0.28 m` 不同（例如实测 `35 cm` 高箱），在 `R3` 原地抓放阶段记录实测高度与抓握偏差并在 `sim2real/configs/g1edu_u2_v6_v35b.yaml` 的 `box_spec` 中调整。
+
+---
+
+## 阶段 4：结果回传规范（供主开发机读取并调优）
+
+测试完成后，请直接编辑仓库内的 [docs/TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md)：
+1. 填写测试环境信息（OS、Python 版本、`unitree_sdk2py` / `cyclonedds` / `TensorRT` 版本、是否使用 STL 网格）；
+2. 将 `orin_check.py`、`trtexec` 和每个用例（`S1 ~ S5` 及可选 `R1 ~ R6 / B1 ~ B3`）的 `analyze_run_npz.py` 输出表格贴入对应章节；
+3. 在 **“异常现象与调优需求”** 一栏写清楚任何晃动、偏位、摔倒、延迟超时、DDS 报错或日志片段；
+4. 提交并推送到 GitHub：
+
+```bash
+git add docs/TEST_RESULTS_REPORT.md
+git commit -m "test(sim2real): add remote SDK-DDS Sim2Sim and deployment test results"
+git push origin v2-speed-opt
+```
+
+推送后通知主开发机，我将直接拉取 `docs/TEST_RESULTS_REPORT.md` 分析瓶颈并给出下一轮精准调整方案。

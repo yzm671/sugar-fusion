@@ -72,14 +72,18 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--settle_latch_xy_thresh", type=float, default=0.55, help="Post-place steady-state latch XY distance threshold in meters (default: 0.55).")
     p.add_argument("--no_settle_latch", action="store_true", help="Disable Phase I steady-state placement latch.")
     p.add_argument("--no_deadlock_escape", action="store_true", help="Disable Phase I pre-pickup deadlock escape.")
-    p.add_argument("--canonicalize_box_c4", action="store_true", help="Optional static initial C4 box yaw canonicalization (default: off).")
+    p.add_argument("--canonicalize_box_c4", action="store_true", help="Enable dynamic 4-side C4 box pickup canonicalization (enabled by default for autonomous CarryBox).")
+    p.add_argument("--no_canonicalize_box_c4", action="store_true", help="Disable dynamic 4-side C4 box pickup canonicalization (restrict pickup to C2 narrow faces only).")
     p.add_argument("--no_canonicalize_box_upright", action="store_true", help="Disable automatic O(24) upright symmetry canonicalization when a CarryBox gets tipped on its side or flipped upside down.")
     p.add_argument("--action_delay_steps", type=int, default=0, help="Optional simulated control delay in 50Hz steps (e.g. 1 = 20ms; default: 0).")
     p.add_argument("--cam_delay_steps", type=int, default=0, help="Optional simulated camera pose delay in 50Hz steps (e.g. 2 = 40ms; default: 0).")
     p.add_argument("--cam_zoh_period", type=int, default=1, help="Optional camera Zero-Order-Hold period in 50Hz steps (e.g. 2 = 25Hz; default: 1).")
     p.add_argument("--gen_async_delay_steps", type=int, default=0, help="Optional simulated async Generator inference delay in 50Hz steps (e.g. 3 = 60ms; default: 0).")
-    p.add_argument("--onboard_depth_sim", action="store_true", help="Stage-0 full onboard sensor simulation: render virtual D435i depth + pure-depth geometry + blind-zone palm FK + 10Hz LIO ZOH.")
+    p.add_argument("--onboard_depth_sim", action="store_true", help="Calibrated G1 EDU 35-deg bracket + Orbbec Gemini 335 848x480@30fps D2C RGB-D + stereo IR noise + blind-zone palm FK + 10Hz LIO relative target.")
     p.add_argument("--lio_zoh_period", type=int, default=5, help="Simulated FAST-LIO2 odometry ZOH period in 50Hz steps when `--onboard_depth_sim` is active (default: 5 = 10Hz).")
+    p.add_argument("--depth_noise_scale", type=float, default=1.0, help="Realistic Gemini 335 stereo IR depth noise scale (z^2 noise + edge holes + flying pixels; default: 1.0, 0.0 disables).")
+    p.add_argument("--no_rgb_prior", action="store_true", help="Disable D2C RGB cardboard chromaticity prior in `--onboard_depth_sim` (use pure depth geometry only).")
+    p.add_argument("--clutter_sim", action="store_true", help="Spawn laboratory RGB-D background clutter distractors (blue crate, gray storage bin, steel table legs).")
     p.add_argument("--action_ema_alpha", type=float, default=1.0, help="Optional deployment EMA smoothing factor in (0, 1] (1.0 disables).")
     p.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target `q_target` across 500Hz physics substeps.")
     p.add_argument("--obj_mass_kg", type=float, default=None, help="Optional object mass override (kg) for stress testing (e.g. 0.3 or 1.2).")
@@ -113,6 +117,11 @@ def main() -> None:
         args.task in ("CarryBox", "PushBox", "KickBox", "SitChair")
     )
     canonicalize_box_upright = (not args.no_canonicalize_box_upright) and (args.task == "CarryBox")
+    canonicalize_box_c4 = bool(args.canonicalize_box_c4) or (
+        (not args.no_canonicalize_box_c4) and (args.task == "CarryBox") and (mode == "autonomous")
+    )
+    if args.onboard_depth_sim and str(args.device).startswith("cpu"):
+        torch.set_num_threads(2)
 
     runner = MuJoCoSim2SimRunner(
         task_name=args.task,
@@ -133,7 +142,7 @@ def main() -> None:
         enable_settle_latch=not args.no_settle_latch,
         settle_latch_xy_thresh=args.settle_latch_xy_thresh,
         enable_deadlock_escape=not args.no_deadlock_escape,
-        canonicalize_box_c4=args.canonicalize_box_c4,
+        canonicalize_box_c4=canonicalize_box_c4,
         canonicalize_box_upright=canonicalize_box_upright,
         guard_tracker_empty_obj_pos=(args.task == "CarryBox"),
         action_delay_steps=args.action_delay_steps,
@@ -142,6 +151,9 @@ def main() -> None:
         gen_async_delay_steps=args.gen_async_delay_steps,
         onboard_depth_sim=args.onboard_depth_sim,
         lio_zoh_period=args.lio_zoh_period,
+        depth_noise_scale=args.depth_noise_scale,
+        use_rgb_prior=not args.no_rgb_prior,
+        clutter_sim=args.clutter_sim,
         action_ema_alpha=args.action_ema_alpha,
         substep_interp=args.substep_interp,
         obj_mass_kg=args.obj_mass_kg,

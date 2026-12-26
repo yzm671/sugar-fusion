@@ -23,6 +23,7 @@ import mujoco
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 _FUSION_ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +49,13 @@ from sugar_rl.supermimic.urdf_kinematics import (  # noqa: E402
     build_g1_actuator_params,
 )
 
+from .obstacle_planner import (  # noqa: E402
+    min_chord_gap_2d,
+    min_point_gap_2d,
+    plan_world_path_astar_esdf,
+    sample_pure_pursuit_target,
+    seg_point_dist_2d,
+)
 from .scene_builder import (  # noqa: E402
     G1_ISAACLAB_BFS_JOINT_NAMES,
     Sim2SimTaskSpec,
@@ -58,6 +66,12 @@ try:
         BoxDetectionResult,
         DepthBoxEstimator,
         DepthIntrinsics,
+    )
+    from scripts.sim2real.gemini335_camera import (  # noqa: E402
+        Gemini335NoiseConfig,
+        meters_to_depth_y16_mm,
+        simulate_gemini335_depth_noise,
+        simulate_gemini335_rgb_noise,
     )
     from scripts.sim2real.kinematics_np import (  # noqa: E402
         G1NumpyKinematics,
@@ -70,6 +84,7 @@ try:
     _HAS_SIM2REAL = True
 except ImportError:
     BoxDetectionResult = DepthBoxEstimator = DepthIntrinsics = None  # type: ignore[assignment]
+    Gemini335NoiseConfig = meters_to_depth_y16_mm = simulate_gemini335_depth_noise = simulate_gemini335_rgb_noise = None  # type: ignore[assignment]
     G1NumpyKinematics = build_joint_permutation = make_se3 = None  # type: ignore[assignment]
     quat_to_rotmat_np = _np_rotmat_to_quat = BoxPoseFusionFSM = None  # type: ignore[assignment]
     _HAS_SIM2REAL = False
@@ -336,6 +351,9 @@ class MuJoCoSim2SimRunner:
         gen_async_delay_steps: int = 0,
         onboard_depth_sim: bool = False,
         lio_zoh_period: int = 5,
+        depth_noise_scale: float = 1.0,
+        use_rgb_prior: bool = True,
+        clutter_sim: bool = False,
         action_ema_alpha: float = 1.0,
         substep_interp: bool = False,
         obj_mass_kg: float | None = None,
@@ -389,6 +407,9 @@ class MuJoCoSim2SimRunner:
         self.gen_async_delay_steps = max(0, int(gen_async_delay_steps))
         self.onboard_depth_sim = bool(onboard_depth_sim)
         self.lio_zoh_period = max(1, int(lio_zoh_period))
+        self.depth_noise_scale = max(0.0, float(depth_noise_scale))
+        self.use_rgb_prior = bool(use_rgb_prior)
+        self.clutter_sim = bool(clutter_sim)
         self.action_ema_alpha = max(1e-3, min(1.0, float(action_ema_alpha)))
         self.substep_interp = bool(substep_interp)
         self.obj_mass_kg = float(obj_mass_kg) if obj_mass_kg is not None else None
@@ -415,6 +436,7 @@ class MuJoCoSim2SimRunner:
             output_xml_path=scene_xml_out,
             motion_folder=motion_folder,
             fast_render=self.fast_render,
+            clutter_sim=self.clutter_sim,
         )
         self.mj_model = mujoco.MjModel.from_xml_path(str(self.xml_path))
         self.mj_data = mujoco.MjData(self.mj_model)
@@ -486,7 +508,33 @@ class MuJoCoSim2SimRunner:
         self.is_latched: bool = False
         self.latch_step: int = -1
         self.latched_target_xy = torch.zeros(2, device=self.device)
+        self.latched_target_yaw_rad: float = 0.0
         self.latched_goal_dist_xy: float = 0.0
+        self._c2_tgt_sign: float = 0.0
+        self._carry_c2_latched: bool = False
+        self._latched_tgt_xy_chk: np.ndarray | None = None
+        self._latched_tgt_yaw_chk: float = 0.0
+        self._stage_done: bool = False
+        self._stage_L_torso: float = 0.78
+        self._near_target_pivot: bool = False
+        self._pure_spin_0cm: bool = False
+        self._c4_yaw_offset_rad: float | None = None
+        self._world_obstacles: list[dict[str, Any]] = []
+        self._next_obs_uid: int = 1
+        self._avoid_latch: tuple[int, float] | None = None
+        self._empty_grasp_face_k: int | None = None
+        self._empty_native_latch: bool = False
+        self._empty_box_ref_w: np.ndarray | None = None
+        self._empty_box_yaw_ref_w: float | None = None
+        self._empty_box_move_streak: int = 0
+        self._carry_nav_done: bool = False
+        self._nav_phase: str = ""
+        self._nav_path_w: np.ndarray | None = None
+        self._nav_goal_w: np.ndarray | None = None
+        self._nav_obs_count: int = 0
+        self._nav_last_replan_step: int = -100
+        self._active_empty_avoid_pose_b: tuple[Tensor, Tensor] | None = None
+        self.total_clutter_contacts: int = 0
         self.latched_q_pol = torch.zeros(1, 29, device=self.device)
         self.latched_q_bfs = torch.zeros(1, 29, device=self.device)
         self.latched_target_q_pol = torch.zeros(1, 29, device=self.device)
@@ -512,10 +560,20 @@ class MuJoCoSim2SimRunner:
         self._cur_obs_st: dict[str, Tensor] | None = None
         self.is_safe_standing: bool = False
         self._pending_async_gen: tuple[int, int, Tensor] | None = None  # (trigger_step, ready_step, raw_pred_bfs)
+        self._empty_ref_obj_xy: np.ndarray | None = None
+        self._empty_ref_obj_yaw_deg: float = 0.0
+        self._pending_drop_last_action: bool = False
+        self._last_drop_step: int = -100
+        self._last_async_deliver_step: int = -100
 
-        # Stage-0 virtual onboard D435i pure-depth perception + blind-zone palm FK + 10Hz LIO ZOH (only when enabled)
+        # Calibrated G1 EDU 35-deg bracket + Orbbec Gemini 335 848x480@30fps D2C RGB-D + palm FK + 10Hz LIO ZOH
         self._d435_renderer: mujoco.Renderer | None = None
         self._d435_scene_opt: mujoco.MjvOption | None = None
+        self._rgbd_rgb_buf: np.ndarray | None = None
+        self._rgbd_z_buf: np.ndarray | None = None
+        self._cam_noise_cfg = Gemini335NoiseConfig() if _HAS_SIM2REAL else None
+        self._cam_noise_rng = np.random.default_rng(1337)
+        self._onboard_cam_name: str = "gemini335_d2c"
         self._d435_intr = None
         self._kin_np = None
         self._pol_to_sdk_np = None
@@ -525,15 +583,19 @@ class MuJoCoSim2SimRunner:
         self._latched_lio_anchor: tuple[Tensor, Tensor, np.ndarray] | None = None
         self.last_fusion_state: str = "ONBOARD_INIT" if self.onboard_depth_sim else "GT"
         self.last_vision_pos_err_m: float = 0.0
+        self.last_vision_ori_err_c2_deg: float = 0.0
         if self.onboard_depth_sim:
             if not _HAS_SIM2REAL:
                 raise RuntimeError("`onboard_depth_sim=True` requires optional `scripts.sim2real` perception package.")
-            self._d435_intr = DepthIntrinsics.from_fovy(width=424, height=240, fovy_deg=58.0)
+            # In fast_render GUI mode, use exact 0.5x pixel-center-scaled 424x240 Gemini 335 D2C viewport
+            # (identical 85.36°x55.10° frustum & T_torso_color extrinsic, 4x faster OpenGL glReadPixels on CPU/iGPU!)
+            full_intr = DepthIntrinsics.gemini335_d2c_848x480()
+            self._d435_intr = full_intr.scaled(0.5) if self.fast_render else full_intr
             self._kin_np = G1NumpyKinematics()
             self._pol_to_sdk_np = build_joint_permutation(self.tracker.joint_names, G1_29DOF_SDK_JOINT_NAMES)
             box_dims = tuple(2.0 * float(h) for h in self.spec.default_half_extents)
-            self._depth_estimator = DepthBoxEstimator(box_dims_xyz=box_dims)
-            self._fusion_fsm = BoxPoseFusionFSM(box_rest_z_m=self.rest_obj_z, fk_entry_dist_m=0.36)
+            self._depth_estimator = DepthBoxEstimator(box_dims_xyz=box_dims, stride=(3 if self.fast_render else None))
+            self._fusion_fsm = BoxPoseFusionFSM(box_rest_z_m=self.rest_obj_z, fk_entry_dist_m=0.38)
             self._init_d435_depth_renderer()
 
     def _setup_mujoco_indices(self) -> None:
@@ -624,19 +686,63 @@ class MuJoCoSim2SimRunner:
         self.obj_inertia_body_np = (R_iq * I_diag[None, :]) @ R_iq.T
         self._torso_vel6_buf = np.zeros(6, dtype=np.float64)
 
+        # Discover solid physical `clutter_*` obstacle geoms (for 500Hz zero-collision verification & GT-mode obstacle list)
+        self._clutter_geom_ids: set[int] = set()
+        self._clutter_geom_specs: list[tuple[int, float]] = []
+        for gid in range(int(self.mj_model.ngeom)):
+            gname = mujoco.mj_id2name(self.mj_model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+            if gname.startswith("clutter_"):
+                self._clutter_geom_ids.add(int(gid))
+                gtype = int(self.mj_model.geom_type[gid])
+                gsz = self.mj_model.geom_size[gid]
+                if gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
+                    rad = float(math.hypot(float(gsz[0]), float(gsz[1])))
+                else:
+                    rad = float(gsz[0])
+                self._clutter_geom_specs.append((int(gid), rad))
+
     def _init_d435_depth_renderer(self) -> None:
-        """Create offscreen `d435_depth` renderer (`424x240`, `88.2°x58°`) hiding group-2 ghost `target_vis`."""
+        """Create offscreen `gemini335_d2c` renderer (`848x480`, `85.36°x55.10°`) hiding group-2 ghost `target_vis`."""
         if self._d435_renderer is not None:
             return
-        cam_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_CAMERA, "d435_depth")
-        if cam_id < 0:
-            raise RuntimeError("MuJoCo scene XML is missing `<camera name='d435_depth'/>` on `torso_link`.")
+        cam_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_CAMERA, "gemini335_d2c")
+        if cam_id >= 0:
+            self._onboard_cam_name = "gemini335_d2c"
+        else:
+            cam_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_CAMERA, "d435_depth")
+            if cam_id < 0:
+                raise RuntimeError("MuJoCo scene XML is missing `<camera name='gemini335_d2c'/>` on `torso_link`.")
+            self._onboard_cam_name = "d435_depth"
         self._d435_renderer = mujoco.Renderer(self.mj_model, height=self._d435_intr.height, width=self._d435_intr.width)
-        self._d435_renderer.enable_depth_rendering()
+        self._rgbd_rgb_buf = np.empty((self._d435_intr.height, self._d435_intr.width, 3), dtype=np.uint8)
+        self._rgbd_z_buf = np.empty((self._d435_intr.height, self._d435_intr.width), dtype=np.float32)
         opt = mujoco.MjvOption()
-        opt.geomgroup[2] = 0  # Hide semi-transparent green `target_vis` ghost marker from depth sensor!
+        opt.geomgroup[2] = 0  # Hide semi-transparent green `target_vis` ghost marker from onboard sensor!
         opt.sitegroup[:] = 0  # Hide coordinate triad sites
         self._d435_scene_opt = opt
+
+    def _render_onboard_rgbd_single_pass(self) -> tuple[np.ndarray, np.ndarray]:
+        """Render D2C-aligned `(rgb_u8, depth_m)` in ONE OpenGL `mjr_render` pass (zero extra pass overhead!)."""
+        rend = self._d435_renderer
+        assert rend is not None and self._d435_scene_opt is not None
+        assert self._rgbd_rgb_buf is not None and self._rgbd_z_buf is not None
+        rend.update_scene(self.mj_data, camera=self._onboard_cam_name, scene_option=self._d435_scene_opt)
+        if getattr(rend, "_gl_context", None) is not None:
+            rend._gl_context.make_current()
+        mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN, rend._mjr_context)
+        mujoco.mjr_render(rend._rect, rend._scene, rend._mjr_context)
+        mujoco.mjr_readPixels(self._rgbd_rgb_buf, self._rgbd_z_buf, rend._rect, rend._mjr_context)
+
+        extent = self.mj_model.stat.extent
+        znear = np.float32(self.mj_model.vis.map.znear * extent)
+        zfar = np.float32(self.mj_model.vis.map.zfar * extent)
+        c_coef = np.float32(-0.5) * (-(zfar + znear) / (zfar - znear)) - np.float32(0.5)
+        d_coef = np.float32(-0.5) * (-(np.float32(2) * zfar * znear) / (zfar - znear))
+        dep_m = (d_coef / (self._rgbd_z_buf.astype(np.float64) + c_coef)).astype(np.float32)
+
+        if getattr(rend, "_gl_context", None) is not None:
+            return np.flipud(self._rgbd_rgb_buf).copy(), np.flipud(dep_m).copy()
+        return self._rgbd_rgb_buf.copy(), dep_m
 
     def _cancel_async_gen(self) -> None:
         if self._async_gen_future is not None:
@@ -682,20 +788,61 @@ class MuJoCoSim2SimRunner:
             self._latched_lio_anchor = (anc_p, anc_q, T_W_t)
         lio_anc_p, lio_anc_q, T_W_torso = self._latched_lio_anchor
 
-        # Render virtual D435i depth frame at `cam_zoh_period` (e.g. 2 = 25Hz; includes real robot arm occlusion!)
-        should_capture = is_reset or (self.step_count % self.cam_zoh_period == 0)
+        # Render calibrated Gemini 335 D2C depth frame:
+        # - During `BLIND_FK_LOCK` chest carry, hands clamp the box at 50Hz via FK; poll background vision at 5Hz
+        #   (every 10 steps) instead of 30Hz to eliminate pointless OpenGL readback stalls in interactive GUI!
+        # - In `fast_render` interactive mode, capture at 16.7Hz (every 3 steps; 50Hz IMU+FK compensates inter-frame torso motion);
+        #   in full-quality mode, capture at exact 30.0Hz (3 frames / 5 steps).
+        if self.cam_zoh_period > 1:
+            should_capture = is_reset or (self.step_count % self.cam_zoh_period == 0)
+        elif (not is_reset) and getattr(self._fusion_fsm, "state", "") == "BLIND_FK_LOCK":
+            should_capture = (self.step_count % 10 == 0)
+        elif self.fast_render:
+            should_capture = is_reset or (self.step_count % 3 == 0)
+        else:
+            should_capture = is_reset or (((self.step_count * 3) // 5) != (((self.step_count - 1) * 3) // 5))
         raw_det: BoxDetectionResult | None = None
         if should_capture:
-            self._d435_renderer.update_scene(self.mj_data, camera="d435_depth", scene_option=self._d435_scene_opt)
-            depth_img = self._d435_renderer.render()
-            prev_hint = None if is_reset else self._fusion_fsm._last_pos_b
-            raw_det = self._depth_estimator.detect(depth_img, self._d435_intr, kin_st, prev_obj_pos_b=prev_hint)
+            rgb_img, depth_img = self._render_onboard_rgbd_single_pass()
+            frame_dropped = False
+            if self.depth_noise_scale > 0.0 and self._cam_noise_cfg is not None:
+                cfg_eff = (
+                    Gemini335NoiseConfig(**{**self._cam_noise_cfg.__dict__, "frame_drop_prob": 0.0})
+                    if is_reset
+                    else self._cam_noise_cfg
+                )
+                depth_y16, frame_dropped = simulate_gemini335_depth_noise(
+                    depth_img, self._cam_noise_rng, cfg_eff, scale=self.depth_noise_scale
+                )
+                if self.use_rgb_prior and not frame_dropped:
+                    rgb_img = simulate_gemini335_rgb_noise(
+                        rgb_img, self._cam_noise_rng, cfg_eff, scale=self.depth_noise_scale
+                    )
+            else:
+                depth_y16 = meters_to_depth_y16_mm(depth_img)
+
+            if not frame_dropped:
+                prev_hint = None if is_reset else self._fusion_fsm._last_pos_b
+                prev_q_hint = None if is_reset else self._fusion_fsm._last_quat_b
+                raw_det = self._depth_estimator.detect(
+                    depth_y16,
+                    self._d435_intr,
+                    kin_st,
+                    prev_obj_pos_b=prev_hint,
+                    prev_obj_quat_b=prev_q_hint,
+                    color_rgb=(rgb_img if self.use_rgb_prior else None),
+                )
 
         if is_reset:
             init_pos = raw_det.obj_pos_b if (raw_det is not None and raw_det.valid) else st_gt["obj_pos_b"][0].detach().cpu().numpy()
             init_quat = raw_det.obj_quat_b if (raw_det is not None and raw_det.valid) else st_gt["obj_quat_b"][0].detach().cpu().numpy()
             ref_fwd_q = _np_rotmat_to_quat(kin_st.R_g_torso.T)
-            self._fusion_fsm.reset(init_pos_b=init_pos, init_quat_b=init_quat, ref_forward_quat_b=ref_fwd_q)
+            self._fusion_fsm.reset(
+                init_pos_b=init_pos,
+                init_quat_b=init_quat,
+                ref_forward_quat_b=ref_fwd_q,
+                T_W_torso=T_W_torso,
+            )
             self._depth_det_queue = [raw_det for _ in range(max(1, self.cam_delay_steps))]
 
         has_arrived_frame = should_capture
@@ -715,23 +862,90 @@ class MuJoCoSim2SimRunner:
             kin=kin_st,
             contact_intent=contact_intent,
             T_W_torso=T_W_torso,
+            settled=self.is_latched,
         )
         self.last_fusion_state = fused.state
         gt_pos_b = st_gt["obj_pos_b"][0].detach().cpu().numpy()
+        gt_quat_b = st_gt.get("raw_obj_quat_b", st_gt["obj_quat_b"])[0].detach().cpu().numpy()
         self.last_vision_pos_err_m = float(np.linalg.norm(fused.tracker_obj_pos_b - gt_pos_b))
+        R_est_gt = kin_st.R_g_torso @ quat_to_rotmat_np(fused.tracker_obj_quat_b)
+        R_true_gt = kin_st.R_g_torso @ quat_to_rotmat_np(gt_quat_b)
+        yaw_est = math.atan2(float(R_est_gt[1, 0]), float(R_est_gt[0, 0]))
+        yaw_true = math.atan2(float(R_true_gt[1, 0]), float(R_true_gt[0, 0]))
+        dyaw_v = yaw_est - yaw_true
+        self.last_vision_ori_err_c2_deg = abs(math.degrees(0.5 * math.atan2(math.sin(2.0 * dyaw_v), math.cos(2.0 * dyaw_v))))
+        est_obj_pos_w_np = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+        tgt_xy_np = self.target_pos_w[0, :2].detach().cpu().numpy()
+        onboard_goal_dist_xy = float(np.linalg.norm(est_obj_pos_w_np[:2] - tgt_xy_np))
+
+        # Update onboard LIO-world 2D obstacle map strictly from Gemini 335 D2C non-cardboard 3D clusters (zero GT!):
+        # Gate updates to upright walking (`pelvis_z >= 0.69m` & low torso pitch rate) so fast squat/lift pitch transients
+        # never project shifted ghost clusters under 10Hz LIO ZOH lag!
+        if (
+            arrived_det is not None
+            and getattr(arrived_det, "obstacles_b", None)
+            and (
+                is_reset
+                or (
+                    float(kin_st.pelvis_height_above_floor_m) >= 0.69
+                    and abs(float(st_gt.get("torso_pitch_rate", 0.0))) < 0.50
+                )
+            )
+        ):
+            self._ingest_onboard_obstacles_w(
+                arrived_det.obstacles_b,
+                T_W_torso=T_W_torso,
+                est_box_xy_w=est_obj_pos_w_np[:2],
+                instant_confirm=is_reset,
+            )
+
+        onboard_in_grasp = (
+            self.has_lifted_box
+            or (contact_intent >= 0.2)
+            or (fused.state == "BLIND_FK_LOCK")
+            or (float(fused.est_obj_z_above_floor_m) > float(self.rest_obj_z) + 0.06)
+            or (float(kin_st.pelvis_height_above_floor_m) < 0.66)
+        )
+        pos_horiz_ob = kin_st.R_g_torso @ fused.tracker_obj_pos_b
+        quat_horiz_ob = _np_rotmat_to_quat(kin_st.R_g_torso @ quat_to_rotmat_np(fused.tracker_obj_quat_b))
+        self._update_dynamic_c4_from_body_pose(
+            pos_horiz_ob,
+            quat_horiz_ob,
+            in_grasp=onboard_in_grasp,
+        )
+
+        raw_onboard_qb = torch.as_tensor(fused.tracker_obj_quat_b, dtype=torch.float32, device=self.device).view(1, 4)
+        trk_qb = raw_onboard_qb
+        gen_qb = torch.as_tensor(fused.gen_obj_quat_b, dtype=torch.float32, device=self.device).view(1, 4)
+        if self.c4_box_quat_mul is not None:
+            trk_qb = quat_normalize(quat_mul(trk_qb, self.c4_box_quat_mul))
+            gen_qb = quat_normalize(quat_mul(gen_qb, self.c4_box_quat_mul))
+            trk_ori_6d = sugar_rot6d_from_quat(trk_qb)
+        else:
+            trk_ori_6d = torch.as_tensor(fused.tracker_obj_ori_6d, dtype=torch.float32, device=self.device).view(1, 6)
 
         out = dict(st_gt)
+        out["raw_onboard_obj_quat_b"] = raw_onboard_qb
         out["obj_pos_b"] = torch.as_tensor(fused.tracker_obj_pos_b, dtype=torch.float32, device=self.device).view(1, 3)
-        out["obj_quat_b"] = torch.as_tensor(fused.tracker_obj_quat_b, dtype=torch.float32, device=self.device).view(1, 4)
-        out["obj_ori_6d"] = torch.as_tensor(fused.tracker_obj_ori_6d, dtype=torch.float32, device=self.device).view(1, 6)
+        out["obj_quat_b"] = trk_qb
+        out["obj_ori_6d"] = trk_ori_6d
         out["gen_obj_pos_b"] = torch.as_tensor(fused.gen_obj_pos_b, dtype=torch.float32, device=self.device).view(1, 3)
-        out["gen_obj_quat_b"] = torch.as_tensor(fused.gen_obj_quat_b, dtype=torch.float32, device=self.device).view(1, 4)
+        out["gen_obj_quat_b"] = gen_qb
         out["lio_anchor_pos_w"] = lio_anc_p
         out["lio_anchor_quat_w"] = lio_anc_q
         out["onboard_pelvis_z"] = float(kin_st.pelvis_height_above_floor_m)
         out["onboard_max_ankle_z"] = float(kin_st.max_ankle_height_m)
         out["onboard_obj_z"] = float(fused.est_obj_z_above_floor_m)
         out["onboard_obj_speed"] = float(fused.est_obj_speed_mps)
+        out["onboard_goal_dist_xy"] = onboard_goal_dist_xy
+        out["onboard_fresh_top_rect"] = bool(
+            has_arrived_frame
+            and (arrived_det is not None)
+            and bool(arrived_det.valid)
+            and (getattr(arrived_det, "mode", "") == "top_rect")
+            and (float(getattr(arrived_det, "confidence", 0.0)) >= 0.65)
+            and (int(getattr(self._fusion_fsm, "_yaw_reject_steps", 0)) == 0)
+        )
         return out
 
     # ------------------------------------------------------------------
@@ -864,6 +1078,64 @@ class MuJoCoSim2SimRunner:
             q = -q
         return q / max(float(np.linalg.norm(q)), 1e-12)
 
+    def _update_dynamic_c4_from_body_pose(
+        self,
+        raw_pos_b: np.ndarray,
+        raw_quat_b_wxyz: np.ndarray,
+        *,
+        in_grasp: bool,
+    ) -> None:
+        """Dynamically select whichever of the 4 box faces points toward the robot->box approach ray.
+
+        Computed strictly in `torso_link` (`raw_pos_b[:2]` vs physical box `+X` axis from `raw_quat_b_wxyz`),
+        so it is invariant to `torso_link` global yaw and requires zero ground-truth world pose in
+        `-OnboardDepth` / real-robot deployment. Uses +-53 deg hysteresis around 45 deg face boundaries
+        and latches throughout grasp/carry (`in_grasp=True` or `d_xy <= 0.34 m`).
+        """
+        if not (self.canonicalize_box_c4 and self.spec.task_name == "CarryBox"):
+            self.c4_box_quat_mul = None
+            self._c4_yaw_offset_rad = None
+            return
+
+        d_xy = float(math.hypot(float(raw_pos_b[0]), float(raw_pos_b[1])))
+        if (in_grasp or d_xy <= 0.52) and self._c4_yaw_offset_rad is not None:
+            return
+
+        w, x, y, z = (
+            float(raw_quat_b_wxyz[0]),
+            float(raw_quat_b_wxyz[1]),
+            float(raw_quat_b_wxyz[2]),
+            float(raw_quat_b_wxyz[3]),
+        )
+        n = math.sqrt(w * w + x * x + y * y + z * z)
+        if n < 1e-12:
+            return
+        w, x, y, z = w / n, x / n, y / n, z / n
+        bx = 1.0 - 2.0 * (y * y + z * z)
+        by = 2.0 * (x * y + w * z)
+        box_yaw_b = math.atan2(by, bx)
+        ray_yaw_b = math.atan2(float(raw_pos_b[1]), float(raw_pos_b[0])) if d_xy > 1e-4 else 0.0
+        raw_diff = ((ray_yaw_b - box_yaw_b + math.pi) % (2.0 * math.pi)) - math.pi
+
+        if self._c4_yaw_offset_rad is not None:
+            cur_res = ((raw_diff - self._c4_yaw_offset_rad + math.pi) % (2.0 * math.pi)) - math.pi
+            if abs(cur_res) <= math.radians(53.0):
+                d_yaw = self._c4_yaw_offset_rad
+            else:
+                k_c4 = int(math.floor(raw_diff / (0.5 * math.pi) + 0.5))
+                d_yaw = ((k_c4 * 0.5 * math.pi + math.pi) % (2.0 * math.pi)) - math.pi
+        else:
+            k_c4 = int(math.floor(raw_diff / (0.5 * math.pi) + 0.5))
+            d_yaw = ((k_c4 * 0.5 * math.pi + math.pi) % (2.0 * math.pi)) - math.pi
+
+        if self._c4_yaw_offset_rad is None or abs(d_yaw - self._c4_yaw_offset_rad) > 1e-6:
+            self._c4_yaw_offset_rad = d_yaw
+            self.c4_box_quat_mul = torch.tensor(
+                [[math.cos(0.5 * d_yaw), 0.0, 0.0, math.sin(0.5 * d_yaw)]],
+                dtype=torch.float32,
+                device=self.device,
+            )
+
     def _read_mujoco_tensors(self) -> dict[str, Tensor]:
         """Extract exact sensor tensors from `mj_data` (must be called after `mj_forward`)."""
         p_adr = self.pelvis_qpos_adr
@@ -888,12 +1160,13 @@ class MuJoCoSim2SimRunner:
         )
 
         obj_pos_w = torch.as_tensor(self.mj_data.qpos[o_adr : o_adr + 3], dtype=torch.float32, device=self.device).view(1, 3)
-        obj_quat_w = quat_normalize(
+        raw_obj_quat_w = quat_normalize(
             torch.as_tensor(self.mj_data.qpos[o_adr + 3 : o_adr + 7], dtype=torch.float32, device=self.device).view(1, 4)
         )
+        obj_quat_w = raw_obj_quat_w
+        cur_c = float(self.current_cmd_36_bfs[0, 35].item()) if getattr(self, "current_cmd_36_bfs", None) is not None else 0.0
         if self.canonicalize_box_upright and self.spec.task_name == "CarryBox":
             # Re-evaluate O(24) upright symmetry while box rests ungrasped on floor; latch during grasp/carry
-            cur_c = float(self.current_cmd_36_bfs[0, 35].item()) if getattr(self, "current_cmd_36_bfs", None) is not None else 0.0
             if float(self.mj_data.qpos[o_adr + 2]) < float(self.rest_obj_z) + 0.08 and (self.step_count == 0 or cur_c < 0.5):
                 q_sym_np = self._compute_upright_box_sym_quat_np(
                     self.mj_data.qpos[o_adr + 3 : o_adr + 7],
@@ -907,8 +1180,30 @@ class MuJoCoSim2SimRunner:
                 )
             if self._upright_sym_quat is not None:
                 obj_quat_w = quat_normalize(quat_mul(obj_quat_w, self._upright_sym_quat))
-        if self.c4_box_quat_mul is not None:
-            obj_quat_w = quat_normalize(quat_mul(obj_quat_w, self.c4_box_quat_mul))
+
+        obj_pos_b, raw_obj_quat_b = subtract_frame_transforms(anchor_pos_w, anchor_quat_w, obj_pos_w, obj_quat_w)
+        if not self.onboard_depth_sim:
+            in_grasp_gt = (
+                self.has_lifted_box
+                or (self.step_count > 0 and cur_c >= 0.2)
+                or (float(self.mj_data.qpos[o_adr + 2]) > float(self.rest_obj_z) + 0.06)
+                or (float(self.mj_data.qpos[p_adr + 2]) < 0.66)
+            )
+            # Use world horizontal ray `obj_pos_w - anchor_pos_w` & `obj_quat_w` so torso squat pitch never perturbs `d_xy`
+            ray_w_np = (obj_pos_w[0] - anchor_pos_w[0]).detach().cpu().numpy()
+            self._update_dynamic_c4_from_body_pose(
+                ray_w_np,
+                obj_quat_w[0].detach().cpu().numpy(),
+                in_grasp=in_grasp_gt,
+            )
+            if self.c4_box_quat_mul is not None:
+                obj_quat_w = quat_normalize(quat_mul(obj_quat_w, self.c4_box_quat_mul))
+                obj_quat_b = quat_normalize(quat_mul(raw_obj_quat_b, self.c4_box_quat_mul))
+            else:
+                obj_quat_b = raw_obj_quat_b
+        else:
+            obj_quat_b = raw_obj_quat_b
+
         obj_lin_vel_w = torch.as_tensor(
             self.mj_data.qvel[self.obj_dof_adr : self.obj_dof_adr + 3], dtype=torch.float32, device=self.device
         ).view(1, 3)
@@ -918,7 +1213,6 @@ class MuJoCoSim2SimRunner:
         grav_w = torch.tensor([[0.0, 0.0, -1.0]], dtype=torch.float32, device=self.device)
         proj_grav = quat_apply_inverse(root_quat_w, grav_w)
 
-        obj_pos_b, obj_quat_b = subtract_frame_transforms(anchor_pos_w, anchor_quat_w, obj_pos_w, obj_quat_w)
         obj_ori_6d = sugar_rot6d_from_quat(obj_quat_b)
         mujoco.mj_objectVelocity(
             self.mj_model, self.mj_data, mujoco.mjtObj.mjOBJ_BODY, self.torso_body_id, self._torso_vel6_buf, 1
@@ -938,6 +1232,8 @@ class MuJoCoSim2SimRunner:
             "anchor_quat_w": anchor_quat_w,
             "obj_pos_w": obj_pos_w,
             "obj_quat_w": obj_quat_w,
+            "raw_obj_quat_w": raw_obj_quat_w,
+            "raw_obj_quat_b": raw_obj_quat_b,
             "obj_lin_vel_w": obj_lin_vel_w,
             "obj_pos_b": obj_pos_b,
             "obj_quat_b": obj_quat_b,
@@ -1136,7 +1432,47 @@ class MuJoCoSim2SimRunner:
         self.placement_err_xy_at_settle = float("nan")
         self.last_cmd_jump_rad = 0.0
         self.c4_box_quat_mul = None
+        self._c4_yaw_offset_rad = None
         self._upright_sym_quat = None
+        self._empty_ref_obj_xy = self.mj_data.qpos[o_adr : o_adr + 2].astype(np.float64, copy=True)
+        q_o0 = self.mj_data.qpos[o_adr + 3 : o_adr + 7]
+        self._empty_ref_obj_yaw_deg = math.degrees(
+            math.atan2(2.0 * (q_o0[0] * q_o0[3] + q_o0[1] * q_o0[2]), 1.0 - 2.0 * (q_o0[2] ** 2 + q_o0[3] ** 2))
+        )
+        self._pending_drop_last_action = False
+        self._last_drop_step = -100
+        self._last_async_deliver_step = -100
+        self._c2_tgt_sign = 0.0
+        self._carry_c2_latched = False
+        self._latched_tgt_xy_chk = None
+        self._latched_tgt_yaw_chk = 0.0
+        self._stage_done = False
+        self._stage_L_torso = 0.78
+        self._near_target_pivot = False
+        self._pure_spin_0cm = False
+        self._world_obstacles = []
+        self._next_obs_uid = 1
+        self._avoid_latch = None
+        self._empty_grasp_face_k = None
+        self._empty_native_latch = False
+        self._empty_box_ref_w = None
+        self._empty_box_yaw_ref_w = None
+        self._empty_box_move_streak = 0
+        self._carry_nav_done = False
+        self._nav_phase = ""
+        self._nav_path_w = None
+        self._nav_goal_w = None
+        self._nav_obs_count = 0
+        self._nav_last_replan_step = -100
+        self._active_empty_avoid_pose_b = None
+        self.total_clutter_contacts = 0
+        if (not self.onboard_depth_sim) and self._clutter_geom_specs:
+            for gid, rad in self._clutter_geom_specs:
+                gxy = self.mj_data.geom_xpos[gid, :2].astype(np.float64, copy=True)
+                self._world_obstacles.append(
+                    {"uid": self._next_obs_uid, "xy": gxy, "r": float(rad), "hits": 10, "last_step": 0}
+                )
+                self._next_obs_uid += 1
         self._action_delay_queue = [
             np.zeros(29, dtype=np.float64) for _ in range(self.action_delay_steps)
         ]
@@ -1148,19 +1484,7 @@ class MuJoCoSim2SimRunner:
         self._ema_action_np = None
         self._prev_q_target_np = q_init_pol.copy()
         self._obs_noise_rng = np.random.default_rng((int(self.active_seed) if self.active_seed is not None else 0) + 9973)
-
-        if self.canonicalize_box_c4 and self.spec.task_name == "CarryBox":
-            o_q = self.mj_data.qpos[o_adr + 3 : o_adr + 7]
-            box_yaw = float(np.arctan2(2.0 * (o_q[0] * o_q[3] + o_q[1] * o_q[2]), 1.0 - 2.0 * (o_q[2] ** 2 + o_q[3] ** 2)))
-            ray = self.mj_data.qpos[o_adr : o_adr + 2] - self.mj_data.qpos[p_adr : p_adr + 2]
-            ray_yaw = float(np.arctan2(ray[1], ray[0])) if np.linalg.norm(ray) > 1e-4 else 0.0
-            k_c4 = int(math.floor((ray_yaw - box_yaw) / (0.5 * np.pi) + 0.5))
-            d_yaw = k_c4 * 0.5 * np.pi
-            self.c4_box_quat_mul = torch.tensor(
-                [[float(np.cos(0.5 * d_yaw)), 0.0, 0.0, float(np.sin(0.5 * d_yaw))]],
-                dtype=torch.float32,
-                device=self.device,
-            )
+        self._cam_noise_rng = np.random.default_rng((int(self.active_seed) if self.active_seed is not None else 0) + 20263)
 
         st = self._read_mujoco_tensors()
         st_obs = self._noisy_obs_state(st)
@@ -1231,6 +1555,461 @@ class MuJoCoSim2SimRunner:
                 c = torch.zeros_like(c)
         return torch.cat([q_ref, v_b, w_b, c], dim=-1)
 
+    def _ingest_onboard_obstacles_w(
+        self,
+        obstacles_b: list[tuple[float, float, float]],
+        *,
+        T_W_torso: np.ndarray,
+        est_box_xy_w: np.ndarray,
+        instant_confirm: bool = False,
+    ) -> None:
+        """Fuse Gemini 335 D2C non-cardboard 3D obstacle detections into persistent LIO-world 2D obstacle memory."""
+        R_wt_2d = T_W_torso[:2, :2]
+        p_wt_2d = T_W_torso[:2, 3]
+        for xb, yb, rad_m in obstacles_b:
+            if math.hypot(float(xb), float(yb)) < 0.36:
+                continue
+            obs_w = R_wt_2d @ np.array([float(xb), float(yb)], dtype=np.float64) + p_wt_2d
+            # Never register the target CarryBox itself as an obstacle
+            if float(np.linalg.norm(obs_w - est_box_xy_w)) < 0.36:
+                continue
+            matched = None
+            best_d = 0.38
+            for entry in self._world_obstacles:
+                d_e = float(np.linalg.norm(obs_w - entry["xy"]))
+                if d_e < best_d:
+                    best_d = d_e
+                    matched = entry
+            if matched is not None:
+                prev_hits = int(matched["hits"])
+                alpha = max(0.04, 1.0 / float(prev_hits + 1))
+                matched["xy"] = (1.0 - alpha) * matched["xy"] + alpha * obs_w
+                matched["r"] = (1.0 - alpha) * float(matched["r"]) + alpha * float(rad_m)
+                matched["hits"] = prev_hits + (2 if instant_confirm else 1)
+                matched["last_step"] = self.step_count
+            elif len(self._world_obstacles) < 24:
+                self._world_obstacles.append(
+                    {
+                        "uid": self._next_obs_uid,
+                        "xy": obs_w,
+                        "r": float(rad_m),
+                        "hits": (2 if instant_confirm else 1),
+                        "last_step": self.step_count,
+                    }
+                )
+                self._next_obs_uid += 1
+
+    def _get_confirmed_obstacles_in_torso(
+        self,
+        anc_p: Tensor,
+        anc_q: Tensor,
+        *,
+        exclude_xy_b: np.ndarray | None = None,
+    ) -> list[tuple[int, float, float, float]]:
+        """Project confirmed (`hits >= 2`) world obstacles into current `torso_link` XY `(uid, x_b, y_b, radius_m)`."""
+        if not self._world_obstacles:
+            return []
+        ap = anc_p[0].detach().cpu().numpy().astype(np.float64)
+        aq = anc_q[0].detach().cpu().numpy().astype(np.float64)
+        w, x, y, z = float(aq[0]), float(aq[1]), float(aq[2]), float(aq[3])
+        c_yaw = 1.0 - 2.0 * (y * y + z * z)
+        s_yaw = 2.0 * (x * y + w * z)
+        n_cs = max(math.hypot(c_yaw, s_yaw), 1e-8)
+        c_yaw, s_yaw = c_yaw / n_cs, s_yaw / n_cs
+
+        out: list[tuple[int, float, float, float]] = []
+        for entry in self._world_obstacles:
+            if int(entry["hits"]) < 2:
+                continue
+            dx = float(entry["xy"][0] - ap[0])
+            dy = float(entry["xy"][1] - ap[1])
+            xb = c_yaw * dx + s_yaw * dy
+            yb = -s_yaw * dx + c_yaw * dy
+            if exclude_xy_b is not None and math.hypot(xb - float(exclude_xy_b[0]), yb - float(exclude_xy_b[1])) < 0.30:
+                continue
+            out.append((int(entry["uid"]), xb, yb, float(entry["r"])))
+        return out
+
+    @staticmethod
+    def _seg_point_dist_2d(ax: float, ay: float, bx: float, by: float, px: float, py: float) -> float:
+        dx = bx - ax
+        dy = by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-10:
+            return math.hypot(px - ax, py - ay)
+        t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    @staticmethod
+    def _torso_frame_2d_np(anc_p: Tensor, anc_q: Tensor) -> tuple[np.ndarray, float, float, float]:
+        """Extract `(p_rob_w_xy, cos_yaw, sin_yaw, yaw_rad)` from `torso_link` pose tensor."""
+        ap = anc_p[0].detach().cpu().numpy().astype(np.float64)
+        aq = anc_q[0].detach().cpu().numpy().astype(np.float64)
+        w, x, y, z = float(aq[0]), float(aq[1]), float(aq[2]), float(aq[3])
+        c_yaw = 1.0 - 2.0 * (y * y + z * z)
+        s_yaw = 2.0 * (x * y + w * z)
+        n_cs = max(math.hypot(c_yaw, s_yaw), 1e-8)
+        c_yaw, s_yaw = c_yaw / n_cs, s_yaw / n_cs
+        return ap[:2].copy(), c_yaw, s_yaw, math.atan2(s_yaw, c_yaw)
+
+    def _get_confirmed_obstacles_world(
+        self,
+        *,
+        exclude_xy_w: np.ndarray | None = None,
+    ) -> list[tuple[float, float, float]]:
+        """Return confirmed (`hits >= 2`) world-frame 2D obstacles `(x_w, y_w, radius_m)`."""
+        out: list[tuple[float, float, float]] = []
+        for entry in self._world_obstacles:
+            if int(entry["hits"]) < 2:
+                continue
+            ox, oy = float(entry["xy"][0]), float(entry["xy"][1])
+            if exclude_xy_w is not None and math.hypot(ox - float(exclude_xy_w[0]), oy - float(exclude_xy_w[1])) < 0.30:
+                continue
+            out.append((ox, oy, float(entry["r"])))
+        return out
+
+    def _path_remaining_clear_w(
+        self,
+        rob_xy_w: np.ndarray,
+        path_w: np.ndarray,
+        obs_w: list[tuple[float, float, float]],
+        min_req: float,
+    ) -> bool:
+        """Check whether interior points of cached world path ahead of `rob_xy_w` remain collision-free."""
+        if path_w.shape[0] <= 2 or not obs_w:
+            return True
+        diffs = path_w - rob_xy_w[None, :]
+        idx_near = int(np.argmin(np.hypot(diffs[:, 0], diffs[:, 1])))
+        # Check interior points skipping final 2 points near endpoint standpoint
+        sub = path_w[min(idx_near + 1, path_w.shape[0] - 1) : max(idx_near + 1, path_w.shape[0] - 2)]
+        for pt in sub:
+            if min_point_gap_2d(pt, obs_w) < min_req:
+                return False
+        return True
+
+    def _compute_empty_hand_world_nav_b(
+        self,
+        anc_p: Tensor,
+        anc_q: Tensor,
+        box_xy_b: np.ndarray,
+        raw_box_quat_b_wxyz: np.ndarray,
+        *,
+        fresh_box_ori: bool = True,
+    ) -> np.ndarray | None:
+        """World-frame A* ESDF + Pure-Pursuit empty-handed obstacle avoidance with heading-gated native grasp handoff."""
+        p_rob_w, c_yaw, s_yaw, torso_yaw_w = self._torso_frame_2d_np(anc_p, anc_q)
+        bx, by = float(box_xy_b[0]), float(box_xy_b[1])
+        d_box = math.hypot(bx, by)
+        p_box_w = np.array(
+            [p_rob_w[0] + c_yaw * bx - s_yaw * by, p_rob_w[1] + s_yaw * bx + c_yaw * by],
+            dtype=np.float64,
+        )
+        obs_w = self._get_confirmed_obstacles_world(exclude_xy_w=p_box_w)
+        if not obs_w:
+            self._empty_grasp_face_k = None
+            self._empty_native_latch = False
+            self._nav_path_w = None
+            return None
+
+        # Unlock latches & cached path if the CarryBox was moved live (debounce ONLY while already latched in
+        # OnboardDepth native grasp so a single 20ms border-clipped depth spike cannot wipe `_empty_native_latch`!)
+        if self._empty_box_ref_w is None:
+            box_moved_live = True
+            self._empty_box_move_streak = 0
+        else:
+            box_shift = float(np.linalg.norm(p_box_w - self._empty_box_ref_w))
+            if self.onboard_depth_sim and self._empty_native_latch:
+                shift_thr = 0.16 if fresh_box_ori else 0.22
+                if box_shift > shift_thr:
+                    self._empty_box_move_streak += 1
+                else:
+                    self._empty_box_move_streak = 0
+                box_moved_live = self._empty_box_move_streak >= 4
+            else:
+                self._empty_box_move_streak = 0
+                box_moved_live = box_shift > 0.14
+        if box_moved_live:
+            self._empty_box_ref_w = p_box_w.copy()
+            self._empty_box_move_streak = 0
+            self._empty_box_yaw_ref_w = None
+            self._empty_native_latch = False
+            self._empty_grasp_face_k = None
+            if self._nav_phase == "empty":
+                self._nav_path_w = None
+
+        w, x, y, z = (
+            float(raw_box_quat_b_wxyz[0]),
+            float(raw_box_quat_b_wxyz[1]),
+            float(raw_box_quat_b_wxyz[2]),
+            float(raw_box_quat_b_wxyz[3]),
+        )
+        box_yaw_b = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+        meas_box_yaw_w = torso_yaw_w + box_yaw_b
+        cos_head = bx / max(d_box, 1e-4)
+        # Update face-grid reference yaw modulo pi/2 (C4 symmetry) ONLY on a FRESH unclipped `top_rect` frame
+        # centered inside forward FOV (`cos_head >= 0.80`) with unoccluded camera-to-box sightline (`los_gap >= 0.18m`):
+        # prevents stale `_world_hold_yaw_w` snapshots or pole-occluded frames from flipping grasp faces mid-detour!
+        los_gap = min_chord_gap_2d(p_rob_w, p_box_w, obs_w)
+        if self._empty_box_yaw_ref_w is None:
+            self._empty_box_yaw_ref_w = meas_box_yaw_w
+        elif fresh_box_ori and cos_head >= 0.80 and los_gap >= 0.18:
+            d_c4 = ((meas_box_yaw_w - self._empty_box_yaw_ref_w + 0.25 * math.pi) % (0.5 * math.pi)) - 0.25 * math.pi
+            self._empty_box_yaw_ref_w += 0.20 * d_c4
+        box_yaw_w = self._empty_box_yaw_ref_w
+        normals_w = [
+            np.array([math.cos(box_yaw_w + k * 0.5 * math.pi), math.sin(box_yaw_w + k * 0.5 * math.pi)], dtype=np.float64)
+            for k in range(4)
+        ]
+        u_box_to_rob_w = (p_rob_w - p_box_w) / max(d_box, 1e-4)
+        # Releasing avoidance within `0.88m` unmasks `obj_pos_b` to Tracker -> enforce `cos_head >= 0.85` (+-31 deg)!
+        heading_ready = (cos_head >= 0.85) if (d_box <= 0.88) else (cos_head >= 0.45)
+
+        # 1. Maintain active native grasp latch if direct chord remains safe and heading is valid
+        p_nat_w = p_box_w + 0.47 * u_box_to_rob_w
+        psq_nat_w = p_box_w + 0.58 * u_box_to_rob_w
+        if self._empty_native_latch:
+            latch_chord_ok = (
+                min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.24
+                if d_box <= 0.58
+                else (
+                    min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= 0.35
+                    and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.28
+                )
+            )
+            if latch_chord_ok and (d_box > 0.88 or cos_head >= 0.72):
+                return None
+            self._empty_native_latch = False
+
+        # 2. Direct unobstructed native approach check (checked EVERY step -> immediate zero-overshoot handoff once clear!)
+        face_align = max(float(nk.dot(u_box_to_rob_w)) for nk in normals_w)
+        req_chord_nat = 0.38 if d_box <= 1.25 else 0.54
+        if (
+            face_align >= 0.78
+            and min_point_gap_2d(p_nat_w, obs_w) >= 0.23
+            and min_point_gap_2d(psq_nat_w, obs_w) >= 0.23
+            and min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= req_chord_nat
+            and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.28
+        ):
+            if heading_ready:
+                self._empty_native_latch = True
+                self._nav_path_w = None
+                return None
+            if d_box <= 0.88:
+                self._nav_path_w = None
+                return np.array([bx, by], dtype=np.float64)
+
+        # 3. Cached World-Frame A* + ESDF path to best squat-safe grasp face standpoint `pk_w`
+        need_replan = (self._nav_phase != "empty") or (self._nav_path_w is None) or (self._nav_goal_w is None)
+        p_look_w = p_box_w
+        rem_arc = d_box
+        if not need_replan and self._nav_path_w is not None and self._nav_goal_w is not None:
+            p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
+            goal_shifted = False
+            if self._empty_grasp_face_k is not None:
+                cur_pk_w = p_box_w + 0.48 * normals_w[self._empty_grasp_face_k]
+                goal_shifted = float(np.linalg.norm(cur_pk_w - self._nav_goal_w)) > 0.12
+            obs_changed = (
+                goal_shifted
+                or (len(obs_w) != self._nav_obs_count)
+                or (not self._path_remaining_clear_w(p_rob_w, self._nav_path_w, obs_w, min_req=0.35))
+            )
+            if cte > 0.34 or (obs_changed and (self.step_count - self._nav_last_replan_step) >= 12):
+                need_replan = True
+
+        if need_replan:
+            best_score = 1e18
+            best_path: np.ndarray | None = None
+            best_goal: np.ndarray | None = None
+            best_k: int | None = None
+            for r_box_try, res_try, sw_try, psq_min_try in ((0.40, 0.08, 0.85, 0.21), (0.36, 0.06, 0.90, 0.18)):
+                for k, nk in enumerate(normals_w):
+                    pk_w = p_box_w + 0.48 * nk
+                    psq_w = p_box_w + 0.58 * nk
+                    if (
+                        min_point_gap_2d(pk_w, obs_w) < 0.23
+                        or min_point_gap_2d(psq_w, obs_w) < psq_min_try
+                        or min_chord_gap_2d(pk_w, p_box_w, obs_w) < 0.23
+                    ):
+                        continue
+                    cost_k, path_k = plan_world_path_astar_esdf(
+                        p_rob_w,
+                        pk_w,
+                        obs_w,
+                        r_hard=0.43,
+                        r_soft=0.61,
+                        soft_weight=sw_try,
+                        res=res_try,
+                        box_obstacle=(float(p_box_w[0]), float(p_box_w[1]), r_box_try),
+                        box_keyhole_dir=(float(nk[0]), float(nk[1])),
+                        init_heading_xy=(c_yaw, s_yaw),
+                    )
+                    if path_k is None or cost_k >= 1e8:
+                        continue
+                    prox_pen = sum(
+                        max(0.0, (r_o + 0.55) - math.hypot(float(psq_w[0] - ox), float(psq_w[1] - oy))) * 2.4
+                        for ox, oy, r_o in obs_w
+                    )
+                    hyst_k = -0.45 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
+                    tot = cost_k + prox_pen + hyst_k
+                    if tot < best_score:
+                        best_score = tot
+                        best_path = path_k
+                        best_goal = pk_w
+                        best_k = k
+                if best_path is not None:
+                    break
+
+            if best_path is None:
+                # Fallback: route directly toward box while avoiding obstacles
+                _, best_path = plan_world_path_astar_esdf(
+                    p_rob_w, p_box_w, obs_w, r_hard=0.41, r_soft=0.59, soft_weight=0.85, init_heading_xy=(c_yaw, s_yaw)
+                )
+                best_goal = p_box_w
+
+            if best_path is None:
+                return None if heading_ready else np.array([bx, by], dtype=np.float64)
+
+            self._nav_phase = "empty"
+            self._nav_path_w = best_path
+            self._nav_goal_w = best_goal
+            self._empty_grasp_face_k = best_k
+            self._nav_obs_count = len(obs_w)
+            self._nav_last_replan_step = self.step_count
+            p_look_w, rem_arc, _ = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
+
+        # 4. Arrival at chosen open grasp standpoint `pk_w`:
+        # Start decelerating/pivoting early (`rem_arc <= 0.38m`) once inside the chosen face's open quadrant so
+        # 24-step Generator coasting inertia lands right ON `pk_w` instead of overshooting into adjacent obstacles!
+        dist_to_goal = float(np.linalg.norm(p_rob_w - self._nav_goal_w)) if self._nav_goal_w is not None else rem_arc
+        in_chosen_quad = (
+            True
+            if self._empty_grasp_face_k is None
+            else (float(normals_w[self._empty_grasp_face_k].dot(u_box_to_rob_w)) >= 0.72)
+        )
+        if (rem_arc <= 0.24 or dist_to_goal <= 0.24) or (in_chosen_quad and (rem_arc <= 0.38 or dist_to_goal <= 0.34)):
+            if heading_ready and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.24:
+                self._empty_native_latch = True
+                self._nav_path_w = None
+                return None
+            return np.array([bx, by], dtype=np.float64)
+
+        dx_w = float(p_look_w[0] - p_rob_w[0])
+        dy_w = float(p_look_w[1] - p_rob_w[1])
+        lx_b = c_yaw * dx_w + s_yaw * dy_w
+        ly_b = -s_yaw * dx_w + c_yaw * dy_w
+        if math.hypot(lx_b, ly_b) < 1e-4:
+            return np.array([bx, by], dtype=np.float64)
+        return np.array([lx_b, ly_b], dtype=np.float64)
+
+    def _compute_carry_world_nav_b(
+        self,
+        anc_p: Tensor,
+        anc_q: Tensor,
+        u_tgt_b_np: np.ndarray,
+    ) -> tuple[np.ndarray, float] | None:
+        """World-frame A* ESDF + Pure-Pursuit carry navigation into unobstructed C2 placement runway."""
+        self._empty_grasp_face_k = None
+        self._empty_native_latch = False
+        obs_w = self._get_confirmed_obstacles_world(exclude_xy_w=None)
+        if not obs_w:
+            self._nav_path_w = None
+            return None
+
+        p_rob_w, c_yaw, s_yaw, _ = self._torso_frame_2d_np(anc_p, anc_q)
+        p_tgt_w = self.target_pos_w[0, :2].detach().cpu().numpy().astype(np.float64)
+        utx_b, uty_b = float(u_tgt_b_np[0]), float(u_tgt_b_np[1])
+        u_tgt_w = np.array([c_yaw * utx_b - s_yaw * uty_b, s_yaw * utx_b + c_yaw * uty_b], dtype=np.float64)
+        un = float(np.linalg.norm(u_tgt_w))
+        if un > 1e-6:
+            u_tgt_w /= un
+        else:
+            u_tgt_w = np.array([1.0, 0.0], dtype=np.float64)
+
+        p_stand_w = p_tgt_w - 0.43 * u_tgt_w
+        p_runway_w = p_tgt_w - 0.66 * u_tgt_w
+        # Prefer 0.66m runway entry if wide clear (prevents 90-deg T-bone), else aim directly at 0.43m placement standpoint
+        if min_point_gap_2d(p_runway_w, obs_w) >= 0.40 and min_chord_gap_2d(p_runway_w, p_stand_w, obs_w) >= 0.38:
+            p_goal_w = p_runway_w
+        else:
+            p_goal_w = p_stand_w
+
+        # 1. Keep native placement active once carry detour is done unless a newly seen obstacle / drift threatens the chord
+        d_to_stand = float(np.linalg.norm(p_rob_w - p_stand_w))
+        if self._carry_nav_done:
+            req_keep = 0.38 if d_to_stand > 0.45 else 0.30
+            if d_to_stand > 0.34 and min_chord_gap_2d(p_rob_w, p_stand_w, obs_w) < req_keep:
+                self._carry_nav_done = False
+                self._nav_path_w = None
+            else:
+                return None
+
+        # 2. Direct unobstructed check EVERY step -> immediate zero-overshoot handoff to native placement once past obstacles!
+        req_carry_direct = 0.43 if d_to_stand <= 1.25 else 0.55
+        if (
+            min_chord_gap_2d(p_rob_w, p_goal_w, obs_w) >= req_carry_direct
+            and min_chord_gap_2d(p_rob_w, p_stand_w, obs_w) >= max(0.38, req_carry_direct - 0.05)
+            and min_chord_gap_2d(p_rob_w, p_tgt_w, obs_w) >= 0.32
+        ):
+            self._carry_nav_done = True
+            self._nav_path_w = None
+            return None
+
+        # 3. Cached World-Frame A* + ESDF path to `p_goal_w`
+        need_replan = (
+            (self._nav_phase != "carry")
+            or (self._nav_path_w is None)
+            or (self._nav_goal_w is None)
+            or (float(np.linalg.norm(p_goal_w - self._nav_goal_w)) > 0.14)
+        )
+        p_look_w = p_goal_w
+        rem_arc = float(np.linalg.norm(p_goal_w - p_rob_w))
+        if not need_replan and self._nav_path_w is not None:
+            p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.68)
+            obs_changed = (len(obs_w) != self._nav_obs_count) or (
+                not self._path_remaining_clear_w(p_rob_w, self._nav_path_w, obs_w, min_req=0.37)
+            )
+            if cte > 0.34 or (obs_changed and (self.step_count - self._nav_last_replan_step) >= 12):
+                need_replan = True
+
+        if need_replan:
+            _, path_c = plan_world_path_astar_esdf(
+                p_rob_w,
+                p_goal_w,
+                obs_w,
+                r_hard=0.435,
+                r_soft=0.64,
+                soft_weight=1.15,
+                res=0.05,
+                init_heading_xy=(c_yaw, s_yaw),
+            )
+            if path_c is None:
+                _, path_c = plan_world_path_astar_esdf(
+                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.05, init_heading_xy=(c_yaw, s_yaw)
+                )
+            if path_c is None:
+                return None
+            self._nav_phase = "carry"
+            self._nav_path_w = path_c
+            self._nav_goal_w = p_goal_w.copy()
+            self._nav_obs_count = len(obs_w)
+            self._nav_last_replan_step = self.step_count
+            p_look_w, rem_arc, _ = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.68)
+
+        # 4. Runway arrival handoff to native Generator alignment & placement
+        dist_to_goal = float(np.linalg.norm(p_rob_w - p_goal_w))
+        if (rem_arc <= 0.24 or dist_to_goal <= 0.24) and min_chord_gap_2d(p_rob_w, p_stand_w, obs_w) >= 0.34:
+            self._carry_nav_done = True
+            self._nav_path_w = None
+            return None
+
+        dx_w = float(p_look_w[0] - p_rob_w[0])
+        dy_w = float(p_look_w[1] - p_rob_w[1])
+        lx_b = c_yaw * dx_w + s_yaw * dy_w
+        ly_b = -s_yaw * dx_w + c_yaw * dy_w
+        if math.hypot(lx_b, ly_b) < 1e-4:
+            return None
+        return np.array([lx_b, ly_b], dtype=np.float64), float(rem_arc)
+
     def _single_generator_obs_frame(self, st: dict[str, Tensor]) -> dict[str, Tensor]:
         """Compute current single-frame inputs matching `MotionCommand._get_generator_obs`."""
         tgt_q_w = (
@@ -1243,11 +2022,303 @@ class MuJoCoSim2SimRunner:
         t_pos_b, t_ori_b = subtract_frame_transforms(
             anc_p, anc_q, self.target_pos_w, tgt_q_w
         )
+        obj_p_b = st.get("gen_obj_pos_b", st["obj_pos_b"])
+        obj_ori_b = st.get("gen_obj_quat_b", st["obj_quat_b"])
+        true_obj_xy_np = obj_p_b[0, :2].detach().cpu().numpy().astype(np.float64)
+        raw_t_pos_xy_np = t_pos_b[0, :2].detach().cpu().numpy().astype(np.float64)
+        carry_goal_torso_xy_np = raw_t_pos_xy_np.copy()
+        obs_b_list = self._get_confirmed_obstacles_in_torso(
+            anc_p,
+            anc_q,
+            exclude_xy_b=(None if self.has_lifted_box else true_obj_xy_np),
+        )
+
+        obs_w_carry = self._get_confirmed_obstacles_world(exclude_xy_w=None) if obs_b_list else []
+
+        def _c2_branch_obs_pen(u_cand_w: np.ndarray) -> float:
+            """Evaluate C2 placement runway obstacle penalty in exact flat world XY (invariant to squat torso pitch!)."""
+            if not obs_w_carry:
+                return 0.0
+            p_tw = self.target_pos_w[0, :2].detach().cpu().numpy().astype(np.float64)
+            sp43 = p_tw - 0.43 * u_cand_w
+            sp70 = p_tw - 0.70 * u_cand_w
+            pen = 0.0
+            for ox, oy, rad in obs_w_carry:
+                d43 = math.hypot(float(sp43[0] - ox), float(sp43[1] - oy))
+                d70 = math.hypot(float(sp70[0] - ox), float(sp70[1] - oy))
+                d_s = self._seg_point_dist_2d(float(sp70[0]), float(sp70[1]), float(sp43[0]), float(sp43[1]), ox, oy)
+                if d43 < rad + 0.34:
+                    pen += 8.0 + 4.0 * ((rad + 0.34) - d43)
+                else:
+                    pen += max(0.0, (rad + 0.46) - d43) * 2.0
+                pen += max(0.0, (rad + 0.44) - d_s) * 2.0 + max(0.0, (rad + 0.44) - d70) * 1.2
+            return pen
+
+        if self.generator is not None and getattr(self.generator, "c2_canonicalize_target", False):
+            o6 = self.generator.quat_to_6d_rotation_col(obj_ori_b)
+            if getattr(self.generator, "c2_canonicalize_obj", False):
+                o6 = o6 * torch.where(o6[..., 0:1] < 0.0, -1.0, 1.0)
+            t6 = self.generator.quat_to_6d_rotation_col(t_ori_b)
+            u_box_xy = F.normalize(o6[:, [0, 2]], dim=-1, eps=1e-6)
+            u_tgt_raw = F.normalize(t6[:, [0, 2]], dim=-1, eps=1e-6)
+
+            # Unlock latched C2 placement branch & staging corridor if user moves/rotates `target_vis` live
+            cur_txy = self.target_pos_w[0, :2].detach().cpu().numpy().copy()
+            tq_c = tgt_q_w[0]
+            cur_tyaw = math.atan2(
+                2.0 * float(tq_c[0] * tq_c[3] + tq_c[1] * tq_c[2]),
+                1.0 - 2.0 * float(tq_c[2] ** 2 + tq_c[3] ** 2),
+            )
+            u_tgt_w_pos = np.array([math.cos(cur_tyaw), math.sin(cur_tyaw)], dtype=np.float64)
+            if self._latched_tgt_xy_chk is not None:
+                d_t = float(np.linalg.norm(cur_txy - self._latched_tgt_xy_chk))
+                dy_t = abs(((cur_tyaw - self._latched_tgt_yaw_chk + math.pi) % (2.0 * math.pi)) - math.pi)
+                if d_t > 0.12 or dy_t > math.radians(15.0):
+                    self._carry_c2_latched = False
+                    self._stage_done = False
+                    self._carry_nav_done = False
+                    self._nav_path_w = None
+
+            if not self.has_lifted_box:
+                self._carry_c2_latched = False
+                self._stage_done = False
+                self._carry_nav_done = False
+                dot_xy = float((o6[0, :4] * t6[0, :4]).sum().item())
+                self._c2_tgt_sign = 1.0 if dot_xy >= 0.0 else -1.0
+            elif not self._carry_c2_latched:
+                # Closest-standpoint C2 branch theorem in `torso_link` (`t_pos_b[:, :2] == p_tgt - p_torso`):
+                # Gate near-vs-far on true box-to-target distance `d_box_tgt0`:
+                # - Far (`d_box_tgt0 >= 0.72m`): favor near-side approach standpoint & smooth upstream entry (`0.68..0.88m`).
+                # - Near (`d_box_tgt0 < 0.72m`): favor <=90-deg shorter rotation arc from `u_box_xy` & step directly onto
+                #   the `0.43m` `turn_in_place_v35` placement circle with ZERO outward turn (`w_ori = 0`)!
+                v_travel = t_pos_b[0, :2]
+                dist_tr = float(v_travel.norm().item())
+                d_box_tgt0 = float((t_pos_b[0, :2] - obj_p_b[0, :2]).norm().item())
+                self._near_target_pivot = d_box_tgt0 < 0.72
+                self._pure_spin_0cm = d_box_tgt0 < 0.12
+                if not self._near_target_pivot:
+                    u_tr = v_travel / max(dist_tr, 1e-4)
+                    base_score = float((0.78 * u_tr + 0.22 * u_box_xy[0]).dot(u_tgt_raw[0]).item())
+                    if obs_w_carry:
+                        pen_pos = _c2_branch_obs_pen(u_tgt_w_pos)
+                        pen_neg = _c2_branch_obs_pen(-u_tgt_w_pos)
+                        score = base_score + (pen_neg - pen_pos)
+                    else:
+                        score = base_score
+                else:
+                    u_tr = v_travel / max(dist_tr, 1e-4)
+                    base_score = float((0.20 * u_tr + 0.80 * u_box_xy[0]).dot(u_tgt_raw[0]).item())
+                    if obs_w_carry:
+                        pen_pos = _c2_branch_obs_pen(u_tgt_w_pos)
+                        pen_neg = _c2_branch_obs_pen(-u_tgt_w_pos)
+                        score = base_score + (pen_neg - pen_pos)
+                    else:
+                        score = base_score
+                self._c2_tgt_sign = 1.0 if score >= 0.0 else -1.0
+                self._carry_c2_latched = True
+                self._latched_tgt_xy_chk = cur_txy
+                self._latched_tgt_yaw_chk = cur_tyaw
+
+                u_chosen = u_tgt_raw[0] * self._c2_tgt_sign
+                t_al0 = float(v_travel.dot(u_chosen).item())
+                t_la0 = float((v_travel - t_al0 * u_chosen).norm().item())
+                cross0_deg = math.degrees(math.atan2(t_la0, max(t_al0, -2.0))) if dist_tr > 0.08 else 0.0
+                stand_d0 = float((v_travel - 0.43 * u_chosen).norm().item())
+                if (cross0_deg <= 25.0 and t_al0 >= 0.36) or stand_d0 < 0.16:
+                    # Already inside straight/mild approach cone or right on the 0.43m placement standpoint!
+                    self._stage_done = True
+                else:
+                    self._stage_done = False
+                    if self._near_target_pivot:
+                        self._stage_L_torso = 0.43
+                    elif obs_b_list:
+                        self._stage_L_torso = min(0.64, max(0.45, 0.85 * dist_tr))
+                    else:
+                        ideal_L = min(0.88, max(0.68, 0.68 + 0.20 * ((cross0_deg - 45.0) / 45.0)))
+                        self._stage_L_torso = min(ideal_L, max(0.43, 0.88 * dist_tr))
+            elif obs_w_carry and (not self._stage_done):
+                # If a newly perceived onboard obstacle physically blocks the latched 0.43m placement standpoint while
+                # the 180-deg C2 opposite standpoint is unobstructed, flip C2 branch cleanly!
+                v_tr_chk = t_pos_b[0, :2]
+                if float(v_tr_chk.norm().item()) > 0.60:
+                    u_cur_w = u_tgt_w_pos * float(self._c2_tgt_sign)
+                    if _c2_branch_obs_pen(u_cur_w) >= 6.0 and _c2_branch_obs_pen(-u_cur_w) < 1.5:
+                        self._c2_tgt_sign = -self._c2_tgt_sign
+                        self._stage_L_torso = 0.62
+                        self._carry_nav_done = False
+                        self._nav_path_w = None
+
+            if self._c2_tgt_sign < 0.0:
+                q_rz_pi = t_ori_b.new_tensor([[0.0, 0.0, 0.0, 1.0]])
+                t_ori_b = quat_normalize(quat_mul(t_ori_b, q_rz_pi))
+
+            if getattr(self.generator, "use_target_ori", False):
+                t6_f = self.generator.quat_to_6d_rotation_col(t_ori_b)
+                u_tgt_xy = F.normalize(t6_f[:, [0, 2]], dim=-1, eps=1e-6)[0]
+
+                if not self.has_lifted_box:
+                    # Empty-handed near-target realignment pickup:
+                    # In training episodes, `||target - box|| < 0.25m` with `contact=0` only occurs during terminal
+                    # post-placement stand. If the box is sitting on/near the target (`< 0.52m`) but misaligned in yaw
+                    # (`> 18 deg`) or displaced (`> 0.16m`), keep virtual `target - box` at 0.58m along `u_tgt_xy`
+                    # until lifted so Generator cleanly picks the box up to adjust its pose in place!
+                    box_to_tgt0 = t_pos_b[0, :2] - obj_p_b[0, :2]
+                    d_bt0 = float(box_to_tgt0.norm().item())
+                    cos_al0 = float((u_box_xy[0] * u_tgt_xy).sum().clamp(-1.0, 1.0).item())
+                    dpsi0_deg = math.degrees(math.acos(cos_al0))
+                    if d_bt0 < 0.52 and (dpsi0_deg > 18.0 or d_bt0 > 0.16):
+                        t_pos_b = t_pos_b.clone()
+                        t_pos_b[0, :2] = obj_p_b[0, :2] + 0.58 * u_tgt_xy
+                elif not self._stage_done:
+                    torso_to_tgt = t_pos_b[0, :2]
+                    dist_torso_tgt = float(torso_to_tgt.norm().item())
+                    t_along = float(torso_to_tgt.dot(u_tgt_xy).item())
+                    t_lat = float((torso_to_tgt - t_along * u_tgt_xy).norm().item())
+                    t_cross_deg = math.degrees(math.atan2(t_lat, max(t_along, -2.0))) if dist_torso_tgt > 0.08 else 0.0
+
+                    is_near_piv = getattr(self, "_near_target_pivot", False)
+                    L_tor = 0.43 if is_near_piv else min(self._stage_L_torso, max(0.43, 0.92 * dist_torso_tgt))
+                    torso_stage_delta = torso_to_tgt - L_tor * u_tgt_xy
+                    carry_goal_torso_xy_np = torso_stage_delta.detach().cpu().numpy().astype(np.float64)
+                    d_t_stage = float(torso_stage_delta.norm().item())
+
+                    if d_t_stage < 0.18 or ((not is_near_piv) and t_along > 0.48 and t_lat < 0.12 and t_cross_deg < 14.0):
+                        self._stage_done = True
+                        carry_goal_torso_xy_np = (torso_to_tgt - 0.42 * u_tgt_xy).detach().cpu().numpy().astype(np.float64)
+                    else:
+                        dir_stage = torso_stage_delta / max(d_t_stage, 1e-4)
+                        box_to_tgt = t_pos_b[0, :2] - obj_p_b[0, :2]
+                        w_st = (
+                            min(1.0, max(0.0, (d_t_stage - 0.16) / 0.48))
+                            if obs_b_list
+                            else min(1.0, max(0.0, (d_t_stage - 0.15) / 0.18))
+                        )
+                        if is_near_piv:
+                            if getattr(self, "_pure_spin_0cm", False):
+                                rem_len = max(0.46, d_t_stage + 0.14)
+                                carrot_delta = w_st * (rem_len * dir_stage) + (1.0 - w_st) * box_to_tgt
+                                t_pos_b = t_pos_b.clone()
+                                t_pos_b[0, :2] = obj_p_b[0, :2] + carrot_delta
+                                if float(dir_stage.dot(u_tgt_xy).item()) < -0.08:
+                                    w_ori_n = min(1.0, max(0.0, (d_t_stage - 0.22) / 0.24))
+                                    if w_ori_n > 0.0:
+                                        u_blend = F.normalize(w_ori_n * dir_stage + (1.0 - w_ori_n) * u_tgt_xy, dim=-1, eps=1e-6)
+                                        yaw_tgt = math.atan2(float(u_tgt_xy[1].item()), float(u_tgt_xy[0].item()))
+                                        yaw_bl = math.atan2(float(u_blend[1].item()), float(u_blend[0].item()))
+                                        dy_b = ((yaw_bl - yaw_tgt + math.pi) % (2.0 * math.pi)) - math.pi
+                                        dq_b = t_ori_b.new_tensor([[math.cos(0.5 * dy_b), 0.0, 0.0, math.sin(0.5 * dy_b)]])
+                                        t_ori_b = quat_normalize(quat_mul(dq_b, t_ori_b))
+                            else:
+                                rem_len = max(0.40, d_t_stage + 0.08)
+                                carrot_delta = w_st * (rem_len * dir_stage) + (1.0 - w_st) * box_to_tgt
+                                t_pos_b = t_pos_b.clone()
+                                t_pos_b[0, :2] = obj_p_b[0, :2] + carrot_delta
+                        else:
+                            if obs_b_list:
+                                rem_len = min(1.10, max(0.48, d_t_stage + 0.22))
+                            else:
+                                rem_len = max(0.56, d_t_stage + max(0.22, L_tor - 0.35))
+                            carrot_delta = w_st * (rem_len * dir_stage) + (1.0 - w_st) * box_to_tgt
+                            t_pos_b = t_pos_b.clone()
+                            t_pos_b[0, :2] = obj_p_b[0, :2] + carrot_delta
+
+                            w_ori = (
+                                min(1.0, max(0.0, (d_t_stage - 0.45) / 0.42))
+                                if obs_b_list
+                                else min(1.0, max(0.0, (d_t_stage - 0.26) / 0.34))
+                            )
+                            if w_ori > 0.0:
+                                u_blend = F.normalize(w_ori * dir_stage + (1.0 - w_ori) * u_tgt_xy, dim=-1, eps=1e-6)
+                                yaw_tgt = math.atan2(float(u_tgt_xy[1].item()), float(u_tgt_xy[0].item()))
+                                yaw_bl = math.atan2(float(u_blend[1].item()), float(u_blend[0].item()))
+                                dy_b = ((yaw_bl - yaw_tgt + math.pi) % (2.0 * math.pi)) - math.pi
+                                dq_b = t_ori_b.new_tensor([[math.cos(0.5 * dy_b), 0.0, 0.0, math.sin(0.5 * dy_b)]])
+                                t_ori_b = quat_normalize(quat_mul(dq_b, t_ori_b))
+                else:
+                    carry_goal_torso_xy_np = (t_pos_b[0, :2] - 0.42 * u_tgt_xy).detach().cpu().numpy().astype(np.float64)
+
+        # World-frame 2D Grid A* + ESDF + Pure-Pursuit obstacle avoidance (approach & carry!)
+        self._active_empty_avoid_pose_b = None
+        if obs_b_list:
+            if not self.has_lifted_box:
+                raw_phys_qb = st.get("raw_onboard_obj_quat_b", st.get("raw_obj_quat_b", obj_ori_b))
+                raw_q_np = raw_phys_qb[0].detach().cpu().numpy().astype(np.float64)
+                fresh_ori = bool(st.get("onboard_fresh_top_rect", True)) if self.onboard_depth_sim else True
+                wp_empty = self._compute_empty_hand_world_nav_b(
+                    anc_p, anc_q, true_obj_xy_np, raw_q_np, fresh_box_ori=fresh_ori
+                )
+                if wp_empty is not None:
+                    d_wp = float(math.hypot(float(wp_empty[0]), float(wp_empty[1])))
+                    u_av = wp_empty / max(d_wp, 1e-4)
+                    # Keep `av_dist = 1.15m` (>= 0.85m Tracker `empty_obj_mask` threshold & inside Generator turn-to-pickup manifold!)
+                    av_dist = 1.15
+                    u_av_t = obj_p_b.new_tensor([float(u_av[0]), float(u_av[1])])
+                    new_obj_xy = av_dist * u_av_t
+                    obj_p_b = obj_p_b.clone()
+                    obj_p_b[0, :2] = new_obj_xy
+                    t_pos_b = t_pos_b.clone()
+                    t_pos_b[0, :2] = new_obj_xy + 0.85 * u_av_t
+                    # Preserve C4 SE(2) covariance: align virtual box & target `+X` with `u_av`
+                    yaw_av = math.atan2(float(u_av[1]), float(u_av[0]))
+                    oq = obj_ori_b[0]
+                    yaw_o = math.atan2(
+                        2.0 * float(oq[0] * oq[3] + oq[1] * oq[2]),
+                        1.0 - 2.0 * float(oq[2] ** 2 + oq[3] ** 2),
+                    )
+                    dy_o = ((yaw_av - yaw_o + math.pi) % (2.0 * math.pi)) - math.pi
+                    dq_o = obj_ori_b.new_tensor([[math.cos(0.5 * dy_o), 0.0, 0.0, math.sin(0.5 * dy_o)]])
+                    obj_ori_b = quat_normalize(quat_mul(dq_o, obj_ori_b))
+                    self._active_empty_avoid_pose_b = (obj_p_b.clone(), sugar_rot6d_from_quat(obj_ori_b))
+                    tq = t_ori_b[0]
+                    yaw_t = math.atan2(
+                        2.0 * float(tq[0] * tq[3] + tq[1] * tq[2]),
+                        1.0 - 2.0 * float(tq[2] ** 2 + tq[3] ** 2),
+                    )
+                    dy_t2 = ((yaw_av - yaw_t + math.pi) % (2.0 * math.pi)) - math.pi
+                    dq_t2 = t_ori_b.new_tensor([[math.cos(0.5 * dy_t2), 0.0, 0.0, math.sin(0.5 * dy_t2)]])
+                    t_ori_b = quat_normalize(quat_mul(dq_t2, t_ori_b))
+            else:
+                if self.generator is not None and getattr(self.generator, "use_target_ori", False):
+                    t6_c2 = self.generator.quat_to_6d_rotation_col(
+                        quat_normalize(
+                            quat_mul(
+                                subtract_frame_transforms(anc_p, anc_q, self.target_pos_w, tgt_q_w)[1],
+                                t_ori_b.new_tensor([[0.0, 0.0, 0.0, 1.0]]),
+                            )
+                        )
+                        if self._c2_tgt_sign < 0.0
+                        else subtract_frame_transforms(anc_p, anc_q, self.target_pos_w, tgt_q_w)[1]
+                    )
+                    u_tgt_b_np = F.normalize(t6_c2[:, [0, 2]], dim=-1, eps=1e-6)[0].detach().cpu().numpy().astype(np.float64)
+                else:
+                    u_tgt_b_np = np.array([1.0, 0.0], dtype=np.float64)
+                carry_nav = self._compute_carry_world_nav_b(anc_p, anc_q, u_tgt_b_np)
+                if carry_nav is not None:
+                    wp_carry, rem_arc = carry_nav
+                    d_wp = float(math.hypot(float(wp_carry[0]), float(wp_carry[1])))
+                    u_av = wp_carry / max(d_wp, 1e-4)
+                    av_len = min(1.05, max(0.75, rem_arc + 0.25))
+                    u_av_t = t_pos_b.new_tensor([float(u_av[0]), float(u_av[1])])
+                    t_pos_b = t_pos_b.clone()
+                    t_pos_b[0, :2] = obj_p_b[0, :2] + av_len * u_av_t
+                    if self.generator is not None and getattr(self.generator, "use_target_ori", False):
+                        # Smoothly blend target orientation from path tangent `u_av` into final runway axis `u_tgt_b_np`!
+                        w_tan = min(1.0, max(0.0, (rem_arc - 0.16) / 0.50))
+                        u_ori_blend = w_tan * u_av + (1.0 - w_tan) * u_tgt_b_np
+                        ub_n = float(np.linalg.norm(u_ori_blend))
+                        u_ori_blend = (u_ori_blend / ub_n) if ub_n > 1e-4 else u_av
+                        t6_cur = self.generator.quat_to_6d_rotation_col(t_ori_b)
+                        yaw_cur = math.atan2(float(t6_cur[0, 2].item()), float(t6_cur[0, 0].item()))
+                        yaw_bl = math.atan2(float(u_ori_blend[1]), float(u_ori_blend[0]))
+                        dy_av = ((yaw_bl - yaw_cur + math.pi) % (2.0 * math.pi)) - math.pi
+                        dq_av = t_ori_b.new_tensor([[math.cos(0.5 * dy_av), 0.0, 0.0, math.sin(0.5 * dy_av)]])
+                        t_ori_b = quat_normalize(quat_mul(dq_av, t_ori_b))
+
         # Generator always expects 29-DoF joints in IsaacLab BFS order (`robot_joint_pos`)
         q_bfs = st["q"][:, self.pol_to_bfs_idx]
         return {
-            "obj_pos_b": st.get("gen_obj_pos_b", st["obj_pos_b"]),
-            "obj_ori_b": st.get("gen_obj_quat_b", st["obj_quat_b"]),
+            "obj_pos_b": obj_p_b,
+            "obj_ori_b": obj_ori_b,
             "joint_pos": q_bfs,
             "project_gravity": st["project_gravity"],
             "target_obj_pos_b": t_pos_b,
@@ -1268,7 +2339,12 @@ class MuJoCoSim2SimRunner:
                 self.gen_obs_buffer[k][:, :-1] = self.gen_obs_buffer[k][:, 1:].clone()
             self.gen_obs_buffer[k][:, -1] = val
 
-    def _predict_raw_generator_plan_from_buf(self, obs_buf: dict[str, Tensor]) -> Tensor:
+    def _predict_raw_generator_plan_from_buf(
+        self,
+        obs_buf: dict[str, Tensor],
+        *,
+        drop_last_action: bool = False,
+    ) -> Tensor:
         gen_obs = self._GeneratorObs(
             obj_pos_b=obs_buf["obj_pos_b"],
             obj_ori_b=obs_buf["obj_ori_b"],
@@ -1278,11 +2354,20 @@ class MuJoCoSim2SimRunner:
             target_obj_ori_b=obs_buf["target_obj_ori_b"],
             last_command=obs_buf["last_command"],
         )
+        # `t_ori_b` is already folded via stateful 10-deg hysteresis `_c2_tgt_sign` in `_single_generator_obs_frame`
+        c2_hyst = 10.0 if getattr(self.generator, "c2_canonicalize_target", False) else 0.0
+        pred_kw: dict[str, Any] = {}
+        if drop_last_action:
+            pred_kw["drop_last_action"] = True
+        if c2_hyst > 0.0:
+            pred_kw["c2_hysteresis_margin"] = c2_hyst
         with torch.no_grad():
-            return self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
+            return self.generator.predict(gen_obs, **pred_kw)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
 
-    def _predict_raw_generator_plan(self) -> Tensor:
-        return self._predict_raw_generator_plan_from_buf(self.gen_obs_buffer)
+    def _predict_raw_generator_plan(self, *, drop_last_action: bool = False) -> Tensor:
+        return self._predict_raw_generator_plan_from_buf(
+            self.gen_obs_buffer, drop_last_action=drop_last_action
+        )
 
     def _install_generator_plan(
         self,
@@ -1308,8 +2393,13 @@ class MuJoCoSim2SimRunner:
         q_cmd_pol = pred_bfs[..., :29][:, :, self.bfs_to_pol_idx]
         self.gen_cmd_buffer = torch.cat([q_cmd_pol, pred_bfs[..., 29:]], dim=-1)
 
-    def _run_generator_inference(self, old_tail_bfs: Tensor | None = None) -> None:
-        pred_bfs = self._predict_raw_generator_plan()
+    def _run_generator_inference(
+        self,
+        old_tail_bfs: Tensor | None = None,
+        *,
+        drop_last_action: bool = False,
+    ) -> None:
+        pred_bfs = self._predict_raw_generator_plan(drop_last_action=drop_last_action)
         self._install_generator_plan(pred_bfs, delta_k=0, old_tail_bfs=old_tail_bfs)
 
     def trigger_safe_stand(self) -> None:
@@ -1366,6 +2456,14 @@ class MuJoCoSim2SimRunner:
 
         # 1. Assemble 510-D `TrackerCfg` observation vector
         tracker_obj_pos_b = st_obs["obj_pos_b"]
+        tracker_obj_ori_6d = st_obs["obj_ori_6d"]
+        if (
+            (not self.has_lifted_box)
+            and (self._active_empty_avoid_pose_b is not None)
+            and float(self.current_cmd_36[0, 35].item()) < 0.2
+        ):
+            # Keep Tracker's `empty_obj_mask` (`>= 0.85m`) synchronized with Generator while detouring past blocked faces!
+            tracker_obj_pos_b, tracker_obj_ori_6d = self._active_empty_avoid_pose_b
         native_empty_mask = bool(getattr(self.tracker.policy, "empty_obj_mask", False))
         if (
             self.guard_tracker_empty_obj_pos
@@ -1392,7 +2490,7 @@ class MuJoCoSim2SimRunner:
                 self.history.actions.reshape(1, -1),
                 self.history.project_gravity.reshape(1, -1),
                 tracker_obj_pos_b,
-                st_obs["obj_ori_6d"],
+                tracker_obj_ori_6d,
             ],
             dim=-1,
         )
@@ -1457,6 +2555,16 @@ class MuJoCoSim2SimRunner:
                 w_obj_b = self.mj_data.qvel[ov_adr + 3 : ov_adr + 6]
                 self.mj_data.qfrc_applied[ov_adr + 3 : ov_adr + 6] = -ang_damp * (self.obj_inertia_body_np @ w_obj_b)
             mujoco.mj_step(self.mj_model, self.mj_data)
+            if self._clutter_geom_ids and int(self.mj_data.ncon) > 0:
+                for c_i in range(int(self.mj_data.ncon)):
+                    con = self.mj_data.contact[c_i]
+                    g1, g2 = int(con.geom1), int(con.geom2)
+                    if (g1 in self._clutter_geom_ids or g2 in self._clutter_geom_ids) and float(con.dist) <= 1e-4:
+                        # Ignore static clutter resting on floor if ever movable; count all robot/CarryBox vs clutter contacts!
+                        other_g = g2 if (g1 in self._clutter_geom_ids) else g1
+                        other_name = mujoco.mj_id2name(self.mj_model, mujoco.mjtObj.mjOBJ_GEOM, other_g) or ""
+                        if other_name != "floor":
+                            self.total_clutter_contacts += 1
         self._prev_q_target_np = q_target_np.copy()
 
         # 4. Advance step counter, rolling 5-step proprioception history & next reference command
@@ -1505,8 +2613,9 @@ class MuJoCoSim2SimRunner:
         goal_dist = float((st_next["obj_pos_w"] - self.target_pos_w).norm(dim=-1).item())
         qvel_norm = float(st_next["qd"].norm(dim=-1).item())
 
-        self.max_obj_z = max(self.max_obj_z, obj_z)
-        if obj_z > self.rest_obj_z + 0.06:
+        obj_z_ctrl = float(st_next_obs.get("onboard_obj_z", obj_z))
+        self.max_obj_z = max(self.max_obj_z, obj_z_ctrl)
+        if obj_z_ctrl > self.rest_obj_z + 0.06:
             self.has_lifted_box = True
 
         # Evaluation isolation: record pre-latch placement accuracy the first time the lifted box settles
@@ -1527,34 +2636,69 @@ class MuJoCoSim2SimRunner:
             escaped_this_step = False
             unlocked_this_step = False
 
-            # M1.3: Check drag-away unlock when latched (with hysteresis so relaxed latch threshold cannot chatter)
+            oq_w = st_next.get("raw_obj_quat_w", st_next["obj_quat_w"])[0]
+            tq_w = self.target_quat_w[0]
+            obj_yaw_w = math.atan2(
+                2.0 * float(oq_w[0] * oq_w[3] + oq_w[1] * oq_w[2]),
+                1.0 - 2.0 * float(oq_w[2] ** 2 + oq_w[3] ** 2),
+            )
+            tgt_yaw_w = math.atan2(
+                2.0 * float(tq_w[0] * tq_w[3] + tq_w[1] * tq_w[2]),
+                1.0 - 2.0 * float(tq_w[2] ** 2 + tq_w[3] ** 2),
+            )
+            dyaw_raw = ((tgt_yaw_w - obj_yaw_w + math.pi) % (2.0 * math.pi)) - math.pi
+            goal_yaw_err_c2_deg = abs(math.degrees(0.5 * math.atan2(math.sin(2.0 * dyaw_raw), math.cos(2.0 * dyaw_raw))))
+
+            # M1.3: Check drag-away / target-rotate unlock when latched (with hysteresis so relaxed latch threshold cannot chatter)
             target_moved = (
                 float((self.target_pos_w[0, :2] - self.latched_target_xy).norm().item()) > 0.18
                 if self.is_latched
                 else False
             )
-            box_pushed_away = goal_dist_xy > max(
+            target_rotated = False
+            if self.is_latched and self.generator is not None and getattr(self.generator, "use_target_ori", False):
+                dt_yaw = ((tgt_yaw_w - self.latched_target_yaw_rad + math.pi) % (2.0 * math.pi)) - math.pi
+                if getattr(self.generator, "c2_canonicalize_target", False):
+                    dt_yaw = 0.5 * math.atan2(math.sin(2.0 * dt_yaw), math.cos(2.0 * dt_yaw))
+                target_rotated = abs(math.degrees(dt_yaw)) > 22.0
+            ctrl_goal_dist_xy = float(st_next_obs.get("onboard_goal_dist_xy", goal_dist_xy))
+            box_pushed_away = ctrl_goal_dist_xy > max(
                 self.settle_latch_xy_thresh + 0.12, self.latched_goal_dist_xy + 0.18
             )
-            if self.is_latched and (not self.is_safe_standing) and (target_moved or box_pushed_away):
+            if self.is_latched and (not self.is_safe_standing) and (target_moved or target_rotated or box_pushed_away):
                 self.is_latched = False
                 self.settle_counter = 0
                 self.has_lifted_box = False
-                self.max_obj_z = obj_z
+                self._c2_tgt_sign = 0.0
+                self._carry_c2_latched = False
+                self._stage_done = False
+                self._empty_native_latch = False
+                self._empty_grasp_face_k = None
+                self._carry_nav_done = False
+                self._nav_path_w = None
+                self._c4_yaw_offset_rad = None
+                self.max_obj_z = obj_z_ctrl
                 self.first_settle_step = -1
                 self._snap_settle_counter = 0
+                o_adr_u = self.obj_qpos_adr
+                self._empty_ref_obj_xy = self.mj_data.qpos[o_adr_u : o_adr_u + 2].astype(np.float64, copy=True)
+                q_ou = self.mj_data.qpos[o_adr_u + 3 : o_adr_u + 7]
+                self._empty_ref_obj_yaw_deg = math.degrees(
+                    math.atan2(2.0 * (q_ou[0] * q_ou[3] + q_ou[1] * q_ou[2]), 1.0 - 2.0 * (q_ou[2] ** 2 + q_ou[3] ** 2))
+                )
+                self._pending_drop_last_action = False
                 unlocked_this_step = True
                 unlock_tail_bfs: Tensor | None = None
                 if self._resolve_init_cmd_mode() == "zero_stand":
-                    guide_cmd = self._build_stand_cmd_bfs(st_next)
+                    guide_cmd = self._build_stand_cmd_bfs(st_next_obs)
                 else:
-                    guide_cmd = self._build_walk_guide_cmd_bfs(st_next)
+                    guide_cmd = self._build_walk_guide_cmd_bfs(st_next_obs)
                     if self.start_blend_steps > 0:
                         unlock_tail_bfs = (
-                            self._build_stand_cmd_bfs(st_next).unsqueeze(1).repeat(1, self.start_blend_steps, 1)
+                            self._build_stand_cmd_bfs(st_next_obs).unsqueeze(1).repeat(1, self.start_blend_steps, 1)
                         )
                 self._init_cmd_exec_hist(guide_cmd)
-                self._fill_generator_obs_buffer(st_next)
+                self._fill_generator_obs_buffer(st_next_obs)
                 self._cancel_async_gen()
                 self._run_generator_inference(old_tail_bfs=unlock_tail_bfs)
                 self.gen_plan_step = self.step_count
@@ -1589,7 +2733,7 @@ class MuJoCoSim2SimRunner:
                         and effective_lift
                         and (obj_z_chk < self.rest_obj_z + 0.04)
                         and (obj_spd_chk < spd_lim)
-                        and (goal_dist_xy < self.settle_latch_xy_thresh)
+                        and (ctrl_goal_dist_xy < self.settle_latch_xy_thresh)
                     )
                     cond_rel = contact_val < 0.25
                     cond_rob = (
@@ -1608,7 +2752,8 @@ class MuJoCoSim2SimRunner:
                         self.is_latched = True
                         self.latch_step = self.step_count
                         self.latched_target_xy = self.target_pos_w[0, :2].clone()
-                        self.latched_goal_dist_xy = float(goal_dist_xy)
+                        self.latched_target_yaw_rad = float(tgt_yaw_w)
+                        self.latched_goal_dist_xy = float(ctrl_goal_dist_xy)
                         # Bumpless transfer at t_latch, smoothly converging to symmetric default stand
                         self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
                         self.latched_q_bfs = executed_cmd_36_bfs[:, :29].clone()
@@ -1650,6 +2795,39 @@ class MuJoCoSim2SimRunner:
                     self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
                     self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
                 elif not escaped_this_step:
+                    # Detect dynamic live box drag/spin while empty-handed so Generator breaks straight-walk
+                    # `last_action` inertia on the next replan (uses the model's trained cross-attention mask).
+                    if self.spec.task_name == "CarryBox":
+                        if self.onboard_depth_sim and self._latched_lio_anchor is not None:
+                            _, _, T_W_t_cur = self._latched_lio_anchor
+                            ob_p_b = st_next_obs["obj_pos_b"][0].detach().cpu().numpy().astype(np.float64)
+                            ob_q_b = st_next_obs.get("raw_onboard_obj_quat_b", st_next_obs["obj_quat_b"])[0].detach().cpu().numpy().astype(np.float64)
+                            cur_xy_d = (T_W_t_cur[:3, :3] @ ob_p_b + T_W_t_cur[:3, 3])[:2]
+                            R_w_ob = T_W_t_cur[:3, :3] @ quat_to_rotmat_np(ob_q_b)
+                            cur_yaw_d = math.degrees(math.atan2(float(R_w_ob[1, 0]), float(R_w_ob[0, 0])))
+                        else:
+                            o_adr_d = self.obj_qpos_adr
+                            cur_xy_d = self.mj_data.qpos[o_adr_d : o_adr_d + 2]
+                            q_od = self.mj_data.qpos[o_adr_d + 3 : o_adr_d + 7]
+                            cur_yaw_d = math.degrees(
+                                math.atan2(
+                                    2.0 * (q_od[0] * q_od[3] + q_od[1] * q_od[2]),
+                                    1.0 - 2.0 * (q_od[2] ** 2 + q_od[3] ** 2),
+                                )
+                            )
+                        cur_c_d = float(executed_cmd_36_bfs[0, 35].item())
+                        if cur_c_d >= 0.2 or self.is_latched or self.has_lifted_box or obj_z > self.rest_obj_z + 0.08:
+                            self._empty_ref_obj_xy = cur_xy_d.astype(np.float64, copy=True)
+                            self._empty_ref_obj_yaw_deg = cur_yaw_d
+                        elif self._empty_ref_obj_xy is not None:
+                            d_box_xy = float(np.linalg.norm(cur_xy_d - self._empty_ref_obj_xy))
+                            d_box_yaw = abs(((cur_yaw_d - self._empty_ref_obj_yaw_deg + 180.0) % 360.0) - 180.0)
+                            if (d_box_xy > 0.15 or d_box_yaw > 20.0) and (self.step_count - self._last_drop_step >= 15):
+                                self._pending_drop_last_action = True
+                                self._empty_ref_obj_xy = cur_xy_d.astype(np.float64, copy=True)
+                                self._empty_ref_obj_yaw_deg = cur_yaw_d
+                                self._last_drop_step = self.step_count
+
                     # Deliver completed real background-thread Generator plan (zero main-thread freeze!)
                     if self._async_gen_future is not None:
                         trig_s, fut = self._async_gen_future
@@ -1660,12 +2838,14 @@ class MuJoCoSim2SimRunner:
                             dk = self.step_count - trig_s
                             old_tail_bfs: Tensor | None = None
                             if self.crossfade_steps > 0:
+                                eff_cf = max(int(self.crossfade_steps), min(10, int(dk)))
                                 s0 = min(int(self.step_count - self.gen_plan_step), int(self.gen_cmd_buffer_bfs.shape[1]))
-                                s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
+                                s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + eff_cf)
                                 if s1 > s0:
                                     old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
                             self._install_generator_plan(pred_async, delta_k=dk, old_tail_bfs=old_tail_bfs)
                             self.gen_plan_step = trig_s
+                            self._last_async_deliver_step = self.step_count
                             self._replanned_prev_step = True
 
                     # Deliver pending simulated-async Generator plan once `gen_async_delay_steps` elapsed
@@ -1684,33 +2864,52 @@ class MuJoCoSim2SimRunner:
                             self.gen_plan_step = trig_s
                             self._replanned_prev_step = True
 
+                    buf_low = (self.step_count - self.gen_plan_step) >= (int(self.gen_cmd_buffer.shape[1]) - 12)
+                    # While actively curving around obstacles, tighten replan cadence to 12 steps (0.24s) while keeping
+                    # full `crossfade_steps` (8) for rock-solid bipedal balance and zero coasting overshoot!
+                    nav_active = (self._nav_path_w is not None) or (self._active_empty_avoid_pose_b is not None)
+                    eff_gen_interval = min(self.generator_call_interval, 12) if nav_active else self.generator_call_interval
                     if (
                         self._gen_executor is not None
                         and self._async_gen_future is None
-                        and (self.step_count - self.gen_plan_step) >= max(1, self.generator_call_interval - 6)
+                        and (
+                            self._pending_drop_last_action
+                            or (
+                                (self.step_count - self.gen_plan_step) >= max(1, eff_gen_interval - 6)
+                                and ((self.step_count - self._last_async_deliver_step) >= 8 or buf_low)
+                            )
+                        )
                     ):
                         obs_snap = {k: v.detach().clone() for k, v in self.gen_obs_buffer.items()}
+                        use_drop = self._pending_drop_last_action
+                        self._pending_drop_last_action = False
                         self._async_gen_future = (
                             self.step_count,
-                            self._gen_executor.submit(self._predict_raw_generator_plan_from_buf, obs_snap),
+                            self._gen_executor.submit(
+                                self._predict_raw_generator_plan_from_buf,
+                                obs_snap,
+                                drop_last_action=use_drop,
+                            ),
                         )
                     elif (
                         self._gen_executor is None
                         and self._pending_async_gen is None
-                        and (self.step_count - self.gen_plan_step) >= self.generator_call_interval
+                        and (self.step_count - self.gen_plan_step) >= eff_gen_interval
                     ):
+                        use_drop = self._pending_drop_last_action
+                        self._pending_drop_last_action = False
                         if self.gen_async_delay_steps <= 0:
                             old_tail_bfs = None
                             if self.crossfade_steps > 0:
-                                s0 = self.generator_call_interval
+                                s0 = min(int(self.step_count - self.gen_plan_step), int(self.gen_cmd_buffer_bfs.shape[1]))
                                 s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
                                 if s1 > s0:
                                     old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
-                            self._run_generator_inference(old_tail_bfs=old_tail_bfs)
+                            self._run_generator_inference(old_tail_bfs=old_tail_bfs, drop_last_action=use_drop)
                             self.gen_plan_step = self.step_count
                             self._replanned_prev_step = True
                         else:
-                            pred_future = self._predict_raw_generator_plan()
+                            pred_future = self._predict_raw_generator_plan(drop_last_action=use_drop)
                             self._pending_async_gen = (
                                 self.step_count,
                                 self.step_count + self.gen_async_delay_steps,
@@ -1729,6 +2928,18 @@ class MuJoCoSim2SimRunner:
 
         proj_grav_z_ret = float(st_next["project_gravity"][0, 2].item())
         pelvis_tilt_deg = float(np.degrees(np.arccos(np.clip(-proj_grav_z_ret, -1.0, 1.0))))
+        oq_ret = st_next.get("raw_obj_quat_w", st_next["obj_quat_w"])[0]
+        tq_ret = self.target_quat_w[0]
+        oy_ret = math.atan2(
+            2.0 * float(oq_ret[0] * oq_ret[3] + oq_ret[1] * oq_ret[2]),
+            1.0 - 2.0 * float(oq_ret[2] ** 2 + oq_ret[3] ** 2),
+        )
+        ty_ret = math.atan2(
+            2.0 * float(tq_ret[0] * tq_ret[3] + tq_ret[1] * tq_ret[2]),
+            1.0 - 2.0 * float(tq_ret[2] ** 2 + tq_ret[3] ** 2),
+        )
+        dy_ret = ((ty_ret - oy_ret + math.pi) % (2.0 * math.pi)) - math.pi
+        yaw_err_c2_ret = abs(math.degrees(0.5 * math.atan2(math.sin(2.0 * dy_ret), math.cos(2.0 * dy_ret))))
         return {
             "step": float(self.step_count),
             "sim_time_s": float(self.mj_data.time),
@@ -1738,6 +2949,7 @@ class MuJoCoSim2SimRunner:
             "obj_z": obj_z,
             "goal_dist_m": goal_dist,
             "goal_dist_xy_m": goal_dist_xy,
+            "goal_yaw_err_c2_deg": yaw_err_c2_ret,
             "contact_cmd": float(self.current_cmd_36[0, 35].item()),
             "cmd_jump_rad": cmd_jump_rad,
             "is_block_boundary": float(is_boundary_step),
@@ -1749,4 +2961,7 @@ class MuJoCoSim2SimRunner:
             "settled_xy_err_m": float(self.placement_err_xy_at_settle),
             "fusion_state": self.last_fusion_state,
             "vision_pos_err_m": float(self.last_vision_pos_err_m),
+            "vision_ori_err_c2_deg": float(self.last_vision_ori_err_c2_deg),
+            "clutter_contacts": float(self.total_clutter_contacts),
+            "known_obstacles": float(sum(1 for e in self._world_obstacles if int(e["hits"]) >= 2)),
         }

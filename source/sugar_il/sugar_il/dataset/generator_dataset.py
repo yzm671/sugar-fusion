@@ -8,6 +8,7 @@ from sugar_il.common.sampler import (
     SequenceSampler, get_val_mask, downsample_mask)
 from sugar_il.model.common.normalizer import LinearNormalizer
 from sugar_il.dataset.base_dataset import BaseLowdimDataset
+from sugar_il.wrapper.sugar_il_wrapper import fold_target_rot6d_c2_to_obj_np as _fold_target_rot6d_c2_to_obj_np
 import torch.nn.functional as F
 
 import numpy as np
@@ -90,8 +91,10 @@ class GeneratorDataset(BaseLowdimDataset):
             use_last_action=None,
             use_target=None,
             use_proprio: bool = False,
+            c2_canonicalize_target: bool = False,
             terminal_upsample_steps: int = 0,
             terminal_upsample_factor: int = 1,
+            ori_align_upsample_factor: int = 1,
             ):
         
         super().__init__()
@@ -136,6 +139,14 @@ class GeneratorDataset(BaseLowdimDataset):
             for k, arr in list(replay_buffer._data.items()):
                 if isinstance(arr, np.ndarray) and (arr.dtype != np.float32 or not arr.flags['C_CONTIGUOUS']):
                     replay_buffer._data[k] = np.ascontiguousarray(arr, dtype=np.float32)
+            if bool(c2_canonicalize_target) and 'obj_ori_b' in replay_buffer._data and 'target_obj_ori_b' in replay_buffer._data:
+                replay_buffer._data['target_obj_ori_b'] = np.ascontiguousarray(
+                    _fold_target_rot6d_c2_to_obj_np(
+                        replay_buffer._data['obj_ori_b'],
+                        replay_buffer._data['target_obj_ori_b'],
+                    ),
+                    dtype=np.float32,
+                )
             self.replay_buffers.append(replay_buffer)
             
             # Create train mask (group by parent motion_id when available to avoid sliding-window leakage)
@@ -162,22 +173,47 @@ class GeneratorDataset(BaseLowdimDataset):
                 # key_first_k=dict(right_cam_img=n_obs_steps, rgbm=n_obs_steps)
                 )
             if int(terminal_upsample_steps) > 0 and int(terminal_upsample_factor) > 1 and len(sampler.indices) > 0:
-                extra_chunks = []
-                ep_ends = replay_buffer.episode_ends[:]
+                ep_ends = np.asarray(replay_buffer.episode_ends[:], dtype=np.int64)
+                ep_starts = np.concatenate([np.zeros(1, dtype=np.int64), ep_ends[:-1]])
                 win_tail = int(terminal_upsample_steps)
                 rep = int(terminal_upsample_factor) - 1
-                for ep_i in range(len(ep_ends)):
-                    if not train_mask[ep_i]:
-                        continue
-                    ep_start = 0 if ep_i == 0 else int(ep_ends[ep_i - 1])
-                    ep_end = int(ep_ends[ep_i])
-                    thresh = max(ep_start, ep_end - win_tail)
-                    mask_tail = (sampler.indices[:, 0] >= thresh) & (sampler.indices[:, 1] <= ep_end)
-                    if np.any(mask_tail):
-                        tail_idx = sampler.indices[mask_tail]
-                        extra_chunks.extend([tail_idx] * rep)
-                if extra_chunks:
-                    sampler.indices = np.concatenate([sampler.indices] + extra_chunks, axis=0)
+                ep_of_win = np.clip(
+                    np.searchsorted(ep_ends, sampler.indices[:, 0], side='right'),
+                    0,
+                    len(ep_ends) - 1,
+                )
+                win_thresh = np.maximum(ep_starts[ep_of_win], ep_ends[ep_of_win] - win_tail)
+                mask_tail = (
+                    train_mask[ep_of_win]
+                    & (sampler.indices[:, 0] >= win_thresh)
+                    & (sampler.indices[:, 1] <= ep_ends[ep_of_win])
+                )
+                if np.any(mask_tail):
+                    tail_idx = sampler.indices[mask_tail]
+                    sampler.indices = np.concatenate([sampler.indices] + [tail_idx] * rep, axis=0)
+            if int(ori_align_upsample_factor) > 1 and len(sampler.indices) > 0:
+                # Upsample loaded near-target yaw-alignment segments (`contact > 0.5`, `d_xy < 0.65m`, `|dpsi_c2| > 20 deg`)
+                b0 = sampler.indices[:, 0]
+                act_c = replay_buffer._data['action'][b0, 35] > 0.5
+                d_xy_s = np.linalg.norm(
+                    replay_buffer._data['target_obj_pos_b'][b0, :2] - replay_buffer._data['obj_pos_b'][b0, :2],
+                    axis=-1,
+                )
+                o6 = replay_buffer._data['obj_ori_b'][b0]
+                t6 = replay_buffer._data['target_obj_ori_b'][b0]
+                cos_d = o6[:, 0] * t6[:, 0] + o6[:, 2] * t6[:, 2]
+                sin_d = o6[:, 0] * t6[:, 2] - o6[:, 2] * t6[:, 0]
+                dpsi_c2 = 0.5 * np.arctan2(2.0 * sin_d * cos_d, cos_d * cos_d - sin_d * sin_d)
+                align_mask = act_c & (d_xy_s < 0.65) & (np.abs(dpsi_c2) > np.radians(20.0))
+                if np.any(align_mask):
+                    align_idx = sampler.indices[align_mask]
+                    rep_align = int(ori_align_upsample_factor) - 1
+                    sampler.indices = np.concatenate([sampler.indices] + [align_idx] * rep_align, axis=0)
+                    print(
+                        f"[GeneratorDataset] Upsampled {len(align_idx)} near-target yaw-alignment windows "
+                        f"x{int(ori_align_upsample_factor)} (+{len(align_idx) * rep_align} indices).",
+                        flush=True,
+                    )
             self.samplers.append(sampler)
             
             # Record sampler length
@@ -190,12 +226,32 @@ class GeneratorDataset(BaseLowdimDataset):
         self.use_last_action = use_last_action
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
+        self.c2_canonicalize_target = bool(c2_canonicalize_target)
+        self._gpu_device: torch.device | None = None
+        self._gpu_rb: dict[str, torch.Tensor] | None = None
+        self._gpu_indices: torch.Tensor | None = None
+
+    def to_gpu_cache(self, device: torch.device) -> bool:
+        """Optionally pin the single replay buffer (~0.55 GB) and sampler indices on GPU for zero-PCIe batch gather."""
+        if len(self.samplers) != 1 or len(self.replay_buffers) != 1:
+            return False
+        rb = self.samplers[0].replay_buffer
+        self._gpu_device = torch.device(device)
+        self._gpu_rb = {
+            k: torch.as_tensor(rb[k], dtype=torch.float32, device=self._gpu_device).contiguous()
+            for k in self._sampler_keys
+        }
+        self._gpu_indices = torch.as_tensor(self.samplers[0].indices, dtype=torch.long, device=self._gpu_device).contiguous()
+        return True
 
     def get_validation_dataset(self):
         val_set = copy.copy(self)
         val_set.samplers = []
         val_set.train_masks = []
         val_set.sampler_lens = []
+        val_set._gpu_device = None
+        val_set._gpu_rb = None
+        val_set._gpu_indices = None
         
         for i, replay_buffer in enumerate(self.replay_buffers):
             # Create validation set sampler
@@ -283,6 +339,19 @@ class GeneratorDataset(BaseLowdimDataset):
                 },
                 'action': torch.stack([it['action'] for it in items], dim=0),
             }
+        if self._gpu_rb is not None and self._gpu_indices is not None:
+            idx_t = torch.as_tensor(indices, dtype=torch.long, device=self._gpu_device)
+            rows = self._gpu_indices[idx_t]
+            bs = rows[:, 0:1]
+            be = rows[:, 1:2]
+            ss = rows[:, 2:3]
+            t_act = torch.arange(self.horizon, dtype=torch.long, device=self._gpu_device).unsqueeze(0)
+            pos_act = torch.minimum(torch.maximum(bs + (t_act - ss), bs), be - 1)
+            pos_obs = pos_act[:, : self.n_obs_steps]
+            obs = {k: self._gpu_rb[k][pos_obs] for k in self._active_obs_keys}
+            action = self._gpu_rb['action'][pos_act]
+            return {'obs': obs, 'action': action}
+
         sampler = self.samplers[0]
         rb = sampler.replay_buffer
         idx_arr = np.asarray(indices, dtype=np.int64)

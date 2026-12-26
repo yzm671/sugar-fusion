@@ -676,16 +676,46 @@ def _build_g1_robot_tree(
             _append_fallback_link_geoms(body_el, link_name, c_rows)
 
         if link_name == "torso_link":
-            # Mount native Unitree G1_edu_u2 head D435i depth camera (`87°x58°`, URDF `d435_link`:
-            # xyz=(0.05762, 0.01753, 0.42987), pitch=+0.8307767 rad) & Mid-360 LiDAR site (`mid360_link`)
-            p_cam = 0.8307767239493009
+            # Lab-calibrated Unitree G1 EDU (29-DoF) 35-deg head bracket + Orbbec Gemini 335 D2C RGB-D camera:
+            # - Optical center in `torso_link`: pos = (0.101633, 0.0, 0.402900) m, pitch = +35.0 deg (0.6108652 rad)
+            # - T_torso_color columns: +X_opt = (0, -1, 0), +Y_opt = (-0.5735761644, 0, -0.8191522347),
+            #   +Z_opt = (0.8191522347, 0, -0.5735761644) -> MuJoCo OpenGL (+X_opt, -Y_opt) xyaxes below.
+            # - 848x480 D2C intrinsics (distortion=0): fx=459.826782, fy=460.041077, cx=425.798218, cy=239.922607
+            #   (MuJoCo principalpixel = 0.5*dim - (c + 0.5) -> px = -2.298218, py = -0.422607).
+            g335_xyaxes = "0 -1 0 0.5735761644 0 0.8191522347"
+            ET.SubElement(
+                body_el,
+                "camera",
+                name="gemini335_d2c",
+                pos="0.101633 0.0 0.402900",
+                xyaxes=g335_xyaxes,
+                resolution="848 480",
+                sensorsize="0.00848 0.00480",
+                focalpixel="459.826782 460.041077",
+                principalpixel="-2.298218 -0.422607",
+            )
+            ET.SubElement(
+                body_el,
+                "camera",
+                name="gemini335_d2c_640",
+                pos="0.101633 0.0 0.402900",
+                xyaxes=g335_xyaxes,
+                resolution="640 480",
+                sensorsize="0.00640 0.00480",
+                focalpixel="459.826782 460.041077",
+                principalpixel="-2.298218 -0.422607",
+            )
+            # Keep `d435_depth` camera name as calibrated Gemini 335 D2C alias for legacy test compatibility
             ET.SubElement(
                 body_el,
                 "camera",
                 name="d435_depth",
-                pos="0.05762 0.01753 0.42987",
-                xyaxes=f"0 -1 0 {math.sin(p_cam):.7f} 0 {math.cos(p_cam):.7f}",
-                fovy="58",
+                pos="0.101633 0.0 0.402900",
+                xyaxes=g335_xyaxes,
+                resolution="848 480",
+                sensorsize="0.00848 0.00480",
+                focalpixel="459.826782 460.041077",
+                principalpixel="-2.298218 -0.422607",
             )
             ET.SubElement(
                 body_el,
@@ -918,6 +948,7 @@ def build_mujoco_scene_xml(
     output_xml_path: str | Path | None = None,
     motion_folder: str | Path | None = None,
     fast_render: bool = False,
+    clutter_sim: bool = False,
 ) -> tuple[Path, Sim2SimTaskSpec, dict[str, str]]:
     """Build a complete, self-contained MuJoCo scene XML for any of the 6 SUGAR tasks.
 
@@ -1104,9 +1135,39 @@ def build_mujoco_scene_xml(
     ET.SubElement(target_body, "site", name="target_axis_y", type="cylinder", fromto="0 0 0 0 0.14 0", size="0.006", rgba="0.2 0.95 0.2 0.75")
     ET.SubElement(target_body, "site", name="target_axis_z", type="cylinder", fromto="0 0 0 0 0 0.14", size="0.006", rgba="0.2 0.45 0.98 0.75")
 
+    if clutter_sim:
+        # Solid physical laboratory RGB-D obstacles (`contype="1" conaffinity="1"` -> ZERO ghost clipping!):
+        # - `clutter_table_leg_c` : solid steel cylinder right on the (0,0)->(1.30,0.45) `rot90` approach lane!
+        # - `clutter_blue_crate`  : identical-dimension (0.34x0.30x0.28 m) solid blue crate right between `rot90` pickup & target!
+        # - `clutter_gray_bin`    : solid dark-gray storage bin on right flank
+        # - `clutter_table_leg_r` : solid steel table-leg cylinder on far-right flank
+        clutter_parent = ET.SubElement(worldbody_el, "body", name="lab_clutter", pos="0 0 0")
+        ET.SubElement(
+            clutter_parent, "geom", name="clutter_table_leg_c", type="cylinder",
+            pos="0.72 0.22 0.38", size="0.050 0.38",
+            contype="1", conaffinity="1", friction="0.8 0.005 0.0001", rgba="0.46 0.49 0.54 1",
+        )
+        ET.SubElement(
+            clutter_parent, "geom", name="clutter_blue_crate", type="box",
+            pos="1.88 0.42 0.14", quat="0.965926 0 0 -0.258819", size="0.17 0.15 0.14",
+            contype="1", conaffinity="1", friction="0.8 0.005 0.0001", rgba="0.16 0.44 0.86 1",
+        )
+        ET.SubElement(
+            clutter_parent, "geom", name="clutter_gray_bin", type="box",
+            pos="1.30 -1.02 0.135", quat="0.923880 0 0 0.382683", size="0.16 0.15 0.135",
+            contype="1", conaffinity="1", friction="0.8 0.005 0.0001", rgba="0.30 0.33 0.37 1",
+        )
+        ET.SubElement(
+            clutter_parent, "geom", name="clutter_table_leg_r", type="cylinder",
+            pos="2.05 -0.82 0.38", size="0.050 0.38",
+            contype="1", conaffinity="1", friction="0.8 0.005 0.0001", rgba="0.24 0.26 0.29 1",
+        )
+
     suffix = "" if obj_tag in ("sugar", "default") else f"_{obj_tag}"
     if fast_render:
         suffix = f"{suffix}_fast"
+    if clutter_sim:
+        suffix = f"{suffix}_clutter"
     xml_path = (
         Path(output_xml_path).resolve()
         if output_xml_path is not None

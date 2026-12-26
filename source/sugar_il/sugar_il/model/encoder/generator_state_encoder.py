@@ -18,6 +18,7 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             use_proprio: bool = False,
             use_goal_delta: bool = False,
             use_target_ori: bool = True,
+            use_c2_ori_delta: bool = False,
         ):
         super().__init__()
 
@@ -26,6 +27,7 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
         self.use_proprio = bool(use_proprio)
         self.use_goal_delta = bool(use_goal_delta)
         self.use_target_ori = bool(use_target_ori)
+        self.use_c2_ori_delta = bool(use_c2_ori_delta)
 
 
         # Create state_net to process robot arm and dexterous hand states
@@ -76,9 +78,10 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                 nn.LayerNorm(feature_dim)
             )
             if self.use_goal_delta:
-                # Multi-scale raw-meter precision residual `[tanh(d/0.15), tanh(d/0.60), tanh(d/2.50), tanh(||d_xy||/0.15)]`
+                # Multi-scale raw-meter precision residual (10-D) + optional 3-D C2 double-angle yaw residual (13-D)
+                delta_in_dim = 13 if (self.use_c2_ori_delta and self.use_target_ori) else 10
                 self.goal_delta_net = nn.Sequential(
-                    nn.Linear(10, 256),
+                    nn.Linear(delta_in_dim, 256),
                     nn.LayerNorm(256),
                     nn.GELU(),
                     nn.Dropout(0.1),

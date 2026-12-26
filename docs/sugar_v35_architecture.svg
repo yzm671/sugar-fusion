@@ -1,0 +1,340 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="archSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 960" width="1440" height="960"
+           class="min-w-[960px] block mx-auto rounded-lg"
+           style="font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', 'Segoe UI', system-ui, sans-serif;">
+        <defs>
+          <marker id="arr-main" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#475569" class="mk-main" />
+          </marker>
+          <marker id="arr-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#059669" />
+          </marker>
+          <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#7c3aed" />
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d97706" />
+          </marker>
+          <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+            <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0f172a" flood-opacity="0.06" />
+          </filter>
+        </defs>
+
+        <!-- Canvas Background -->
+        <rect id="svgBg" x="0" y="0" width="1440" height="960" rx="12" fill="#ffffff" />
+
+        <!-- ==================== HEADER (y = 0..80) ==================== -->
+        <g id="headerGroup">
+          <text id="titleText" x="32" y="40" font-size="22" font-weight="700" fill="#0f172a">
+            SuperMimic × SUGAR (v3.5)：人形机器人全身全向搬箱分层控制框架
+          </text>
+          <text id="subTitleText" x="32" y="63" font-size="13" fill="#475569">
+            Offline World-Model BPTT &amp; Diffusion Imitation Pipeline  +  Online Multi-Rate Closed-Loop Control (Unitree G1 29-DoF)
+          </text>
+
+          <g transform="translate(972, 18)">
+            <rect x="0" y="0" width="106" height="28" rx="14" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2" />
+            <text x="53" y="18.5" text-anchor="middle" font-size="12" font-weight="600" fill="#1d4ed8">G1 29-DoF</text>
+
+            <rect x="114" y="0" width="110" height="28" rx="14" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2" />
+            <text x="169" y="18.5" text-anchor="middle" font-size="12" font-weight="600" fill="#047857">C2 180° 对称</text>
+
+            <rect x="232" y="0" width="106" height="28" rx="14" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2" />
+            <text x="285" y="18.5" text-anchor="middle" font-size="12" font-weight="600" fill="#6d28d9">Yaw-Free</text>
+
+            <rect x="346" y="0" width="96" height="28" rx="14" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2" />
+            <text x="394" y="18.5" text-anchor="middle" font-size="12" font-weight="600" fill="#b45309">500 Hz PD</text>
+          </g>
+          <line id="headerDivider" x1="26" y1="78" x2="1414" y2="78" stroke="#e2e8f0" stroke-width="1.2" />
+        </g>
+
+        <!-- ==================== ZONE A: OFFLINE TRAINING PIPELINE (y = 88..434) ==================== -->
+        <g id="zoneA">
+          <rect id="zoneABox" x="24" y="88" width="1392" height="346" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" stroke-dasharray="6 4" />
+          <rect x="38" y="98" width="474" height="24" rx="12" fill="#e2e8f0" class="zone-pill" />
+          <text x="275" y="114.5" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="zone-pill-text">
+            PART I · 离线五阶段训练流水线（Offline Training Pipeline · IsaacLab GPU）
+          </text>
+          <text x="1398" y="114.5" text-anchor="end" font-size="12" fill="#64748b" class="muted-label">
+            数据生成 → 特权物理精修 → 鲁棒全身跟踪 → 闭环轨迹采集 → 扩散高层规划
+          </text>
+
+          <!-- ===== STAGE 0 (x = 38..284) ===== -->
+          <g class="svg-box" data-node="stage0" filter="url(#cardShadow)">
+            <rect x="38" y="134" width="246" height="286" rx="10" fill="#ffffff" stroke="#6366f1" stroke-width="1.8" class="node-card" />
+            <rect x="38" y="134" width="246" height="36" rx="10" fill="#eef2ff" class="hdr-tint" />
+            <rect x="38" y="158" width="246" height="12" fill="#eef2ff" class="hdr-tint" />
+            <text x="50" y="157" font-size="13.5" font-weight="700" fill="#3730a3">Stage 0 · 全向数据增广</text>
+
+            <rect x="50" y="180" width="222" height="44" rx="7" fill="#f8fafc" stroke="#c7d2fe" stroke-width="1" class="sub-box" />
+            <text x="161" y="198" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="ink-main">660 条全向轨迹（330 镜像对）</text>
+            <text x="161" y="216" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">LIPM 自然人形步态 · 无内八/零滑步</text>
+
+            <rect x="50" y="232" width="222" height="114" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="60" y="251" font-size="12" font-weight="700" fill="#4338ca">四组全向场景配比（严格隔离）</text>
+            <text x="60" y="271" font-size="12" fill="#334155" class="ink-sub">• A 基线直行 / 微偏：154 条</text>
+            <text x="60" y="291" font-size="12" fill="#334155" class="ink-sub">• B 大偏角绕箱抓取：220 条</text>
+            <text x="60" y="311" font-size="12" fill="#334155" class="ink-sub">• C 全向原地大转身：126 条</text>
+            <text x="60" y="331" font-size="12" fill="#334155" class="ink-sub">• D 远距折返搬运：160 条</text>
+
+            <rect x="50" y="354" width="222" height="54" rx="7" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1" />
+            <text x="161" y="374" text-anchor="middle" font-size="12" font-weight="600" fill="#3730a3">标定箱体 0.34×0.30×0.28 m</text>
+            <text x="161" y="394" text-anchor="middle" font-size="12" fill="#4338ca">Y 轴 0.30 m 窄面双掌精准夹持</text>
+          </g>
+
+          <line x1="284" y1="277" x2="314" y2="277" stroke="#475569" stroke-width="2" marker-end="url(#arr-main)" class="wire-main" />
+
+          <!-- ===== STAGE 1 & 2 (x = 318..564) ===== -->
+          <g class="svg-box" data-node="stage12" filter="url(#cardShadow)">
+            <rect x="318" y="134" width="246" height="286" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.8" class="node-card" />
+            <rect x="318" y="134" width="246" height="36" rx="10" fill="#eff6ff" class="hdr-tint" />
+            <rect x="318" y="158" width="246" height="12" fill="#eff6ff" class="hdr-tint" />
+            <text x="330" y="157" font-size="13.5" font-weight="700" fill="#1e40af">Stage 1–2 · Refiner &amp; 平滑</text>
+
+            <rect x="330" y="180" width="222" height="44" rx="7" fill="#f8fafc" stroke="#bfdbfe" stroke-width="1" class="sub-box" />
+            <text x="441" y="198" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="ink-main">特权教师策略（890-D → 29-D）</text>
+            <text x="441" y="216" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">含未来 8 帧参考状态 · 2048 Envs</text>
+
+            <rect x="330" y="232" width="222" height="60" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="441" y="251" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">SE(2) 可微动力学世界模型</text>
+            <text x="441" y="269" text-anchor="middle" font-size="12" fill="#334155" class="ink-sub">123-D → 82-D 残差 + 7-D 接触力</text>
+            <text x="441" y="285" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">32-step BPTT · Muon 优化器</text>
+
+            <rect x="330" y="300" width="222" height="52" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="441" y="319" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">连续双掌力带 + 零抽动正则</text>
+            <text x="441" y="339" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">转向动态 hip_yaw 松弛 (12→3)</text>
+
+            <rect x="330" y="360" width="222" height="48" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1" />
+            <text x="441" y="379" text-anchor="middle" font-size="12" font-weight="600" fill="#1e40af">Gate 1B 500 Hz 审计 + Stage 2</text>
+            <text x="441" y="397" text-anchor="middle" font-size="12" fill="#1d4ed8">物理 Rollout → 零相位 SG 平滑</text>
+          </g>
+
+          <line x1="564" y1="277" x2="594" y2="277" stroke="#475569" stroke-width="2" marker-end="url(#arr-main)" class="wire-main" />
+
+          <!-- ===== STAGE 3 (x = 598..844) ===== -->
+          <g class="svg-box" data-node="stage3" filter="url(#cardShadow)">
+            <rect x="598" y="134" width="246" height="286" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.8" class="node-card" />
+            <rect x="598" y="134" width="246" height="36" rx="10" fill="#ecfdf5" class="hdr-tint" />
+            <rect x="598" y="158" width="246" height="12" fill="#ecfdf5" class="hdr-tint" />
+            <text x="610" y="157" font-size="13.5" font-weight="700" fill="#065f46">Stage 3 · 解耦 C2 Tracker</text>
+
+            <rect x="610" y="180" width="222" height="44" rx="7" fill="#f8fafc" stroke="#a7f3d0" stroke-width="1" class="sub-box" />
+            <text x="721" y="198" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="ink-main">可部署底层策略（510-D → 29-D）</text>
+            <text x="721" y="216" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">Enc-Dec [2048,1024,512,256]</text>
+
+            <rect x="610" y="232" width="222" height="60" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="721" y="251" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">空手远场软解耦（核心抗摔）</text>
+            <text x="721" y="269" text-anchor="middle" font-size="12" fill="#334155" class="ink-sub">空手 d∈[0.60,0.85]m 锚定中性位</text>
+            <text x="721" y="285" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">+ 30% 空手位姿扰动 · 推搡 1.0×</text>
+
+            <rect x="610" y="300" width="222" height="52" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="721" y="319" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">Teacher DAgger 退火 + BPTT</text>
+            <text x="721" y="339" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">4096 Envs · EMA 0.995 · 50 Hz</text>
+
+            <rect x="610" y="360" width="222" height="48" rx="7" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1" />
+            <text x="721" y="379" text-anchor="middle" font-size="12" font-weight="600" fill="#065f46">箱体 C2（180°）对称规范化</text>
+            <text x="721" y="397" text-anchor="middle" font-size="12" fill="#047857">产物：tracker.pt（50 Hz 实时）</text>
+          </g>
+
+          <line x1="844" y1="277" x2="874" y2="277" stroke="#475569" stroke-width="2" marker-end="url(#arr-main)" class="wire-main" />
+
+          <!-- ===== STAGE 4 (x = 878..1124) ===== -->
+          <g class="svg-box" data-node="stage4" filter="url(#cardShadow)">
+            <rect x="878" y="134" width="246" height="286" rx="10" fill="#ffffff" stroke="#0891b2" stroke-width="1.8" class="node-card" />
+            <rect x="878" y="134" width="246" height="36" rx="10" fill="#ecfeff" class="hdr-tint" />
+            <rect x="878" y="158" width="246" height="12" fill="#ecfeff" class="hdr-tint" />
+            <text x="890" y="157" font-size="13.5" font-weight="700" fill="#155e75">Stage 4 · C2 HER 轨迹库</text>
+
+            <rect x="890" y="180" width="222" height="44" rx="7" fill="#f8fafc" stroke="#a5f3fc" stroke-width="1" class="sub-box" />
+            <text x="1001" y="198" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="ink-main">3072 并行环境闭环 Rollout</text>
+            <text x="1001" y="216" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">Tracker 真实闭环执行（50 Hz）</text>
+
+            <rect x="890" y="232" width="222" height="120" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="900" y="251" font-size="12" font-weight="700" fill="#0e7490">模仿学习数据增广管线</text>
+            <text x="900" y="272" font-size="12" fill="#334155" class="ink-sub">• 直立门控 HER 目标重标</text>
+            <text x="900" y="292" font-size="12" fill="#334155" class="ink-sub">• 帧级连续 C2 朝向折算</text>
+            <text x="900" y="312" font-size="12" fill="#334155" class="ink-sub">• Prepend 静止起步过渡段</text>
+            <text x="900" y="332" font-size="12" fill="#334155" class="ink-sub">• 末端 45 帧 4× 精放过采样</text>
+
+            <rect x="890" y="360" width="222" height="48" rx="7" fill="#ecfeff" stroke="#67e8f9" stroke-width="1" />
+            <text x="1001" y="379" text-anchor="middle" font-size="12" font-weight="600" fill="#155e75">Zarr 数据集：~484 万训练滑窗</text>
+            <text x="1001" y="397" text-anchor="middle" font-size="12" fill="#0e7490">动作分块 Horizon = 8 步（36-D）</text>
+          </g>
+
+          <line x1="1124" y1="277" x2="1154" y2="277" stroke="#475569" stroke-width="2" marker-end="url(#arr-main)" class="wire-main" />
+
+          <!-- ===== STAGE 5 (x = 1158..1404) ===== -->
+          <g class="svg-box" data-node="stage5" filter="url(#cardShadow)">
+            <rect x="1158" y="134" width="246" height="286" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8" class="node-card" />
+            <rect x="1158" y="134" width="246" height="36" rx="10" fill="#f5f3ff" class="hdr-tint" />
+            <rect x="1158" y="158" width="246" height="12" fill="#f5f3ff" class="hdr-tint" />
+            <text x="1170" y="157" font-size="13.5" font-weight="700" fill="#5b21b6">Stage 5 · 扩散 Generator</text>
+
+            <rect x="1170" y="180" width="222" height="60" rx="7" fill="#f8fafc" stroke="#ddd6fe" stroke-width="1" class="sub-box" />
+            <text x="1281" y="198" text-anchor="middle" font-size="12" font-weight="700" fill="#6d28d9">4 路条件 Token（d = 256）</text>
+            <text x="1281" y="216" text-anchor="middle" font-size="12" fill="#334155" class="ink-sub">obj(9D) + last_act(36D)</text>
+            <text x="1281" y="232" text-anchor="middle" font-size="12" fill="#334155" class="ink-sub">tgt_pos(3D) + goal_delta(10D)</text>
+
+            <rect x="1170" y="248" width="222" height="54" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="1281" y="267" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="ink-main">12 层 RDT Diffusion Transformer</text>
+            <text x="1281" y="287" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">8 Heads · DDIM 50→8 步 · EMA</text>
+
+            <rect x="1170" y="310" width="222" height="44" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" class="sub-box" />
+            <text x="1281" y="328" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">35% Last-Action Mask Dropout</text>
+            <text x="1281" y="346" text-anchor="middle" font-size="12" fill="#475569" class="ink-sub">+ 位姿噪声注入（pos 2cm/ori 0.03）</text>
+
+            <rect x="1170" y="362" width="222" height="46" rx="7" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1" />
+            <text x="1281" y="381" text-anchor="middle" font-size="12" font-weight="600" fill="#5b21b6">输出：8 × 36-D 动作轨迹块</text>
+            <text x="1281" y="399" text-anchor="middle" font-size="12" fill="#6d28d9">val_loss = 0.00301 (ep100)</text>
+          </g>
+        </g>
+
+        <!-- ==================== ZONE B: ONLINE MULTI-RATE CLOSED-LOOP (y = 492..786) ==================== -->
+        <g id="zoneB">
+          <rect id="zoneBBox" x="24" y="492" width="1392" height="294" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" stroke-dasharray="6 4" />
+          <rect x="38" y="502" width="468" height="24" rx="12" fill="#e2e8f0" class="zone-pill" />
+          <text x="272" y="518.5" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b" class="zone-pill-text">
+            PART II · 在线三层多频闭环部署（MuJoCo 500 Hz Sim2Sim / Real Robot）
+          </text>
+          <text x="1398" y="518.5" text-anchor="end" font-size="12" fill="#64748b" class="muted-label">
+            感知规范化 → 6.25 Hz 扩散规划 → 50 Hz 全身跟踪 → 500 Hz 隐式 PD 执行
+          </text>
+
+          <!-- ===== BLOCK B1: PERCEPTION & PREPROCESSING (x = 38..324) ===== -->
+          <g class="svg-box" data-node="online_perc" filter="url(#cardShadow)">
+            <rect x="38" y="534" width="286" height="176" rx="10" fill="#ffffff" stroke="#0284c7" stroke-width="1.8" class="node-card" />
+            <rect x="38" y="534" width="286" height="34" rx="10" fill="#f0f9ff" class="hdr-tint" />
+            <rect x="38" y="556" width="286" height="12" fill="#f0f9ff" class="hdr-tint" />
+            <text x="50" y="556" font-size="13.5" font-weight="700" fill="#075985">1. 状态感知与在线扰动前端</text>
+
+            <text x="50" y="588" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">• 感知输入：箱体位姿 + 目标位置</text>
+            <text x="58" y="606" font-size="12" fill="#475569" class="ink-sub">Sim2Sim 真值 / 预留 D435i 深度估计</text>
+            <text x="50" y="630" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">• 直立 + C2（180°）统一规范化</text>
+            <text x="50" y="654" font-size="12" font-weight="700" fill="#b45309">• 实时扰动检测器（空手地面）</text>
+            <text x="58" y="672" font-size="12" fill="#475569" class="ink-sub">Δp &gt; 0.15 m 或 Δyaw &gt; 20°</text>
+            <text x="58" y="691" font-size="12" font-weight="600" fill="#b45309">⇒ 触发 drop_last_action = True</text>
+          </g>
+
+          <line x1="324" y1="622" x2="358" y2="622" stroke="#475569" stroke-width="2" marker-end="url(#arr-main)" class="wire-main" />
+          <text x="341" y="612" text-anchor="middle" font-size="12" font-weight="600" fill="#475569" class="ink-sub">48D</text>
+
+          <!-- ===== BLOCK B2: HIGH-LEVEL GENERATOR (x = 362..688) ===== -->
+          <g class="svg-box" data-node="online_gen" filter="url(#cardShadow)">
+            <rect x="362" y="534" width="326" height="176" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8" class="node-card" />
+            <rect x="362" y="534" width="326" height="34" rx="10" fill="#f5f3ff" class="hdr-tint" />
+            <rect x="362" y="556" width="326" height="12" fill="#f5f3ff" class="hdr-tint" />
+            <text x="374" y="556" font-size="13.5" font-weight="700" fill="#5b21b6">2. 高层规划 · Generator</text>
+            <rect x="598" y="541" width="80" height="20" rx="10" fill="#7c3aed" />
+            <text x="638" y="555" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">6.25 Hz</text>
+
+            <text x="374" y="588" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">• 条件输入：obj(9) + last(36) + tgt(3) + Δg(10)</text>
+            <text x="374" y="610" font-size="12" fill="#475569" class="ink-sub">• 12 层 RDT · DDIM-8 异步去噪（~175 ms）</text>
+            <text x="374" y="632" font-size="12" fill="#475569" class="ink-sub">• 每次生成 8 步指令块 + 跨块 Crossfade 平滑</text>
+            <rect x="374" y="646" width="302" height="52" rx="7" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1" />
+            <text x="525" y="666" text-anchor="middle" font-size="12" font-weight="700" fill="#5b21b6">多轮任务状态机（FSM）</text>
+            <text x="525" y="686" text-anchor="middle" font-size="12" fill="#6d28d9">落位稳态锁存（无抖站立）↔ 移箱自动解锁</text>
+          </g>
+
+          <line x1="688" y1="622" x2="732" y2="622" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arr-purple)" />
+          <text x="710" y="606" text-anchor="middle" font-size="12" font-weight="700" fill="#6d28d9">36-D</text>
+          <text x="710" y="640" text-anchor="middle" font-size="12" fill="#64748b" class="muted-label">指令</text>
+
+          <!-- ===== BLOCK B3: LOW-LEVEL TRACKER (x = 736..1062) ===== -->
+          <g class="svg-box" data-node="online_trk" filter="url(#cardShadow)">
+            <rect x="736" y="534" width="326" height="176" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.8" class="node-card" />
+            <rect x="736" y="534" width="326" height="34" rx="10" fill="#ecfdf5" class="hdr-tint" />
+            <rect x="736" y="556" width="326" height="12" fill="#ecfdf5" class="hdr-tint" />
+            <text x="748" y="556" font-size="13.5" font-weight="700" fill="#065f46">3. 底层跟踪 · Tracker</text>
+            <rect x="978" y="541" width="74" height="20" rx="10" fill="#059669" />
+            <text x="1015" y="555" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">50 Hz</text>
+
+            <text x="748" y="588" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">• 观测 510-D = 指令(36) + 5 步历史(465) + 箱(9)</text>
+            <text x="748" y="610" font-size="12" fill="#475569" class="ink-sub">• 空手远场软解耦（0.60–0.85 m 中性锚点）</text>
+            <text x="748" y="632" font-size="12" fill="#475569" class="ink-sub">• Enc-Dec MLP 实时全身平衡与双掌接触控制</text>
+            <rect x="748" y="646" width="302" height="52" rx="7" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1" />
+            <text x="899" y="666" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">输出：29-D 期望关节位置目标</text>
+            <text x="899" y="686" text-anchor="middle" font-size="12" fill="#047857">q_target = q_def + scale · a_raw（&lt; 2 ms）</text>
+          </g>
+
+          <line x1="1062" y1="622" x2="1106" y2="622" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-emerald)" />
+          <text x="1084" y="606" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">29-D</text>
+          <text x="1084" y="640" text-anchor="middle" font-size="12" fill="#64748b" class="muted-label">q_tgt</text>
+
+          <!-- ===== BLOCK B4: PHYSICS EXECUTOR (x = 1110..1404) ===== -->
+          <g class="svg-box" data-node="online_phy" filter="url(#cardShadow)">
+            <rect x="1110" y="534" width="294" height="176" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.8" class="node-card" />
+            <rect x="1110" y="534" width="294" height="34" rx="10" fill="#fffbeb" class="hdr-tint" />
+            <rect x="1110" y="556" width="294" height="12" fill="#fffbeb" class="hdr-tint" />
+            <text x="1122" y="556" font-size="13.5" font-weight="700" fill="#92400e">4. 物理执行器 · G1</text>
+            <rect x="1316" y="541" width="78" height="20" rx="10" fill="#d97706" />
+            <text x="1355" y="555" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">500 Hz</text>
+
+            <text x="1122" y="588" font-size="12" font-weight="600" fill="#1e293b" class="ink-main">• 隐式 PD 伺服（decimation = 10）</text>
+            <text x="1122" y="610" font-size="12" fill="#475569" class="ink-sub">• Unitree G1 29-DoF 全身刚体动力学</text>
+            <text x="1122" y="632" font-size="12" fill="#475569" class="ink-sub">• PhysX 同构箱体线/角阻尼与接触摩擦</text>
+            <rect x="1122" y="646" width="270" height="52" rx="7" fill="#fffbeb" stroke="#fde68a" stroke-width="1" />
+            <text x="1257" y="666" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">双掌无吸盘纯物理力控搬运</text>
+            <text x="1257" y="686" text-anchor="middle" font-size="12" fill="#b45309">MuJoCo Sim2Sim 验证 → 实机无缝迁移</text>
+          </g>
+
+          <!-- ===== CLOSED-LOOP FEEDBACK BUS ===== -->
+          <g id="feedbackBus">
+            <path d="M 1257 710 L 1257 754 L 181 754 L 181 714" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arr-amber)" />
+            <path d="M 899 754 L 899 714" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arr-amber)" />
+            <rect x="380" y="740" width="474" height="26" rx="13" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2" />
+            <text x="617" y="757.5" text-anchor="middle" font-size="12" font-weight="600" fill="#92400e">
+              50 Hz 本体状态反馈 (q, qd, ω_b, g_proj) 与箱体位姿闭环更新（含多轮动态搬运）
+            </text>
+          </g>
+        </g>
+
+        <!-- ==================== CLEAN ZERO-OVERLAP DEPLOYMENT BRIDGE (rendered above Zone A & B) ==================== -->
+        <g id="bridgeArrows">
+          <!-- Stage 5 -> Online Generator (upper lane y = 452, drops cleanly at x = 538 clear of PART II pill) -->
+          <path d="M 1281 420 L 1281 452 L 538 452 L 538 530" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-dasharray="6 3" marker-end="url(#arr-purple)" />
+          <rect x="944" y="440" width="206" height="24" rx="12" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2" />
+          <text x="1047" y="456" text-anchor="middle" font-size="12" font-weight="700" fill="#6d28d9">部署权重 generator.ckpt</text>
+
+          <!-- Stage 3 -> Online Tracker (lower lane y = 474, drops cleanly at x = 899) -->
+          <path d="M 721 420 L 721 474 L 899 474 L 899 530" fill="none" stroke="#059669" stroke-width="2.2" stroke-dasharray="6 3" marker-end="url(#arr-emerald)" />
+          <rect x="740" y="462" width="142" height="24" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2" />
+          <text x="811" y="478" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">部署权重 tracker.pt</text>
+        </g>
+
+        <!-- ==================== ZONE C: CORE CONTRIBUTIONS + QUANTITATIVE STRIP (y = 800..944) ==================== -->
+        <g id="zoneC">
+          <!-- Row 1: 4 Core Technical Contributions (y = 800..856) -->
+          <rect x="24" y="800" width="336" height="56" rx="9" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.4" class="pill-card" />
+          <text x="38" y="821" font-size="12.5" font-weight="700" fill="#3730a3">① C2（180°）物理对称规范化</text>
+          <text x="38" y="842" font-size="12" fill="#475569" class="ink-sub">360° 箱体收敛至 [-90°,+90°]，无损保 0.30 m 夹宽</text>
+
+          <rect x="376" y="800" width="336" height="56" rx="9" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.4" class="pill-card" />
+          <text x="390" y="821" font-size="12.5" font-weight="700" fill="#065f46">② 空手远场软解耦（0.60–0.85 m）</text>
+          <text x="390" y="842" font-size="12" fill="#475569" class="ink-sub">切断远箱与腿部步态伪相关，根治空手 OOD 跌倒</text>
+
+          <rect x="728" y="800" width="336" height="56" rx="9" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.4" class="pill-card" />
+          <text x="742" y="821" font-size="12.5" font-weight="700" fill="#5b21b6">③ Yaw-Free 目标 + 10D 多尺度残差</text>
+          <text x="742" y="842" font-size="12" fill="#475569" class="ink-sub">消除 180° 折返朝向死锁，精控落点达厘米级精度</text>
+
+          <rect x="1080" y="800" width="336" height="56" rx="9" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4" class="pill-card" />
+          <text x="1094" y="821" font-size="12.5" font-weight="700" fill="#92400e">④ 动态扰动触发 Last-Action Drop</text>
+          <text x="1094" y="842" font-size="12" fill="#475569" class="ink-sub">行进中箱子移位/旋转时，屏蔽旧动作惯性瞬间改道</text>
+
+          <!-- Row 2: 4 Quantitative Highlight Metrics (y = 870..940) -->
+          <rect x="24" y="870" width="336" height="70" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" class="kpi-card" />
+          <text x="40" y="894" font-size="12" font-weight="700" fill="#64748b" class="muted-label">多频分层协同频率</text>
+          <text x="40" y="921" font-size="14" font-weight="700" fill="#0f172a" class="ink-main">6.25 Hz 规划 → 50 Hz 跟踪 → 500 Hz PD</text>
+
+          <rect x="376" y="870" width="336" height="70" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" class="kpi-card" />
+          <text x="392" y="894" font-size="12" font-weight="700" fill="#64748b" class="muted-label">全向数据规模与收敛表现</text>
+          <text x="392" y="921" font-size="14" font-weight="700" fill="#0f172a" class="ink-main">660 轨迹 · 484 万窗口 · val_loss 0.0030</text>
+
+          <rect x="728" y="870" width="336" height="70" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" class="kpi-card" />
+          <text x="744" y="894" font-size="12" font-weight="700" fill="#64748b" class="muted-label">500 Hz MuJoCo 动态扰动压力测试</text>
+          <text x="744" y="921" font-size="14" font-weight="700" fill="#047857">0 摔倒 · 0 踢箱 · 最大侧倾仅 4.7°</text>
+
+          <rect x="1080" y="870" width="336" height="70" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" class="kpi-card" />
+          <text x="1096" y="894" font-size="12" font-weight="700" fill="#64748b" class="muted-label">多轮前向 2 m 远移折返精度</text>
+          <text x="1096" y="921" font-size="14" font-weight="700" fill="#5b21b6">双轮连续搬回 · 落点误差 3.57 cm</text>
+        </g>
+      </svg>

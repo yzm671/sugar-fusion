@@ -1,0 +1,89 @@
+# Unitree G1 EDU (29-DoF) Onboard Deployment Config for SUGAR v3.5 / v3.5b + Gemini 335 + Mid-360S
+# Strictly aligned with `INV-01` ~ `INV-12` real-robot verified invariants (PC2 Jetson Orin NX 16GB).
+
+robot:
+  model: "G1edu-U2"
+  dof: 29
+  expected_mode_machine: 5
+  expected_mode_pr: 0
+  dds_domain_id: 0
+  dds_interface: "eth0"
+  mode_console_port: 8875
+
+models:
+  onnx_dir: "sim2real/models/v35b_onnx"
+  tracker_onnx: "tracker.onnx"
+  tracker_meta: "tracker_meta.json"
+  generator_obs_encoder_onnx: "generator_obs_encoder.onnx"
+  generator_denoiser_onnx: "generator_denoiser.onnx"
+  generator_meta: "generator_meta.json"
+  trt_engine_dir: "sim2real/models/v35b_trt_fp16"
+
+runtime:
+  control_hz: 50.0
+  generator_call_interval: 24
+  detour_generator_call_interval: 12
+  crossfade_steps: 8
+  cmd_lag_steps: 5
+  ddim_steps: 4
+  max_planner_delay_steps: 6          # 120 ms (`INV-11`)
+  canonicalize_box_c4: true
+  # Stage A (R1~R6 open-space): keep false; Stage B (B1~B3 clutter): pass `--enable_avoidance`
+  enable_avoidance: false
+  no_auto_damping: true               # `INV-05`: never auto-damp on max_steps or task latch
+  box_settle_sec: 1.5                 # Stationary settle window before autonomous start
+  box_settle_pos_tol_m: 0.03
+  default_move_xy: [0.90, 0.0]        # `INV-08`: default +0.90m relative carry
+  min_move_dist_m: 0.55               # `INV-08`: hard guard preventing target==start stall
+  reanchor_move_thresh_m: 0.15        # Mid-approach box relocation re-anchor threshold
+  reacquire_loss_frames: 6            # Consecutive depth dropout frames before RGB/YOLOE reacquire
+
+safety:
+  lowcmd_tx_hz: 100.0                 # `INV-03`: 100 Hz background TX thread
+  lowstate_timeout_ms: 100.0          # `INV-03`
+  lowcmd_watchdog_timeout_ms: 120.0   # `INV-03`
+  damping_kd_min_leg_waist: 8.0       # `INV-04`: uniform 8.0 Nm*s/rad debug-mode damping
+  damping_kd_min_arm: 8.0
+  damping_kd_min_wrist: 8.0
+  max_roll_deg: 45.0                  # `INV-05`: survival limits only
+  min_pitch_deg: -35.0
+  max_pitch_deg: 95.0
+  max_joint_vel_rad_s: 28.0
+  joint_limit_margin_rad: 0.03
+  max_q_target_step_rad: 0.45
+
+box_spec:
+  dims_xyz_m: [0.34, 0.30, 0.28]
+  rest_center_z_m: 0.14
+  safe_initial_workspace:
+    x_range_m: [0.35, 1.40]           # `ISS-08`
+    y_range_m: [-0.50, 0.50]
+    z_abv_tol_m: 0.08
+    min_confidence: 0.40
+
+sensors:
+  gemini335:
+    shm_path: "/dev/shm/fusion-gemini335-1000.v1"
+    teleop_service: "g1-onboard-teleop.service"
+    teleop_http_port: 8765
+    width: 424
+    height: 240
+    fps: 30
+    local_calib_yaml: "sim2real/configs/gemini335_calib.yaml"
+    ground_verify_max_tilt_deg: 1.0
+    ground_verify_max_height_err_m: 0.015
+    use_rgb_prior: true
+  mid360s:
+    lidar_ip: "192.168.123.120"
+    expected_dev_type: 35
+    inverted_roll_pi: true
+    udp_host: "127.0.0.1"
+    udp_port: 28510
+    lio_timeout_ms: 500.0
+
+orin_check_budgets:                   # `INV-11`
+  tracker_p99_ms: 6.0
+  generator_max_ms: 120.0
+  trajectory_max_abs_err: 0.01
+  concurrent_depth_p99_ms: 20.0
+  loop_compute_p99_ms: 14.0
