@@ -1585,3 +1585,56 @@ deploy_g1_onboard.main     → read_lowstate
 **Sim Truth**: `min_pz_active=0.191m (all=0.191m)`, `max_obj_z=0.140m`, `final_err=88.7cm`, `c2_err=0.7deg`, `clutter_contacts=0`, `max_ls_dt=21.4ms`
 
 </details>
+
+---
+
+## 7. Round 3 针对性修复与本地零 PyTorch / 内置 CAD 复测基线（主开发机回传）
+
+> **修复基准**：基于远程 Round 2 报告 [`87803b8`](https://github.com/yzm671/sugar-fusion/commit/87803b8) 第 6.3 节全部 6 项实测根因（原生 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2` 首包死锁、无 PyTorch 仿真建场依赖 `torch`、S5 `SIGSTOP/SIGCONT` 恢复漏发 `kp>0`、S2 按 `c` 同期阻塞 212 ms 触发 TX 看门狗、4 核 CPU + `llvmpipe` GIL 争用、以及本地 `--no_stl` 复现出的内置橡胶手偏位与 `BoxPoseFusionFSM` 遮挡/起身锁存缺陷），主开发机已完成全部源码修复并通过 **严格屏蔽 `torch / sugar_rl / sugar_il` 的 9/9 离线套件** 与 6/6 回归测试。物理 G1 PC2 (`R1~R6`, `B1~B3`) 与 Jetson Orin NX `trtexec` FP16 仍保持 `PENDING_REAL`。
+
+### 7.1 Round 2 根因定位与 Round 3 修复清单
+
+| 来源章节 | 根因 | 修复内容 | 涉及文件 |
+| :--- | :--- | :--- | :--- |
+| **6.3.2 原生 DDS 0/5 首包死锁** | `unitree_sdk2py 1.0.1` 将真实 `DataReader` 存于 `channel._Channel__reader._Reader__reader`（非 `ch._reader`），回退 `channel.Read(0)` 后被 `cyclonedds 0.10.2` `sub.py:294` 转为 `duration(weeks=99999)` 无限阻塞；且虚拟桥先读 `LowCmd` 再发 `LowState` 导致互等 | `resolve_sdk_channel_reader()` 增加 `_Channel__reader._Reader__reader`、2 层属性扫描与公有 `cyclonedds.sub.DataReader` 兜底；`drain_sdk_channel_latest()` **彻底删除 `Channel.Read(0)`** 仅用非阻塞 `.take(8)`；`virtual_g1_sim_bridge.py` 启动即先发首帧 `LowState` 且每步先发 `LowState` 再轮询 `LowCmd`；`TC-12` 补齐 `v1.0.1` 私有属性回归并断言绝不调用 `Channel.Read` | `scripts/sim2real/deploy_g1_onboard.py`<br>`scripts/sim2real/virtual_g1_sim_bridge.py`<br>`tests/test_sim2real_deployment.py` |
+| **6.3.1 无 PyTorch `TC-08` / `TC-11` 与仿真桥失败** | `scripts/sim2sim/scene_builder.py:34` 导入 `sugar_rl.supermimic.urdf_kinematics` 间接拉入 `torch` | 切换为纯 NumPy 的 `scripts.sim2real.kinematics_np`（34/34 行运动学树逐位一致，零 `torch` / `trimesh` 依赖）；新增 `use_stl_robot` 参数与 `virtual_g1_sim_bridge.py --no_stl` | `scripts/sim2sim/scene_builder.py`<br>`scripts/sim2real/virtual_g1_sim_bridge.py` |
+| **6.3.3 S5 `SIGSTOP/SIGCONT` 恢复漏发 `kp=99.1`** | 进程挂起恢复后 50 Hz 主循环未检查迭代间隔/看门狗状态，在滚转故障前仍下发 3~4 包非零 `kp` | `UnitreeG1LowLevelBridge` 新增 `_watchdog_latched` 永久阻尼锁存、`latch_damping_fault()` 与 `_tx_io_lock`；主循环在调用 `fsm.step()` 前先判 `bridge.watchdog_latched` 或 `iter_gap_ms > lowcmd_watchdog_timeout_ms`，触发后永久锁死 `kp=0, kd=8.0` 直到显式清除；`TC-12` 补齐回归 | `scripts/sim2real/deploy_g1_onboard.py`<br>`tests/test_sim2real_deployment.py` |
+| **6.3.3 S2 按 `c` 键阻塞 212.7 ms 触发 11 次 TX WD** | `c` 键地面 RANSAC 标定在 50 Hz `fsm.step()` 内同步执行并与后台视觉线程争用 `_calib_lock` | `GeminiLiveVisionAdapter` 新增 `request_async_calibration()` / `pop_async_calib_result()`，将 RANSAC 标定完全移入后台视觉线程；`OnboardSessionFSM.step()` 支持 `async_calib_result` 零耗时入库；`TC-12` 补齐异步标定回归 | `scripts/sim2real/deploy_g1_onboard.py`<br>`tests/test_sim2real_deployment.py` |
+| **6.3.3 / 6.3.4 4 核 CPU + `llvmpipe` + GIL 争用** | 后台视觉线程紧密轮询抢占 Python GIL、Stage A 仍提取杂物点云、每拍重复 FK、且软件渲染 `llvmpipe` 默认开满多线程 | `depth_box_perception.py` 增加 `extract_obstacles=rt_cfg.enable_avoidance`（Stage A 省 35% 算力）与 float32 AABB 预筛自遮挡臂点（15× 加速）；`deploy_g1_onboard.py` 消除每拍重复 `compute_state()` 并对视觉后台加 32 ms 节流 + 5 ms GIL 让渡；`virtual_g1_sim_bridge.py` 渲染子进程强制 `LP_NUM_THREADS=1` / `OMP_NUM_THREADS=1`、相机推帧节流 20 Hz、`--viewer` 节流 25 Hz | `scripts/sim2real/depth_box_perception.py`<br>`scripts/sim2real/deploy_g1_onboard.py`<br>`scripts/sim2real/virtual_g1_sim_bridge.py` |
+| **本地 `--no_stl` 复现定位的 3 项控制/几何缺陷** | (1) 内置 CAD 橡胶手内表面位于 `y=-0.022`（较实机 STL `-0.047` 偏窄 4.2 cm）；(2) 低帧率抬箱遮挡时 `palm_vs_vis > 0.18` 漏进 `BLIND_FK_LOCK`，而放箱起身时 `RELEASE_HOLD` 未校验 `palm_vs_vis` 误锁回 `BLIND_FK_LOCK` 阻止 `SAFE_STAND`；(3) 单帧边缘截断噪帧触发误重锚 | 对齐内置 CAD 橡胶手内表面至实机 STL `y_inner=-0.047`；`pose_fusion_fsm.py` 新增带水平 XY 门禁 (`palm_vs_vis_xy < 0.22 m`) 的 `occluded_lift_clamp` 并为 `RELEASE_HOLD -> BLIND_FK_LOCK` 补齐 `palm_vs_vis < 0.18 m` 门禁；`deploy_g1_onboard.py` 挪箱重锚仅接受完整 `top_rect` 检测；`policy_runtime.py` 远距空手避障弦隙提至 `0.36 m` | `scripts/sim2sim/scene_builder.py`<br>`scripts/sim2real/pose_fusion_fsm.py`<br>`scripts/sim2real/deploy_g1_onboard.py`<br>`scripts/sim2real/policy_runtime.py` |
+
+### 7.2 主开发机（Windows）Round 3 本地实测结果（严格零 PyTorch 9/9 + 6/6 套件全通）
+
+- **严格屏蔽 `torch / sugar_rl / sugar_il`（经 `sitecustomize.py` `sys.meta_path` 注入 `ModuleNotFoundError`）离线与打包套件**：
+  - `tests/test_sim2real_deployment.py` (`TC-01 ~ TC-12`, **9/9 methods**)：**ALL PASS (`exit 0`, `23.2 s`)**
+    - `TC-08` 零 PyTorch ONNX 500 Hz 闭环：`steps=703, latched=True, min_pz=0.429m, max_oz=0.727m, final_err=13.5cm`
+    - `TC-09` 算力与源树外独立解压包：`tracker p99=2.345ms, generator max=16.97ms, loop p99=4.728ms`，独立包零 `torch/mujoco/sugar_rl` 子进程全通
+    - `TC-10` 标定恢复：`res_tilt=0.002deg, res_h=-0.0mm`
+    - `TC-11` 双进程 UDP+LIO+SHM（双进程均屏蔽 `torch`）：`fsm_p99=4.13ms, loop_p99=7.92ms, ls_age_max=18.0ms, wd=0, req/del=8/7, min_pz_active=0.442m`（较 Round 2 `fsm_p99=6.99ms / loop_p99=10.08ms` 提速 ~40%）
+    - `TC-12` 全部 Round 1 & Round 2 回归（含 `unitree_sdk2py 1.0.1` `_Channel__reader._Reader__reader`、禁用 `Channel.Read(0)`、异步 `c` 标定、看门狗/卡顿永久阻尼锁存）：**PASS**
+  - `scripts/sim2real/orin_check.py --mode all --ddim_steps 4`（零 PyTorch）：**PASS**（`Py3.8 AST: 14/14 ok`, `tracker p50/p99=0.976/2.126ms`, `generator p50/max=15.79/16.57ms`, `astar p50=1.357ms`, `loop p50/p99=2.172/5.175ms`, 3/3 `opset=16, trt85_safe=True, forbidden=[]`）
+  - `scripts/sim2real/build_g1_runner_bundle.py`（零 PyTorch）：**PASS**（`23 files, 53.44 MiB`）
+- **常规回归套件**：`tests/test_gemini335_onboard_perception.py` / `tests/test_v35_omni_upgrade.py` / `tests/test_mujoco_sim2sim.py`：**3/3 ALL PASS (`exit 0`)**
+- **双进程内置 CAD 无 STL 实测（`--no_stl`, UDP + LIO + SHM, `noise_scale=1.0`, `action_delay_ms=12.0`）**：
+
+| 本地 `--no_stl` 双进程用例 | 状态机与姿态表现 | FSM p50/p99 (ms) | Loop p50/p99 (ms) | LowState Age p99/max (ms) | TX WD / Fail | 踝抖动 | 最低骨盆 / 最高箱心 | 落点 / 备注 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **S1** `--no_stl straight` | 零摔倒，完整抱起搬运放箱并于 `t=31~32s` 起身站稳 (`pz=0.761m`) | `2.16 / 5.86` | `3.76 / 9.77` | `16.66 / 19.54` | `0 / 0` | `0.303°` | `0.436 m / 0.715 m` | `min_gdist=11.4 cm`, `c2=8.9°`（`max_sim_sec=32s` 截停在起身末段） |
+| **S3** `--no_stl straight` (`0.40 kg`) | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` | `2.42 / 6.58` | `4.34 / 12.37` | `16.21 / 22.60` | `0 / 0` | `0.299°` | `0.423 m / 0.714 m` | **`tgt_err=4.0 cm`, `c2=6.3°`**，完整进入 `SAFE_STAND` |
+| **S4** `--no_stl rot90 --clutter` (`--enable_avoidance`) | 零摔倒，确认 `obs=5`，抱箱 90° 绕行搬运全段 **0 杂物碰撞**，放箱并起身 (`pz=0.749m`) | `2.38 / 7.38` | `4.24 / 11.79` | `15.79 / 22.35` | `0 / 0` | `0.330°` | `0.426 m / 0.718 m` | `min_gdist=5.2 cm`（`t=36s` 放箱真值 `10.8 cm / 3.1°`；随后已补齐 `RELEASE_HOLD` 门禁防止二次重锁） |
+
+### 7.3 远程 Linux (Ubuntu 22.04 + `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`) Round 3 复测填写表
+
+请在远程测试机执行 `git pull origin v2-speed-opt` 后，在**严格无 PyTorch 隔离环境、不手动生成资产、不加任何外部 DDS 适配脚本**的条件下复测并回填下表：
+
+| 复测项 | 预期结果 | 远程实测 (`PASS/FAIL`) | 关键数据（状态序列 / FSM p99 / Loop p99 / LowState max / TX WD / 落点误差 / clutter） |
+| :--- | :--- | :---: | :--- |
+| 干净克隆零 PyTorch 跑 `test_sim2real_deployment.py` (`TC-01 ~ TC-12`) | **9/9 PASS**（含无 `torch` 下的 `TC-08`、`TC-09`、`TC-11`、`TC-12`） | `PENDING` | |
+| `orin_check.py --mode all --ddim_steps 4`（无 PyTorch） | AST 14/14、3/3 opset-16 `trt85_safe=True`、Loop p99 `< 14 ms` | `PENDING` | |
+| 独立解压 `fusion-g1-runner-v35b.tar.gz` 源树外执行 `preflight` / `check` / `--help` | 3/3 返回 0 | `PENDING` | |
+| **S1** 原生 `--transport dds --dds_domain_id 1 --dds_interface lo`（无窗口 & 可选带窗口） | 无需外部适配即刻收到首帧 `LowState`，完整搬运进入 `SAFE_STAND`，`TX WD=0` | `PENDING` | |
+| **S2** 原生 DDS + `rot90` + `(+1.30°, +5.52°)` 倾角 + 按 `c` 异步标定 | **按 `c` 零卡顿 (`TX WD=0`)**、写入真实 `num_inliers > 0`、保留 `Calibrated + [READY]`、90° 搬运进 `SAFE_STAND` | `PENDING` | |
+| **S3** 原生 DDS + `0.40 kg` + 按 `p` 锁臂暂停 3 秒并续搬 | 暂停不掉箱、恢复无目标跳变、完成搬运进 `SAFE_STAND` | `PENDING` | |
+| **S4** 原生 DDS + `rot90 --clutter` + `--move_xy 1.00 -0.60 --enable_avoidance` | 确认障碍 4~5、蓝箱无误抓、绕行送达进 `SAFE_STAND` | `PENDING` | |
+| **S5** 原生 DDS + `o` 键急停 & `SIGSTOP/SIGCONT`（1.2 s）卡顿恢复 | `o` 键 1 拍进 `kp=0, kd=8.0`；**暂停恢复后永久锁存阻尼，零非零 `kp` 漏包** | `PENDING` | |
+| **PC2 实机 (`R1~R6`, `B1~B3`) & Orin NX `trtexec` FP16** | 上机前单独验证 | `PENDING_REAL` | 未连接物理 G1 / Orin NX |

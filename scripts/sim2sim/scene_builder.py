@@ -25,15 +25,14 @@ from typing import Sequence
 
 import numpy as np
 
-# Ensure local pure-PyTorch `sugar_rl.supermimic` is importable without installing IsaacLab
+# Use pure-NumPy G1 29-DoF kinematic tree (zero PyTorch dependency for standalone MuJoCo Sim2Sim!)
 _FUSION_ROOT = Path(__file__).resolve().parents[2]
-_SUGAR_RL_SRC = _FUSION_ROOT / "source" / "sugar_rl"
-if str(_SUGAR_RL_SRC) not in sys.path:
-    sys.path.insert(0, str(_SUGAR_RL_SRC))
+if str(_FUSION_ROOT) not in sys.path:
+    sys.path.insert(0, str(_FUSION_ROOT))
 
-from sugar_rl.supermimic.urdf_kinematics import (  # noqa: E402
+from scripts.sim2real.kinematics_np import (  # noqa: E402
+    G1_29DOF_KINEMATIC_TREE as _BUILTIN_G1_29DOF_TREE,
     G1_29DOF_SDK_JOINT_NAMES,
-    _BUILTIN_G1_29DOF_TREE,
 )
 
 
@@ -546,7 +545,7 @@ def _append_fallback_link_geoms(body_el: ET.Element, link_name: str, child_rows:
         ET.SubElement(body_el, "geom", type="sphere", size="0.075", pos="0 0 0.40", contype="0", conaffinity="0", rgba="0.22 0.24 0.28 1")
         return
     if link_name in ("left_ankle_roll_link", "right_ankle_roll_link"):
-        # Flat foot sole box + 4 contact pads matching G1 foot geometry (-0.05..+0.12 x, +-0.03 y, z=-0.03)
+        # Flat foot sole box matching G1 foot geometry (-0.05..+0.12 x, +-0.03 y, z=-0.03; low ankle chatter!)
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_sole", type="box",
             size="0.088 0.032 0.008", pos="0.035 0 -0.027",
@@ -555,16 +554,16 @@ def _append_fallback_link_geoms(body_el: ET.Element, link_name: str, child_rows:
         return
     if link_name in ("left_rubber_hand", "right_rubber_hand"):
         sign = 1.0 if "left" in link_name else -1.0
-        # High-friction compliant 6mm rubber palm + torsional patch friction (`condim="4"`) matching G1 rubber hand
+        # High-friction compliant 6mm rubber palm + curved inward fingers matching real G1 STL inner surface (`y_inner = -0.047 * sign`)
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm", type="box",
-            size="0.048 0.016 0.040", pos=f"0.045 {0.006 * sign:.4f} 0.0",
+            size="0.046 0.022 0.042", pos=f"0.048 {-0.012 * sign:.4f} 0.005",
             condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
             rgba="0.15 0.15 0.16 1",
         )
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_fingers", type="box",
-            size="0.032 0.014 0.034", pos=f"0.105 {-0.008 * sign:.4f} 0.0",
+            size="0.030 0.017 0.038", pos=f"0.104 {-0.030 * sign:.4f} 0.005",
             condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
             rgba="0.22 0.22 0.24 1",
         )
@@ -957,6 +956,7 @@ def build_mujoco_scene_xml(
     motion_folder: str | Path | None = None,
     fast_render: bool = False,
     clutter_sim: bool = False,
+    use_stl_robot: bool = True,
 ) -> tuple[Path, Sim2SimTaskSpec, dict[str, str]]:
     """Build a complete, self-contained MuJoCo scene XML for any of the 6 SUGAR tasks.
 
@@ -973,7 +973,11 @@ def build_mujoco_scene_xml(
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    g1_mesh_dir = _discover_g1_mesh_dir(desc_path, prefer_lod=True) if fast_render else _discover_g1_mesh_dir(desc_path)
+    g1_mesh_dir = (
+        (_discover_g1_mesh_dir(desc_path, prefer_lod=True) if fast_render else _discover_g1_mesh_dir(desc_path))
+        if use_stl_robot
+        else None
+    )
     obj_mesh_path, obj_center, obj_half_ext, obj_tag, spec_overrides = _discover_object_mesh(
         spec, desc_path, cache_dir / "meshes", motion_folder=motion_path
     )

@@ -14,10 +14,10 @@ cd sugar-fusion
 git pull origin v2-speed-opt
 ```
 
-> **重要说明（Round 2 更新）**：
-> - 本仓库已直接附带 **3 个 Jetson TensorRT 8.5.2 安全 Opset-16 ONNX 模型**（位于 `sim2real/models/v35b_onnx/`，总计 ~57.5 MB）及 **默认箱体资产**（`sim2real/assets/CarryBoxUnified/box_spec.json`，`0.34×0.30×0.28 m, 0.75 kg`），**从干净仓库克隆即可零 PyTorch、零手动生成资产直接跑全套 ONNX 机载推理与双进程 SDK/DDS Sim2Sim**。
+> **重要说明（Round 2 / Round 3 更新）**：
+> - 本仓库已直接附带 **3 个 Jetson TensorRT 8.5.2 安全 Opset-16 ONNX 模型**（位于 `sim2real/models/v35b_onnx/`，总计 ~57.5 MB）及 **默认箱体资产**（`sim2real/assets/CarryBoxUnified/box_spec.json`，`0.34×0.30×0.28 m, 0.75 kg`），**从干净仓库克隆即可零 PyTorch、零手动生成资产直接跑通全套 9/9 离线测试 (`TC-01~TC-12`)、ONNX 机载推理与双进程 SDK/DDS Sim2Sim**（Round 3 起 [scene_builder.py](../scripts/sim2sim/scene_builder.py) 与 [virtual_g1_sim_bridge.py](../scripts/sim2real/virtual_g1_sim_bridge.py) 亦已切换到纯 NumPy 运动学 [kinematics_np.py](../scripts/sim2real/kinematics_np.py)，完全不依赖 `torch` 或 `sugar_rl`）。
 > - `scripts/sim2real/` 已与 `scripts/sim2sim/`、`torch`、`mujoco` 彻底解耦（独立 `scripts/sim2real/obstacle_planner.py` + `scripts/sim2sim/__init__.py` 按需懒加载），独立部署包 `fusion-g1-runner-v35b.tar.gz` 解压到源树外即可零 PyTorch 直接运行。
-> - 若测试机已有 G1 STL 网格文件（`descriptions/robots/g1/...`），放到仓库根目录 `descriptions/` 下会自动加载精细 STL；若没有，[scene_builder.py](../scripts/sim2sim/scene_builder.py) 会自动退化为精确 CAD 惯量 + 6 mm 柔顺橡胶手几何体，不影响动力学验证。
+> - 若测试机已有 G1 STL 网格文件（`descriptions/robots/g1/...`），放到仓库根目录 `descriptions/` 下会自动加载精细 STL；若没有，[scene_builder.py](../scripts/sim2sim/scene_builder.py) 会自动退化为精确 CAD 惯量 + 与实机 STL 内表面对齐的 6 mm 柔顺橡胶手几何体，不影响动力学验证。
 
 激活你的目标 Python 环境（PC2 上为 Python `3.8.10` 的 `~/fusion-venv`，开发机可为 Python `3.8 ~ 3.11`），先检查依赖：
 
@@ -42,7 +42,7 @@ OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -u tests/test_sim2real_deployment.py
 - `TC-09`：算力门槛 + 构建 `fusion-g1-runner-v35b.tar.gz` + **源树外独立解压 + 空 `PYTHONPATH` + 屏蔽 `torch/mujoco/sugar_rl` 子进程实测 `orin_check.py --mode preflight` 与 `deploy_g1_onboard.py --help`**。
 - `TC-10`：Gemini 335 SHM 二进制读写 + `(+1.30°, +5.52°)` 支架倾角在线地面标定恢复（残差 `< 0.01°`）。
 - `TC-11`：真实双进程（`virtual_g1_sim_bridge.py` ↔ `deploy_g1_onboard.py`）跨进程 UDP + LIO + SHM 端到端闭环（强制断言 `tx_watchdog_trips == 0`、`lowstate_age_max < 80 ms`、`min_pelvis_z_active > 0.38 m`）。
-- `TC-12`：Round 1 远程问题回归门禁（`unitree_sdk2py 1.0.1` `SetReader -> None`、回环 `lo` 单播 XML、全零 `rot6d` NaN 保护、放箱后禁重锚、`gemini335_calib.yaml` 真实 `num_inliers` 与双提示保留）。
+- `TC-12`：Round 1 / Round 2 远程问题回归门禁（`unitree_sdk2py 1.0.1` `_Channel__reader._Reader__reader` 非阻塞 `.take()` 且严禁调用 `Channel.Read(0)`、回环 `lo` 单播 XML、全零 `rot6d` NaN 保护、放箱后禁重锚、`gemini335_calib.yaml` 同步/异步标定真实 `num_inliers` 与双提示保留、卡顿/看门狗后永久锁存阻尼防恢复漏出 `kp>0`）。
 
 ### 1.2 运行机载算力与 ONNX 算子体检 (`orin_check.py`)
 
@@ -83,9 +83,10 @@ trtexec --onnx=sim2real/models/v35b_onnx/generator_denoiser.onnx \
     └── CycloneDDS rt/lowcmd   (100Hz) ◄──────── SafetyGuard -> 100Hz TX + 120ms 看门狗
 ```
 
-> **提示（Round 2 原生修复）**：
-> - 若主机装有 `unitree_sdk2py` + `cyclonedds`（推荐）：两侧直接使用 **`--transport dds` / `--lowlevel_transport dds` + `--dds_domain_id 1 --dds_interface lo`**。代码已内置处理 **`unitree_sdk2py 1.0.1` `Channel.SetReader() -> None`** 与 **`lo` 网卡自动注入 CycloneDDS 单播 XML**（`<AllowMulticast>false</AllowMulticast>` + `Peer 127.0.0.1`），**无需任何外部测试适配脚本**！
-> - 仿真侧相机渲染已隔离为独立 `multiprocessing` 子进程（零 Python GIL 阻塞 500 Hz `LowState`，并自动隐藏 `group=2` 绿色虚拟目标框）；主控侧视觉检测已改为后台异步线程（不阻塞 50 Hz 控制与 100 Hz TX 看门狗），且 10 Hz LIO 已与 50 Hz IMU 姿态融合输出平滑 50 Hz `T_W_torso`。
+> **提示（Round 2 / Round 3 原生修复）**：
+> - 若主机装有 `unitree_sdk2py` + `cyclonedds`（推荐）：两侧直接使用 **`--transport dds` / `--lowlevel_transport dds` + `--dds_domain_id 1 --dds_interface lo`**。代码已内置解析 **`unitree_sdk2py 1.0.1` `channel._Channel__reader._Reader__reader`**（并附公有 `cyclonedds.sub.DataReader` 兜底，彻底移除在 `cyclonedds 0.10.2` 会无限阻塞的 `Channel.Read(0)`）、虚拟桥先发 `LowState` 再轮询 `LowCmd`，以及 **`lo` 网卡自动注入 CycloneDDS 单播 XML**（`<AllowMulticast>false</AllowMulticast>` + `Peer 127.0.0.1`），**无需任何外部测试适配脚本**！
+> - 仿真侧相机渲染已隔离为独立 `multiprocessing` 子进程（单线程 `llvmpipe`/`LP_NUM_THREADS=1` + 20 Hz 节流，自动隐藏 `group=2` 绿色虚拟目标框，不抢占 4 核 CPU）；主控侧视觉检测与 `c` 键 RANSAC 地面标定均已完全异步化（不阻塞 50 Hz 控制与 100 Hz TX 看门狗），且 10 Hz LIO 与 50 Hz IMU 姿态融合输出平滑 50 Hz `T_W_torso`。
+> - 主控 120 ms 看门狗与主循环 `>120 ms` 进程卡顿（`SIGSTOP/SIGCONT`）均会永久锁存 `kp=0, kd=8.0` 软阻尼，恢复后绝不漏发非零 `kp`。
 > - 若未装 CycloneDDS 仅想测跨进程链路：把 `dds` 替换为 `udp` 即可。
 
 ### 2.1 用例 S1 — 空场直行搬运（Stage A 基线，`straight`）

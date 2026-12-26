@@ -145,7 +145,15 @@ class _LowLevelSimTransport:
             self._dds_pub = ChannelPublisher("rt/lowstate", LowState_)
             self._dds_pub.Init()
             ch = factory.CreateChannel("rt/lowcmd", LowCmd_)
-            self._dds_channel, self._dds_reader = resolve_sdk_channel_reader(ch, Qos(Policy.History.KeepLast(1)))
+            self._dds_channel, self._dds_reader = resolve_sdk_channel_reader(
+                ch,
+                Qos(Policy.History.KeepLast(1)),
+                domain_id=int(dds_domain_id),
+                topic_name="rt/lowcmd",
+                msg_type=LowCmd_,
+            )
+            if self._dds_reader is None:
+                raise RuntimeError("Failed to resolve non-blocking KeepLast(1) CycloneDDS DataReader for rt/lowcmd!")
             self._dds_state_default = unitree_hg_msg_dds__LowState_
             self._dds_crc = CRC()
         else:
@@ -282,6 +290,11 @@ def _sim_camera_worker_proc(
     last_render_ms: Any,
 ) -> None:
     """Isolated child process for offscreen MuJoCo RGB-D rendering -> ZERO GIL contention with 500 Hz LowState!"""
+    # Prevent software Mesa `llvmpipe` / OpenMP from spawning 8 threads and starving the 50 Hz Tracker on 4-core CPUs!
+    os.environ.setdefault("LP_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     renderer = None
     try:
         cam_model = mujoco.MjModel.from_xml_path(xml_path_str)
@@ -476,6 +489,7 @@ def main() -> None:
     parser.add_argument("--viewer", action="store_true", help="Launch interactive mujoco.viewer window")
     parser.add_argument("--max_sec", type=float, default=0.0, help="Stop after N sim seconds (0=run until Ctrl+C)")
     parser.add_argument("--summary_json", type=str, default=None, help="Optional JSON path to dump ground-truth metrics")
+    parser.add_argument("--no_stl", action="store_true", help="Force built-in CAD primitive robot geometry (ignore STL meshes)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -492,6 +506,7 @@ def main() -> None:
         motion_folder=_resolve_box_motion_folder(),
         clutter_sim=bool(args.clutter),
         fast_render=True,
+        use_stl_robot=(not bool(args.no_stl)),
     )
     mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
     mj_data = mujoco.MjData(mj_model)
@@ -625,6 +640,14 @@ def main() -> None:
 
     print("[VirtualG1] Virtual gantry hoist ACTIVE during startup/PRE_HANGING (auto-releases on closed-loop Tracker).", flush=True)
 
+    # Publish initial `LowState` immediately BEFORE polling `LowCmd` so controller never waits for a circular handshake!
+    transport.publish_lowstate(
+        mj_data.qpos[sdk_qpos_adrs].copy(),
+        mj_data.qvel[sdk_dof_adrs].copy(),
+        mj_data.qpos[pel_q + 3 : pel_q + 7].copy(),
+        mj_data.qvel[pel_v + 3 : pel_v + 6].copy(),
+    )
+
     try:
         while True:
             if viewer is not None and not viewer.is_running():
@@ -632,6 +655,18 @@ def main() -> None:
             sim_t = step_idx * sim_dt
             if args.max_sec > 0.0 and sim_t >= float(args.max_sec):
                 break
+
+            # Publish current 500 Hz LowState BEFORE polling LowCmd (strictly non-blocking, zero mutual wait!)
+            q_meas = mj_data.qpos[sdk_qpos_adrs].copy()
+            qd_meas = mj_data.qvel[sdk_dof_adrs].copy()
+            imu_q = mj_data.qpos[pel_q + 3 : pel_q + 7].copy()
+            imu_g = mj_data.qvel[pel_v + 3 : pel_v + 6].copy()
+            if float(args.imu_gyro_noise) > 0.0:
+                imu_g = imu_g + rng.normal(0.0, float(args.imu_gyro_noise), size=3)
+            transport.publish_lowstate(q_meas, qd_meas, imu_q, imu_g)
+            t_pub = time.perf_counter()
+            max_lowstate_dt_ms = max(max_lowstate_dt_ms, (t_pub - last_ls_pub_t) * 1000.0)
+            last_ls_pub_t = t_pub
 
             rx_cmd = transport.poll_lowcmd()
             now_m = time.monotonic()
@@ -678,18 +713,6 @@ def main() -> None:
                         clutter_contacts += 1
                         break
 
-            # Publish 500 Hz LowState (NEVER blocked by offscreen camera rendering!)
-            q_meas = mj_data.qpos[sdk_qpos_adrs].copy()
-            qd_meas = mj_data.qvel[sdk_dof_adrs].copy()
-            imu_q = mj_data.qpos[pel_q + 3 : pel_q + 7].copy()
-            imu_g = mj_data.qvel[pel_v + 3 : pel_v + 6].copy()
-            if float(args.imu_gyro_noise) > 0.0:
-                imu_g = imu_g + rng.normal(0.0, float(args.imu_gyro_noise), size=3)
-            transport.publish_lowstate(q_meas, qd_meas, imu_q, imu_g)
-            t_pub = time.perf_counter()
-            max_lowstate_dt_ms = max(max_lowstate_dt_ms, (t_pub - last_ls_pub_t) * 1000.0)
-            last_ls_pub_t = t_pub
-
             # Publish 10 Hz Mid-360S / FAST-LIO2 T_W_torso over UDP 28510
             if step_idx % 50 == 1:
                 tp = mj_data.xpos[torso_bid].copy()
@@ -698,11 +721,11 @@ def main() -> None:
                 lio_pkt = struct.pack("<7d", tp[0], tp[1], tp[2], tq[0], tq[1], tq[2], tq[3])
                 lio_sock.sendto(lio_pkt, (str(args.udp_host), int(args.lio_port)))
 
-            # Submit non-blocking pose snapshot (< 0.01 ms) to background Gemini 335 render thread (~30 Hz)
-            if async_cam is not None and (step_idx % 17 == 1):
+            # Submit non-blocking pose snapshot (< 0.01 ms) to isolated Gemini 335 render process (~20 Hz)
+            if async_cam is not None and (step_idx % 25 == 1):
                 async_cam.submit_pose(mj_data.qpos, mj_data.mocap_pos, mj_data.mocap_quat)
 
-            if viewer is not None and (step_idx % 10 == 0):
+            if viewer is not None and (step_idx % 20 == 0):
                 viewer.sync()
 
             if step_idx % 500 == 0:

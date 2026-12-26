@@ -42,6 +42,7 @@ from scripts.sim2real.deploy_g1_onboard import (  # noqa: E402
     REMOTE_BIT_L2,
     SessionConfig,
     ShmGemini335Reader,
+    UnitreeG1LowLevelBridge,
     compose_calibrated_gemini_extrinsic,
     configure_cyclonedds_loopback_if_needed,
     drain_sdk_channel_latest,
@@ -665,7 +666,8 @@ class TestSim2RealDeployment(unittest.TestCase):
         """Regression tests for all remote report findings (5.1.1 SetReader->None, 5.3 calib, 5.4 post-lift reanchor, zero-rot6d)."""
         import os
 
-        # 1. `unitree_sdk2py 1.0.1` `Channel.SetReader` returns `None` while populating `ch._reader` (5.1.1)
+        # 1. `unitree_sdk2py 1.0.1` `Channel.SetReader` returns `None` and stores DataReader at
+        #    `channel._Channel__reader._Reader__reader` (Report 6.3.2); MUST NEVER call blocking `Channel.Read(0)`!
         class _FakeDataReader:
             def __init__(self, msgs: list) -> None:
                 self._msgs = list(msgs)
@@ -675,18 +677,32 @@ class TestSim2RealDeployment(unittest.TestCase):
                 self._msgs = self._msgs[n:]
                 return out
 
-        class _FakeChannel:
+        class _FakeInternalReader:
+            def __init__(self, msgs: list) -> None:
+                self._Reader__reader = _FakeDataReader(msgs)
+
+        class _FakeChannelV101:
             def __init__(self) -> None:
-                self._reader = None
+                self._Channel__reader = None
+                self.read_called = False
 
             def SetReader(self, qos: object, handler: object, queue_len: int) -> None:
-                self._reader = _FakeDataReader(["sample_old", "sample_latest"])
+                self._Channel__reader = _FakeInternalReader(["sample_old", "sample_latest"])
                 return None
 
-        ch, rdr = resolve_sdk_channel_reader(_FakeChannel(), qos=None)
+            def Read(self, timeout: object = None) -> None:
+                self.read_called = True
+                raise AssertionError("Blocking Channel.Read(%r) must NEVER be called!" % (timeout,))
+
+        ch_v101 = _FakeChannelV101()
+        ch, rdr = resolve_sdk_channel_reader(ch_v101, qos=None)
         self.assertIsNotNone(rdr)
         self.assertEqual(drain_sdk_channel_latest(ch, rdr), "sample_latest")
         self.assertIsNone(drain_sdk_channel_latest(ch, rdr))
+        self.assertFalse(ch_v101.read_called)
+        # Even when reader is None, `drain_sdk_channel_latest` MUST return None immediately without calling `Read(0)`!
+        self.assertIsNone(drain_sdk_channel_latest(ch_v101, None))
+        self.assertFalse(ch_v101.read_called)
 
         # 2. Loopback unicast auto-configuration for `dds_interface='lo'`
         prev_uri = os.environ.pop("CYCLONEDDS_URI", None)
@@ -738,7 +754,7 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertAlmostEqual(float(rt.target_pos_w[0]), orig_tgt_x, places=2)
         self.assertNotIn("Re-anchored", fsm.last_alert)
 
-        # 5. Calibration preserves both `Calibrated` and `[READY]` alert & real `num_inliers > 0` (Report 5.3)
+        # 5. Calibration (sync & async worker result) preserves both `Calibrated` and `[READY]` alert & real `num_inliers > 0` (Report 5.3 / 6.3.3)
         with tempfile.TemporaryDirectory() as td:
             cp = Path(td) / "gemini335_calib.yaml"
             fsm2 = OnboardSessionFSM(rt, SafetyGuard(), BoxPoseFusionFSM(), G1NumpyKinematics(), SessionConfig(), calib_path=cp)
@@ -755,6 +771,37 @@ class TestSim2RealDeployment(unittest.TestCase):
             self.assertIn("Calibrated", fsm2.last_alert)
             self.assertIn("[READY]", fsm2.last_alert)
             self.assertIn("num_inliers: 4321", cp.read_text(encoding="utf-8"))
+
+            cp_async = Path(td) / "gemini335_calib_async.yaml"
+            fsm3 = OnboardSessionFSM(rt, SafetyGuard(), BoxPoseFusionFSM(), G1NumpyKinematics(), SessionConfig(), calib_path=cp_async)
+            fsm3.state = "GROUND_VERIFY"
+            # Async `c` calibration completes on background vision worker -> 50 Hz loop receives `async_calib_result` with zero stall!
+            fsm3.step(
+                lowstate=_make_lowstate(q0),
+                T_W_torso=T_eye,
+                lio_age_ms=10.0,
+                vision_det=None,
+                has_new_vision_frame=False,
+                async_calib_result=(True, 0.15, 0.004, (1.48, 5.45, 0.0), 5120),
+            )
+            self.assertEqual(fsm3.state, "SEARCH_AND_STAND")
+            self.assertIn("Calibrated", fsm3.last_alert)
+            self.assertIn("[READY]", fsm3.last_alert)
+            self.assertIn("num_inliers: 5120", cp_async.read_text(encoding="utf-8"))
+
+        # 6. Watchdog / process-stall (`SIGSTOP/SIGCONT`) damping latch blocks ANY post-recovery `kp > 0` (Report 6.3.3)
+        br = UnitreeG1LowLevelBridge(transport="udp", lowcmd_watchdog_timeout_ms=120.0)
+        br.set_command(q0, np.full(29, 99.0), np.full(29, 4.0))
+        self.assertFalse(br.watchdog_latched)
+        br.latch_damping_fault(q0)
+        self.assertTrue(br.watchdog_latched)
+        # Attempt to re-arm non-zero `kp` after stall recovery -> MUST stay locked at `kp=0, kd=8.0`!
+        br.set_command(q0 + 0.3, np.full(29, 99.1), np.full(29, 4.0))
+        self.assertTrue(np.allclose(br._cmd_kp, 0.0))
+        self.assertTrue(np.allclose(br._cmd_kd, 8.0))
+        br.clear_watchdog_latch()
+        self.assertFalse(br.watchdog_latched)
+        br.close()
         rt.close()
 
 

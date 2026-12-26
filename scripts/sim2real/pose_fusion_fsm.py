@@ -352,12 +352,31 @@ class BoxPoseFusionFSM:
         cur_dist = float(np.linalg.norm(self._last_pos_b))
         palm_dist = float(np.linalg.norm(kin.palm_box_pos_b))
         palm_vs_vis = float(np.linalg.norm(kin.palm_box_pos_b - self._last_pos_b))
+        palm_vs_vis_g = kin.R_g_torso @ (kin.palm_box_pos_b - self._last_pos_b)
+        palm_vs_vis_xy = float(math.hypot(float(palm_vs_vis_g[0]), float(palm_vs_vis_g[1])))
+        palm_z_above_floor = float((kin.R_g_torso @ kin.palm_box_pos_b)[2] - kin.z_floor_in_g_torso)
+        span_lo, span_hi = self.fk_palm_span_range_m
+        valid_clamp_span = (span_lo - 0.02) <= kin.palm_span_m <= (span_hi + 0.02)
         valid_clamp_grasp = (
-            (self.fk_palm_span_range_m[0] <= kin.palm_span_m <= self.fk_palm_span_range_m[1])
+            (span_lo <= kin.palm_span_m <= span_hi)
             and (palm_vs_vis < self.fk_palm_consistency_m)
+        )
+        # Critical real-robot & low-FPS fix: when arms occlude the box DURING AN ACTUAL LIFT (`not vision_valid`,
+        # hands directly above the last seen box in XY `palm_vs_vis_xy < 0.22 m`, and hands already lifted above
+        # floor box height `palm_z > rest_z + 0.14m` while clamped at box width), `_last_pos_b` may still sit on
+        # the stale floor pose `~0.40 m` below the palms! Engage `BLIND_FK_LOCK` via bilateral palm clamp geometry
+        # so a genuinely lifted box NEVER stays frozen behind the walking robot, while strictly refusing to
+        # trigger on an empty-handed miss (large XY mismatch) or before hands lift off the floor!
+        occluded_lift_clamp = (
+            (not vision_valid)
+            and valid_clamp_span
+            and (palm_dist < 0.48)
+            and (palm_vs_vis_xy < 0.22)
+            and (palm_z_above_floor > self.box_rest_z_m + 0.14)
         )
         near_chest = (
             ((cur_dist < self.fk_entry_dist_m) and (palm_vs_vis < 0.18))
+            or occluded_lift_clamp
             or ((not vision_valid) and (valid_clamp_grasp or ((palm_dist < self.fk_entry_dist_m) and (palm_vs_vis < 0.18))))
         )
 
@@ -404,7 +423,11 @@ class BoxPoseFusionFSM:
                 self.state = "VISION_TRACK"
                 self._vision_dropout_steps = 0
         elif self.state == "RELEASE_HOLD":
-            if (contact_intent > self.fk_entry_contact_thresh) and ((palm_dist < self.fk_entry_dist_m) or valid_clamp_grasp):
+            # Require actual 3D proximity to the grounded box (`palm_vs_vis < 0.18 m`) so standing up empty-handed
+            # with arms passing near the chest NEVER falsely re-enters `BLIND_FK_LOCK` and blocks `SAFE_STAND`!
+            if (contact_intent > self.fk_entry_contact_thresh) and (
+                ((palm_dist < self.fk_entry_dist_m) and (palm_vs_vis < 0.18)) or valid_clamp_grasp
+            ):
                 self.state = "BLIND_FK_LOCK"
                 _, best_c4 = canonicalize_c4_quat_with_mul(kin.palm_box_quat_b, self._last_quat_b)
                 self._fk_quat_c4_mul = best_c4

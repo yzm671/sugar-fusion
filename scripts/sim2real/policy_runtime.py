@@ -833,12 +833,13 @@ class PolicyRuntime:
 
         face_align = max(float(nk.dot(u_b2r)) for nk in normals_w)
         req_chord = 0.38 if d_box <= 1.25 else 0.54
+        req_box_chord = 0.36 if d_box > 0.65 else 0.28
         if (
             face_align >= 0.78
             and min_point_gap_2d(p_nat_w, obs_w) >= 0.23
             and min_point_gap_2d(psq_nat_w, obs_w) >= 0.23
             and min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= req_chord
-            and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= 0.28
+            and min_chord_gap_2d(p_rob_w, p_box_w, obs_w) >= req_box_chord
         ):
             if heading_ready:
                 self._empty_native_latch = True

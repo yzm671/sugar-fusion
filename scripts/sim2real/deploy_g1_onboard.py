@@ -234,6 +234,8 @@ class GeminiLiveVisionAdapter:
         ground_max_tilt_deg: float = 1.0,
         ground_max_height_err_m: float = 0.015,
         reader: Any = None,
+        extract_obstacles: bool = True,
+        min_worker_interval_s: float = 0.032,
     ) -> None:
         self.calib_rpy_deg: Tuple[float, float, float] = (
             float(calib_rpy_deg[0]),
@@ -243,10 +245,12 @@ class GeminiLiveVisionAdapter:
         self.ground_max_tilt_deg = float(ground_max_tilt_deg)
         self.ground_max_height_err_m = float(ground_max_height_err_m)
         self.reader = reader
+        self.min_worker_interval_s = max(0.0, float(min_worker_interval_s))
         self.estimator = DepthBoxEstimator(
             box_dims_xyz=box_dims_xyz,
             T_torso_from_opt=compose_calibrated_gemini_extrinsic(self.calib_rpy_deg),
             color_prior=(CARDBOARD_COLOR_PRIOR if use_rgb_prior else None),
+            extract_obstacles=bool(extract_obstacles),
         )
         self._last_frame_index: int = -1
         self._last_frame: Optional[Gemini335D2CFrame] = None
@@ -267,11 +271,13 @@ class GeminiLiveVisionAdapter:
         self._req_reacquire_blocked: bool = False
         self._req_hint_pos_b: Optional[np.ndarray] = None
         self._req_hint_quat_b: Optional[np.ndarray] = None
+        self._req_calibrate: bool = False
         self._res_seq: int = 0
         self._consumed_res_seq: int = 0
         self._res_det: Optional[BoxDetectionResult] = None
         self._res_T_W_torso: Optional[np.ndarray] = None
         self._res_ground: Optional[Tuple[bool, float, float]] = None
+        self._res_calib: Optional[Tuple[bool, float, float, Tuple[float, float, float], int]] = None
         self._res_consumed_reacquire: bool = False
         self._res_vision_ms: float = 0.0
         self._calib_lock = threading.Lock()
@@ -436,7 +442,21 @@ class GeminiLiveVisionAdapter:
             self._res_ground = None
             return det, (det is not None), gchk, creaq, vms, t_cap
 
+    def request_async_calibration(self) -> None:
+        """Schedule press-`c` RANSAC calibration on background vision worker (0 ms impact on 50 Hz control loop!)."""
+        with self._async_lock:
+            self._req_calibrate = True
+        self._async_evt.set()
+
+    def pop_async_calib_result(self) -> Optional[Tuple[bool, float, float, Tuple[float, float, float], int]]:
+        """Non-blocking retrieval of completed background `c`-key calibration result (or `None`)."""
+        with self._async_lock:
+            res = self._res_calib
+            self._res_calib = None
+            return res
+
     def _async_worker_loop(self) -> None:
+        last_work_t = 0.0
         while self._async_running:
             self._async_evt.wait(timeout=0.02)
             self._async_evt.clear()
@@ -448,8 +468,29 @@ class GeminiLiveVisionAdapter:
                 reaq_blk = self._req_reacquire_blocked
                 h_pos = self._req_hint_pos_b
                 h_quat = self._req_hint_quat_b
-            if kin is None or mode == "idle":
+                do_calib = self._req_calibrate
+                self._req_calibrate = False
+            if kin is None or (mode == "idle" and not do_calib):
                 continue
+            if do_calib:
+                tv0 = time.perf_counter()
+                try:
+                    cal_tuple = self.calibrate_ground(kin)
+                    cal_res = (cal_tuple[0], cal_tuple[1], cal_tuple[2], cal_tuple[3], int(self.last_calib_num_inliers))
+                except Exception:
+                    cal_res = (False, 999.0, 9.99, self.calib_rpy_deg, 0)
+                vms = (time.perf_counter() - tv0) * 1000.0
+                with self._async_lock:
+                    self._res_calib = cal_res
+                    self._res_vision_ms = vms
+                last_work_t = time.perf_counter()
+                continue
+            # Rate-limit & yield GIL cleanly so 50 Hz Tracker never starves on 4-core laptop/edge CPUs!
+            if self.min_worker_interval_s > 0.0 and last_work_t > 0.0:
+                since = time.perf_counter() - last_work_t
+                if since < self.min_worker_interval_s:
+                    time.sleep(min(0.015, self.min_worker_interval_s - since))
+                    continue
             frame, is_new = self._pull_latest_frame()
             if frame is None or not is_new:
                 continue
@@ -474,6 +515,7 @@ class GeminiLiveVisionAdapter:
             except Exception:
                 continue
             vms = (time.perf_counter() - tv0) * 1000.0
+            last_work_t = time.perf_counter()
             with self._async_lock:
                 self._res_det = det_out
                 self._res_T_W_torso = t_cap
@@ -481,6 +523,8 @@ class GeminiLiveVisionAdapter:
                 self._res_consumed_reacquire = creaq_out
                 self._res_vision_ms = vms
                 self._res_seq += 1
+            # Explicit brief GIL release after heavy SciPy/NumPy frame so 50 Hz Tracker always gets immediate priority
+            time.sleep(0.005)
 
     def close(self) -> None:
         self._async_running = False
@@ -548,19 +592,66 @@ def configure_cyclonedds_loopback_if_needed(dds_interface: str) -> bool:
     return False
 
 
-def resolve_sdk_channel_reader(channel: Any, qos: Any) -> Tuple[Any, Any]:
-    """Attach callback-free `KeepLast(1)` reader compatible with `unitree_sdk2py 1.0.1` where `SetReader` returns `None`."""
+def resolve_sdk_channel_reader(
+    channel: Any,
+    qos: Any,
+    *,
+    domain_id: Optional[int] = None,
+    topic_name: Optional[str] = None,
+    msg_type: Any = None,
+) -> Tuple[Any, Any]:
+    """Attach a strictly non-blocking callback-free `KeepLast(1)` `DataReader` (`.take(...)`).
+
+    Handles all known `unitree_sdk2py` layouts without ever falling back to blocking `Channel.Read(0)`
+    (which `cyclonedds 0.10.2` turns into `duration(weeks=99999)` -> infinite deadlock!):
+      1. Direct `SetReader(...)` return value (if it exposes `.take`).
+      2. `channel._reader` (older/custom SDK wrappers).
+      3. `channel._Channel__reader._Reader__reader` (exact `unitree_sdk2py 1.0.1` name-mangled path).
+      4. Generic 2-hop attribute scan over `channel.__dict__` for any reader exposing `.take`.
+      5. Public `cyclonedds.sub.DataReader(DomainParticipant, Topic, qos)` fallback if SDK internals change.
+    """
     ret = channel.SetReader(qos, None, 0)
     if ret is not None and hasattr(ret, "take"):
         return channel, ret
-    internal = getattr(channel, "_reader", None)
-    if internal is not None and hasattr(internal, "take"):
-        return channel, internal
+
+    # Explicit known paths including `unitree_sdk2py 1.0.1` (`_Channel__reader._Reader__reader`)
+    cands: List[Any] = [getattr(channel, "_reader", None)]
+    ch_priv = getattr(channel, "_Channel__reader", None)
+    if ch_priv is not None:
+        cands.append(ch_priv)
+        cands.append(getattr(ch_priv, "_Reader__reader", None))
+        cands.append(getattr(ch_priv, "_reader", None))
+    for v in getattr(channel, "__dict__", {}).values():
+        if v is not None:
+            cands.append(v)
+            for v2 in getattr(v, "__dict__", {}).values():
+                if v2 is not None:
+                    cands.append(v2)
+    for cand in cands:
+        if cand is not None and hasattr(cand, "take"):
+            return channel, cand
+
+    # Public CycloneDDS fallback (zero private SDK attribute dependency!)
+    if domain_id is not None and topic_name is not None and msg_type is not None:
+        from cyclonedds.domain import DomainParticipant
+        from cyclonedds.sub import DataReader
+        from cyclonedds.topic import Topic
+
+        dp = DomainParticipant(int(domain_id))
+        tp = Topic(dp, str(topic_name), msg_type)
+        rdr = DataReader(dp, tp, qos)
+        setattr(rdr, "_sugar_keepalive", (dp, tp))
+        return channel, rdr
+
     return channel, None
 
 
 def drain_sdk_channel_latest(channel: Any, reader: Any) -> Any:
-    """Non-blocking drain returning the newest valid DDS message sample (or `None`)."""
+    """Strictly non-blocking drain returning the newest valid DDS message sample (or `None`).
+
+    NEVER calls `channel.Read(0)` because `cyclonedds 0.10.2` treats `timeout=0` as `duration(weeks=99999)`!
+    """
+    _ = channel
     if reader is not None and hasattr(reader, "take"):
         try:
             samples = reader.take(8)
@@ -571,13 +662,6 @@ def drain_sdk_channel_latest(channel: Any, reader: Any) -> Any:
                 if item is not None and type(item).__name__ != "InvalidSample":
                     return item
         return None
-    if channel is not None and hasattr(channel, "Read"):
-        try:
-            item = channel.Read(0)
-            if item is not None and type(item).__name__ != "InvalidSample":
-                return item
-        except Exception:
-            return None
     return None
 
 
@@ -622,12 +706,14 @@ class UnitreeG1LowLevelBridge:
         self.udp_lowcmd_port = int(udp_lowcmd_port)
 
         self._lock = threading.Lock()
+        self._tx_io_lock = threading.Lock()
         self._cmd_q = np.zeros(29, dtype=np.float64)
         self._cmd_kp = np.zeros(29, dtype=np.float64)
         self._cmd_kd = self.damping_kd_sdk.copy()
         self._cmd_update_t: float = 0.0
         self._tx_running: bool = False
         self._tx_thread: Optional[threading.Thread] = None
+        self._watchdog_latched: bool = False
         self.write_failures: int = 0
         self.watchdog_trips: int = 0
         self._udp_tx_seq: int = 0
@@ -673,7 +759,11 @@ class UnitreeG1LowLevelBridge:
         factory = ChannelFactory()
         ch = factory.CreateChannel("rt/lowstate", LowState_)
         qos = Qos(Policy.History.KeepLast(1))
-        self._lowstate_channel, self._lowstate_reader = resolve_sdk_channel_reader(ch, qos)
+        self._lowstate_channel, self._lowstate_reader = resolve_sdk_channel_reader(
+            ch, qos, domain_id=self.dds_domain_id, topic_name="rt/lowstate", msg_type=LowState_
+        )
+        if self._lowstate_reader is None:
+            raise RuntimeError("Failed to resolve non-blocking KeepLast(1) CycloneDDS DataReader for rt/lowstate!")
         self._lowcmd_pub = ChannelPublisher("rt/lowcmd", LowCmd_)
         self._lowcmd_pub.Init()
         self._lowcmd_default_fn = unitree_hg_msg_dds__LowCmd_
@@ -747,8 +837,25 @@ class UnitreeG1LowLevelBridge:
             remote_keys=self._last_snapshot.remote_keys,
         )
 
+    @property
+    def watchdog_latched(self) -> bool:
+        with self._lock:
+            return bool(self._watchdog_latched)
+
+    def clear_watchdog_latch(self) -> None:
+        with self._lock:
+            self._watchdog_latched = False
+            self._cmd_update_t = time.perf_counter()
+
     def set_command(self, q_sdk: np.ndarray, kp_sdk: np.ndarray, kd_sdk: np.ndarray) -> None:
         with self._lock:
+            if self._watchdog_latched:
+                # Once watchdog / process-stall damping has latched, refuse non-zero `kp` until explicitly cleared!
+                self._cmd_q = self._last_snapshot.q_sdk.copy()
+                self._cmd_kp = np.zeros(29, dtype=np.float64)
+                self._cmd_kd = self.damping_kd_sdk.copy()
+                self._cmd_update_t = time.perf_counter()
+                return
             self._cmd_q = np.asarray(q_sdk, dtype=np.float64).copy()
             self._cmd_kp = np.asarray(kp_sdk, dtype=np.float64).copy()
             self._cmd_kd = np.asarray(kd_sdk, dtype=np.float64).copy()
@@ -756,44 +863,63 @@ class UnitreeG1LowLevelBridge:
 
     def set_pure_damping(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
         q = self._last_snapshot.q_sdk if q_meas_sdk is None else np.asarray(q_meas_sdk, dtype=np.float64)
-        self.set_command(q, np.zeros(29, dtype=np.float64), self.damping_kd_sdk)
+        with self._lock:
+            self._cmd_q = q.copy()
+            self._cmd_kp = np.zeros(29, dtype=np.float64)
+            self._cmd_kd = self.damping_kd_sdk.copy()
+            self._cmd_update_t = time.perf_counter()
+
+    def latch_damping_fault(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
+        """Immediately latch pure `kp=0, kd=8.0` damping and flush 1 packet now (blocks post-SIGCONT `kp>0`!)."""
+        q = self._last_snapshot.q_sdk if q_meas_sdk is None else np.asarray(q_meas_sdk, dtype=np.float64)
+        with self._lock:
+            self._watchdog_latched = True
+            self._cmd_q = q.copy()
+            self._cmd_kp = np.zeros(29, dtype=np.float64)
+            self._cmd_kd = self.damping_kd_sdk.copy()
+            self._cmd_update_t = time.perf_counter()
+            q_out = self._cmd_q.copy()
+            kp_out = self._cmd_kp.copy()
+            kd_out = self._cmd_kd.copy()
+        self._publish_once(q_out, kp_out, kd_out)
 
     def _publish_once(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> None:
-        if self.transport == "udp":
-            if self._udp_tx_sock is None:
+        with self._tx_io_lock:
+            if self.transport == "udp":
+                if self._udp_tx_sock is None:
+                    return
+                try:
+                    self._udp_tx_seq += 1
+                    pkt = struct.pack(
+                        UDP_LOWCMD_FMT,
+                        b"GCMD",
+                        self._udp_tx_seq,
+                        *(float(v) for v in q),
+                        *(float(v) for v in kp),
+                        *(float(v) for v in kd),
+                    )
+                    self._udp_tx_sock.sendto(pkt, (self.udp_host, self.udp_lowcmd_port))
+                except Exception:
+                    self.write_failures += 1
+                return
+
+            if self._lowcmd_pub is None:
                 return
             try:
-                self._udp_tx_seq += 1
-                pkt = struct.pack(
-                    UDP_LOWCMD_FMT,
-                    b"GCMD",
-                    self._udp_tx_seq,
-                    *(float(v) for v in q),
-                    *(float(v) for v in kp),
-                    *(float(v) for v in kd),
-                )
-                self._udp_tx_sock.sendto(pkt, (self.udp_host, self.udp_lowcmd_port))
+                cmd = self._lowcmd_default_fn()
+                cmd.mode_pr = self.expected_mode_pr
+                cmd.mode_machine = self.expected_mode_machine
+                for i in range(29):
+                    cmd.motor_cmd[i].mode = 1
+                    cmd.motor_cmd[i].q = float(q[i])
+                    cmd.motor_cmd[i].dq = 0.0
+                    cmd.motor_cmd[i].tau = 0.0
+                    cmd.motor_cmd[i].kp = float(kp[i])
+                    cmd.motor_cmd[i].kd = float(kd[i])
+                cmd.crc = self._crc.Crc(cmd)
+                self._lowcmd_pub.Write(cmd)
             except Exception:
                 self.write_failures += 1
-            return
-
-        if self._lowcmd_pub is None:
-            return
-        try:
-            cmd = self._lowcmd_default_fn()
-            cmd.mode_pr = self.expected_mode_pr
-            cmd.mode_machine = self.expected_mode_machine
-            for i in range(29):
-                cmd.motor_cmd[i].mode = 1
-                cmd.motor_cmd[i].q = float(q[i])
-                cmd.motor_cmd[i].dq = 0.0
-                cmd.motor_cmd[i].tau = 0.0
-                cmd.motor_cmd[i].kp = float(kp[i])
-                cmd.motor_cmd[i].kd = float(kd[i])
-            cmd.crc = self._crc.Crc(cmd)
-            self._lowcmd_pub.Write(cmd)
-        except Exception:
-            self.write_failures += 1
 
     def close(self) -> None:
         self.stop_tx()
@@ -821,12 +947,14 @@ class UnitreeG1LowLevelBridge:
             now = time.perf_counter()
             with self._lock:
                 age = now - self._cmd_update_t
-                if age > self.watchdog_timeout_s:
-                    # Watchdog fallback: pure `kd=8.0` damping (`INV-03/04`)
-                    q_out = self._cmd_q.copy()
+                if self._watchdog_latched or age > self.watchdog_timeout_s:
+                    # Watchdog fallback + permanent latch until explicit re-arm (`INV-03/04`, prevents post-SIGCONT kp>0!)
+                    if age > self.watchdog_timeout_s:
+                        self.watchdog_trips += 1
+                    self._watchdog_latched = True
+                    q_out = self._last_snapshot.q_sdk.copy()
                     kp_out = np.zeros(29, dtype=np.float64)
                     kd_out = self.damping_kd_sdk.copy()
-                    self.watchdog_trips += 1
                 else:
                     q_out = self._cmd_q.copy()
                     kp_out = self._cmd_kp.copy()
@@ -1175,7 +1303,9 @@ class OnboardSessionFSM:
         key_pressed: str = "",
         ground_check_result: Optional[Tuple[bool, float, float]] = None,
         on_calibrate_ground: Optional[Callable[[], Tuple[Any, ...]]] = None,
+        async_calib_result: Optional[Tuple[Any, ...]] = None,
         T_W_torso_vision: Optional[np.ndarray] = None,
+        kin: Optional[OnboardKinematicsState] = None,
     ) -> SafetyFilterResult:
         """Advance single-process `5_session` FSM by one 50 Hz step (NEVER auto-damps on timeout or latch!)."""
         t0 = time.perf_counter()
@@ -1195,8 +1325,9 @@ class OnboardSessionFSM:
             self._record(lowstate, res, np.zeros(3), 0.0, 0.0, t0)
             return res
 
-        # 1. Pure-NumPy 29-DoF kinematics + gravity vector
-        kin = self.kin_solver.compute_state(lowstate.q_sdk, pelvis_quat_wxyz=lowstate.imu_quat_wxyz)
+        # 1. Pure-NumPy 29-DoF kinematics + gravity vector (reuse precomputed `kin` when provided to avoid 2x FK!)
+        if kin is None:
+            kin = self.kin_solver.compute_state(lowstate.q_sdk, pelvis_quat_wxyz=lowstate.imu_quat_wxyz)
         R_wb = quat_to_rotmat_np(lowstate.imu_quat_wxyz)
         proj_g = (R_wb.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)).astype(np.float32)
 
@@ -1233,8 +1364,12 @@ class OnboardSessionFSM:
         # 3. `GROUND_VERIFY`: closed-loop 50Hz stand + ground extrinsic & LIO check (press `c` to calibrate)
         if self.state == "GROUND_VERIFY":
             calib_msg = ""
-            if key == "c" and on_calibrate_ground is not None:
+            cal_ret: Optional[Tuple[Any, ...]] = None
+            if async_calib_result is not None:
+                cal_ret = async_calib_result
+            elif key == "c" and on_calibrate_ground is not None:
                 cal_ret = on_calibrate_ground()
+            if cal_ret is not None:
                 ok_c, tilt_c, h_err_c, new_rpy = cal_ret[0], cal_ret[1], cal_ret[2], cal_ret[3]
                 n_inl_c = int(cal_ret[4]) if len(cal_ret) >= 5 else 0
                 self._ground_last_err = (tilt_c, h_err_c)
@@ -1392,6 +1527,7 @@ class OnboardSessionFSM:
                         new_xy_w = (T_vis[:3, :3] @ vision_det.obj_pos_b + T_vis[:3, 3])[:2]
                         if (
                             (not in_near_pickup_zone)
+                            and (vision_det.mode == "top_rect")
                             and self._start_box_xy_w is not None
                             and float(np.linalg.norm(new_xy_w - self._start_box_xy_w)) > float(self.cfg.reanchor_move_thresh_m)
                         ):
@@ -1716,6 +1852,7 @@ def main() -> None:
         ground_max_tilt_deg=sess_cfg.ground_max_tilt_deg,
         ground_max_height_err_m=sess_cfg.ground_max_height_err_m,
         reader=cam_reader,
+        extract_obstacles=rt_cfg.enable_avoidance,
     )
     print(
         "[5_session] Ready (transport=%s domain=%d nic=%s, avoidance=%s, cam=%s, ddim=%d, move_xy=%s). Connecting..."
@@ -1742,8 +1879,10 @@ def main() -> None:
     print("[5_session] LowState synced! In PRE_HANGING (2.5s ramp). Press <Enter> when feet touch ground, `o` to damp.", flush=True)
 
     dt = 1.0 / float(cfg_raw["runtime"]["control_hz"])
+    wd_limit_ms = float(s_raw["lowcmd_watchdog_timeout_ms"])
     next_t = time.monotonic()
     loop_t0 = next_t
+    prev_iter_t: Optional[float] = None
     auto_entered = False
     last_printed_alert = ""
     try:
@@ -1754,6 +1893,26 @@ def main() -> None:
                 fsm.fault_reason = "sim_max_sec_reached"
                 break
             ls = bridge.read_lowstate()
+
+            # Detect post-freeze (`SIGSTOP/SIGCONT`) or TX watchdog latch BEFORE computing/sending any `kp > 0` command!
+            iter_gap_ms = 0.0 if prev_iter_t is None else ((iter_t0 - prev_iter_t) * 1000.0)
+            prev_iter_t = iter_t0
+            if bridge.watchdog_latched or iter_gap_ms > wd_limit_ms:
+                wd_reason = (
+                    "lowcmd_watchdog_latched"
+                    if bridge.watchdog_latched
+                    else ("control_loop_stall(%.1fms>%.1fms)" % (iter_gap_ms, wd_limit_ms))
+                )
+                bridge.latch_damping_fault(ls.q_sdk)
+                fsm.state = "DAMPING_FAULT"
+                fsm.fault_reason = wd_reason
+                fsm.runtime.planner.cancel()
+                d_res = fsm.safety.build_damping_result(ls.q_sdk, wd_reason)
+                fsm._record(ls, d_res, np.zeros(3), 0.0, 0.0, iter_t0)
+                if fsm.log_rows["loop_total_ms"]:
+                    fsm.log_rows["loop_total_ms"][-1] = float(iter_gap_ms)
+                break
+
             T_W_torso, lio_age_ms = lio_rx.drain(imu_quat_wxyz=ls.imu_quat_wxyz)
             key = _poll_stdin_key_nonblocking()
             if (
@@ -1765,11 +1924,12 @@ def main() -> None:
                 key = "enter"
                 auto_entered = True
 
-            # Non-blocking background vision pipeline (`< 0.05 ms` in 50 Hz loop; never trips 120 ms TX watchdog!)
+            # Non-blocking background vision & async `c`-key calibration (`< 0.05 ms` in 50 Hz loop; ZERO TX watchdog trips!)
+            kin_now: Optional[OnboardKinematicsState] = None
             vision_det: Optional[BoxDetectionResult] = None
             has_new_vision = False
             ground_chk: Optional[Tuple[bool, float, float]] = None
-            cal_cb: Optional[Callable[[], Tuple[Any, ...]]] = None
+            async_cal_res: Optional[Tuple[Any, ...]] = None
             vis_ms = 0.0
             t_vis_cap: Optional[np.ndarray] = None
             if fsm.state != "PRE_HANGING":
@@ -1785,11 +1945,12 @@ def main() -> None:
                     hint_pos_b=(fsm.fusion._last_pos_b if use_fusion_hint else None),
                     hint_quat_b=(fsm.fusion._last_quat_b if use_fusion_hint else None),
                 )
+                if fsm.state == "GROUND_VERIFY" and str(key).strip().lower() == "c":
+                    vision.request_async_calibration()
+                async_cal_res = vision.pop_async_calib_result()
                 vision_det, has_new_vision, ground_chk, creaq, vis_ms, t_vis_cap = vision.pop_async_result()
                 if creaq:
                     fsm.reacquire_requested = False
-                if fsm.state == "GROUND_VERIFY":
-                    cal_cb = lambda _k=kin_now: vision.calibrate_ground(_k) + (vision.last_calib_num_inliers,)
 
             fsm._pending_vision_ms = vis_ms
             s_res = fsm.step(
@@ -1800,13 +1961,17 @@ def main() -> None:
                 has_new_vision_frame=has_new_vision,
                 key_pressed=key,
                 ground_check_result=ground_chk,
-                on_calibrate_ground=cal_cb,
+                async_calib_result=async_cal_res,
                 T_W_torso_vision=t_vis_cap,
+                kin=kin_now,
             )
             if fsm.last_alert and fsm.last_alert != last_printed_alert:
                 print("[5_session][%s] %s" % (fsm.state, fsm.last_alert), flush=True)
                 last_printed_alert = fsm.last_alert
-            bridge.set_command(s_res.q_target_sdk, s_res.kp_sdk, s_res.kd_sdk)
+            if fsm.state in ("DAMPING_HOLD", "DAMPING_FAULT"):
+                bridge.latch_damping_fault(ls.q_sdk)
+            else:
+                bridge.set_command(s_res.q_target_sdk, s_res.kp_sdk, s_res.kd_sdk)
             iter_ms = (time.perf_counter() - iter_t0) * 1000.0
             if fsm.log_rows["loop_total_ms"]:
                 fsm.log_rows["loop_total_ms"][-1] = float(iter_ms)
