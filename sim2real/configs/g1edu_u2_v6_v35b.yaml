@@ -32,11 +32,11 @@ runtime:
   enable_avoidance: false
   no_auto_damping: true               # `INV-05`: never auto-damp on max_steps or task latch
   box_settle_sec: 1.5                 # Stationary settle window before autonomous start
-  box_settle_pos_tol_m: 0.03
+  box_settle_pos_tol_m: 0.06          # Tolerates +/-3-4cm Gemini 335 stereo jitter at 1.3-1.4m range
   default_move_xy: [0.90, 0.0]        # `INV-08`: default +0.90m relative carry
   min_move_dist_m: 0.55               # `INV-08`: hard guard preventing target==start stall
   reanchor_move_thresh_m: 0.15        # Mid-approach box relocation re-anchor threshold
-  reacquire_loss_frames: 6            # Consecutive depth dropout frames before RGB/YOLOE reacquire
+  reacquire_loss_frames: 12           # Consecutive depth dropout frames (far approach only) before RGB/YOLOE reacquire
 
 safety:
   lowcmd_tx_hz: 100.0                 # `INV-03`: 100 Hz background TX thread
@@ -50,7 +50,8 @@ safety:
   max_pitch_deg: 95.0
   max_joint_vel_rad_s: 28.0
   joint_limit_margin_rad: 0.03
-  max_q_target_step_rad: 0.45
+  virtual_pd_headroom_rad: 1.60       # Virtual PD setpoint headroom preserving rated waist/ankle torque
+  max_q_target_step_rad: 0.60
 
 box_spec:
   dims_xyz_m: [0.34, 0.30, 0.28]

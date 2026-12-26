@@ -14,8 +14,10 @@ cd sugar-fusion
 git pull origin v2-speed-opt
 ```
 
-> **重要说明**：本仓库已直接附带 **3 个 Jetson TensorRT 8.5.2 安全 Opset-16 ONNX 模型**（位于 `sim2real/models/v35b_onnx/`，总计 ~57.5 MB），**无需拷贝 PyTorch 训练权重（`outputs/`）即可直接跑全套 ONNX 机载推理与双进程 SDK Sim2Sim**。
-> 若测试机已有 G1 STL 网格文件（`descriptions/robots/g1/...`），放到仓库根目录 `descriptions/` 下会自动加载精细 STL；若没有，[scene_builder.py](../scripts/sim2sim/scene_builder.py) 会自动退化为精确 CAD 惯量 + 6 mm 柔顺橡胶手几何体，不影响动力学验证。
+> **重要说明（Round 2 更新）**：
+> - 本仓库已直接附带 **3 个 Jetson TensorRT 8.5.2 安全 Opset-16 ONNX 模型**（位于 `sim2real/models/v35b_onnx/`，总计 ~57.5 MB）及 **默认箱体资产**（`sim2real/assets/CarryBoxUnified/box_spec.json`，`0.34×0.30×0.28 m, 0.75 kg`），**从干净仓库克隆即可零 PyTorch、零手动生成资产直接跑全套 ONNX 机载推理与双进程 SDK/DDS Sim2Sim**。
+> - `scripts/sim2real/` 已与 `scripts/sim2sim/`、`torch`、`mujoco` 彻底解耦（独立 `scripts/sim2real/obstacle_planner.py` + `scripts/sim2sim/__init__.py` 按需懒加载），独立部署包 `fusion-g1-runner-v35b.tar.gz` 解压到源树外即可零 PyTorch 直接运行。
+> - 若测试机已有 G1 STL 网格文件（`descriptions/robots/g1/...`），放到仓库根目录 `descriptions/` 下会自动加载精细 STL；若没有，[scene_builder.py](../scripts/sim2sim/scene_builder.py) 会自动退化为精确 CAD 惯量 + 6 mm 柔顺橡胶手几何体，不影响动力学验证。
 
 激活你的目标 Python 环境（PC2 上为 Python `3.8.10` 的 `~/fusion-venv`，开发机可为 Python `3.8 ~ 3.11`），先检查依赖：
 
@@ -27,18 +29,20 @@ python -c "import importlib.util as u; print({m: u.find_spec(m) is not None for 
 
 ## 阶段 1：零电机离线自检与 TensorRT 8.5.2 FP16 编译（必做）
 
-### 1.1 跑通 11 项离线部署与安全不变量测试 (`TC-01 ~ TC-11`)
+### 1.1 跑通 12 项离线部署与安全不变量测试 (`TC-01 ~ TC-12`)
 
 ```bash
 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -u tests/test_sim2real_deployment.py
 ```
 
 验收点：
-- `TC-01`：全部 12+ 个机载脚本通过 **Python 3.8.10 AST** 语法门禁（`INV-01`）。
+- `TC-01`：全部 `scripts/sim2real/*.py` 与测试脚本通过 **Python 3.8.10 AST** 语法门禁（`INV-01`）。
 - `TC-02 ~ TC-07`：硬故障毫秒滤网、统一 `kd=8.0` 阻尼、`>= 0.55 m` 搬距门禁、持箱锁臂暂停（`SDK 15..28` + `contact=1.0`）、单线程互斥 `AsyncPlanner`、`L2+B` 1 帧阻尼、`run.npz` 落盘。
 - `TC-08`：零 PyTorch ONNX 500 Hz MuJoCo 闭环完整抱起—搬运—放箱（参考基线：落点误差 `5.7 cm`）。
+- `TC-09`：算力门槛 + 构建 `fusion-g1-runner-v35b.tar.gz` + **源树外独立解压 + 空 `PYTHONPATH` + 屏蔽 `torch/mujoco/sugar_rl` 子进程实测 `orin_check.py --mode preflight` 与 `deploy_g1_onboard.py --help`**。
 - `TC-10`：Gemini 335 SHM 二进制读写 + `(+1.30°, +5.52°)` 支架倾角在线地面标定恢复（残差 `< 0.01°`）。
-- `TC-11`：真实双进程（`virtual_g1_sim_bridge.py` ↔ `deploy_g1_onboard.py`）跨进程 UDP + LIO + SHM 端到端闭环。
+- `TC-11`：真实双进程（`virtual_g1_sim_bridge.py` ↔ `deploy_g1_onboard.py`）跨进程 UDP + LIO + SHM 端到端闭环（强制断言 `tx_watchdog_trips == 0`、`lowstate_age_max < 80 ms`、`min_pelvis_z_active > 0.38 m`）。
+- `TC-12`：Round 1 远程问题回归门禁（`unitree_sdk2py 1.0.1` `SetReader -> None`、回环 `lo` 单播 XML、全零 `rot6d` NaN 保护、放箱后禁重锚、`gemini335_calib.yaml` 真实 `num_inliers` 与双提示保留）。
 
 ### 1.2 运行机载算力与 ONNX 算子体检 (`orin_check.py`)
 
@@ -79,8 +83,9 @@ trtexec --onnx=sim2real/models/v35b_onnx/generator_denoiser.onnx \
     └── CycloneDDS rt/lowcmd   (100Hz) ◄──────── SafetyGuard -> 100Hz TX + 120ms 看门狗
 ```
 
-> **提示**：
-> - 若主机装有 `unitree_sdk2py` + `cyclonedds`（推荐）：两侧均使用 **`--transport dds` / `--lowlevel_transport dds` + `--dds_domain_id 1 --dds_interface lo`**（本地回环，不干扰物理网口 `eth0`）。
+> **提示（Round 2 原生修复）**：
+> - 若主机装有 `unitree_sdk2py` + `cyclonedds`（推荐）：两侧直接使用 **`--transport dds` / `--lowlevel_transport dds` + `--dds_domain_id 1 --dds_interface lo`**。代码已内置处理 **`unitree_sdk2py 1.0.1` `Channel.SetReader() -> None`** 与 **`lo` 网卡自动注入 CycloneDDS 单播 XML**（`<AllowMulticast>false</AllowMulticast>` + `Peer 127.0.0.1`），**无需任何外部测试适配脚本**！
+> - 仿真侧相机渲染已隔离为独立 `multiprocessing` 子进程（零 Python GIL 阻塞 500 Hz `LowState`，并自动隐藏 `group=2` 绿色虚拟目标框）；主控侧视觉检测已改为后台异步线程（不阻塞 50 Hz 控制与 100 Hz TX 看门狗），且 10 Hz LIO 已与 50 Hz IMU 姿态融合输出平滑 50 Hz `T_W_torso`。
 > - 若未装 CycloneDDS 仅想测跨进程链路：把 `dds` 替换为 `udp` 即可。
 
 ### 2.1 用例 S1 — 空场直行搬运（Stage A 基线，`straight`）
@@ -120,7 +125,7 @@ python -u scripts/sim2real/virtual_g1_sim_bridge.py \
     --summary_json logs/sim2real/s2_rot90_calib_truth.json --viewer
 ```
 
-**终端 2**：同 S1 启动；按 `Enter` 进入 `GROUND_VERIFY` 后，因注入了 5.5° 倾角会停在 `GROUND_VERIFY` 安全站立，此时按 **`c`** 键触发在线地面标定，观察终端打印 `Calibrated gemini335_calib.yaml (tilt=<0.2deg)` 并自动转入 `SEARCH_AND_STAND` 完成 90° 箱搬运。
+**终端 2**：同 S1 启动；按 `Enter` 进入 `GROUND_VERIFY` 后，因注入了 5.5° 倾角会停在 `GROUND_VERIFY` 安全站立，此时按 **`c`** 键触发在线地面标定，观察终端打印 `Calibrated gemini335_calib.yaml (..., inliers=...)` 及 `[READY] Entered SEARCH_AND_STAND`（配置验收门槛：`tilt < 1.0°` 且 `|height_err| < 15 mm`，含 `noise_scale=1.0` 时实测残差通常 `0.15°~0.25°`），自动完成 90° 箱搬运。
 
 > **注意**：S2 结束后，请删除或重置 `sim2real/configs/gemini335_calib.yaml`（回到 `[0, 0, 0]`），再跑后续不注入倾角的用例！
 
@@ -132,24 +137,26 @@ python -u scripts/sim2real/virtual_g1_sim_bridge.py \
 
 ### 2.4 用例 S4 — Stage B 实体杂物世界系 A* ESDF 避障 (`rot90 + --clutter`)
 
+> **Round 2 场景净空修正**：`--preset rot90 --clutter` 会自动选用经碰撞净空校验的 `rot90_clutter` 几何（箱起点 `(1.30, 0.45, 0.14)`、目标 `(2.30, -0.15, 0.14)`，相对位移 `--move_xy 1.00 -0.60`，与蓝箱 `(1.88, 0.42)` 净距 `16 cm` 无冲突）。
+
 **终端 1**：
 ```bash
 python -u scripts/sim2real/virtual_g1_sim_bridge.py \
     --transport dds --dds_domain_id 1 --dds_interface lo \
-    --preset rot90 --clutter --noise_scale 1.0 \
+    --preset rot90 --clutter --noise_scale 1.0 --action_delay_ms 12.0 \
     --shm_path /tmp/fusion-gemini335-1000.v1 \
     --summary_json logs/sim2real/s4_clutter_truth.json --viewer
 ```
 
-**终端 2**（加上 `--enable_avoidance`）：
+**终端 2**（加上 `--move_xy 1.00 -0.60 --enable_avoidance`）：
 ```bash
 python -u scripts/sim2real/deploy_g1_onboard.py \
     --lowlevel_transport dds --dds_domain_id 1 --dds_interface lo \
     --camera_source shm --shm_path /tmp/fusion-gemini335-1000.v1 \
-    --move_xy 0.90 0.0 --enable_avoidance
+    --move_xy 1.00 -0.60 --enable_avoidance
 ```
 
-验收点：不误抓蓝色杂物箱、空手绕过桌腿立柱、抱箱后绕过障碍送达目标、`clutter_contact_substeps == 0`。
+验收点：不误抓蓝色杂物箱、空手绕过桌腿立柱、抱箱后绕过障碍送达目标并自动进入 `SAFE_STAND`、`clutter_contact_substeps == 0`、`TX Watchdog Trips == 0`。
 
 ### 2.5 用例 S5 — 进程卡顿 / 看门狗 (`120 ms`) 与 `o` 键急停安全测试
 
@@ -159,7 +166,7 @@ python -u scripts/sim2real/deploy_g1_onboard.py \
 
 ### 2.6 自动提取 `run.npz` 诊断报告
 
-每跑完一个用例，运行分析工具一键生成可粘贴的 Markdown 表格：
+每跑完一个用例，运行分析工具一键生成可粘贴的 Markdown 表格（Round 2 新增分段全链路耗时：`FSM Compute`、`Full 50Hz Loop`、`Async Vision`、`LowState Age`、`TX Watchdog Trips / Write Fails`、`min_pz_active`、`max_ls_dt`）：
 
 ```bash
 python -u scripts/sim2real/analyze_run_npz.py \

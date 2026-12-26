@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -58,7 +58,8 @@ class SafetyGuardConfig:
     lowstate_timeout_ms: float = 100.0
     lowcmd_watchdog_timeout_ms: float = 120.0
     joint_limit_margin_rad: float = 0.03
-    max_q_target_step_rad: float = 0.45
+    virtual_pd_headroom_rad: float = 1.60  # Virtual PD setpoint headroom beyond physical limits (`tau = kp*(q_tgt - q)`)
+    max_q_target_step_rad: float = 0.60
     damping_kd_leg_waist: float = 8.0
     damping_kd_arm: float = 8.0
     damping_kd_wrist: float = 8.0
@@ -74,7 +75,7 @@ class SafetyFilterResult:
     kd_sdk: np.ndarray
 
 
-def quat_wxyz_to_roll_pitch_deg(quat_wxyz: Sequence[float] | np.ndarray) -> Tuple[float, float]:
+def quat_wxyz_to_roll_pitch_deg(quat_wxyz: Union[Sequence[float], np.ndarray]) -> Tuple[float, float]:
     """Extract IMU roll and pitch in degrees from normalized quaternion `(w, x, y, z)`."""
     q = np.asarray(quat_wxyz, dtype=np.float64).reshape(4)
     n = float(np.linalg.norm(q))
@@ -102,6 +103,8 @@ class SafetyGuard:
         self.zero_kp_sdk = np.zeros(29, dtype=np.float64)
         self.q_lo = SDK_JOINT_LOWER_RAD + float(self.cfg.joint_limit_margin_rad)
         self.q_hi = SDK_JOINT_UPPER_RAD - float(self.cfg.joint_limit_margin_rad)
+        self.q_virt_lo = SDK_JOINT_LOWER_RAD - float(self.cfg.virtual_pd_headroom_rad)
+        self.q_virt_hi = SDK_JOINT_UPPER_RAD + float(self.cfg.virtual_pd_headroom_rad)
         self._prev_q_target: Optional[np.ndarray] = None
         self.tripped: bool = False
         self.trip_reason: str = ""
@@ -186,14 +189,17 @@ class SafetyGuard:
             self.trip_reason = reason
             return self.build_damping_result(q_meas_sdk, reason)
 
-        q_out = np.clip(np.asarray(q_cmd_sdk, dtype=np.float64).reshape(29), self.q_lo, self.q_hi)
+        # RL Tracker outputs virtual PD setpoints (`tau = clip(kp*(q_target - q) - kd*qd, +-tau_max)`).
+        # Clamping virtual PD targets to physical joint limits starves narrow-range joints (`waist_pitch`,
+        # `ankle_roll`) of lifting/balancing torque; bound with `virtual_pd_headroom_rad` + per-step slew limit!
+        q_out = np.clip(np.asarray(q_cmd_sdk, dtype=np.float64).reshape(29), self.q_virt_lo, self.q_virt_hi)
         if self._prev_q_target is not None and self.cfg.max_q_target_step_rad > 0.0:
             dq = np.clip(
                 q_out - self._prev_q_target,
                 -float(self.cfg.max_q_target_step_rad),
                 float(self.cfg.max_q_target_step_rad),
             )
-            q_out = np.clip(self._prev_q_target + dq, self.q_lo, self.q_hi)
+            q_out = np.clip(self._prev_q_target + dq, self.q_virt_lo, self.q_virt_hi)
         self._prev_q_target = q_out.copy()
 
         kp_out = np.clip(np.asarray(kp_sdk, dtype=np.float64).reshape(29), 0.0, 250.0)

@@ -38,14 +38,11 @@ from scripts.sim2real.policy_runtime import (  # noqa: E402
     PolicyRuntime,
     RuntimeStepInput,
 )
-from scripts.sim2sim.obstacle_planner import plan_world_path_astar_esdf  # noqa: E402
+from scripts.sim2real.obstacle_planner import plan_world_path_astar_esdf  # noqa: E402
 
 
 def check_py38_ast(root: Path) -> Dict[str, Any]:
     targets = sorted(list((root / "scripts" / "sim2real").glob("*.py")))
-    obs_p = root / "scripts" / "sim2sim" / "obstacle_planner.py"
-    if obs_p.exists():
-        targets.append(obs_p)
     failures: List[str] = []
     for f in targets:
         try:

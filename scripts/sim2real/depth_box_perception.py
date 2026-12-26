@@ -777,8 +777,8 @@ class DepthBoxEstimator:
                 )
                 if res_col is not None:
                     # Verify full-box span when doing global acquisition (`ref_xy is None`): if a foreground pole
-                    # split the box in half (min span < 0.20m), retry with `0.24m` to bridge across the pole shadow!
-                    if ref_xy is None and float(np.min(np.ptp(res_col[0][:, :2], axis=0))) < 0.20:
+                    # split the 0.34x0.30m box in half (min span < 0.26m), retry with `0.24m` to bridge across the shadow!
+                    if ref_xy is None and float(np.min(np.ptp(res_col[0][:, :2], axis=0))) < 0.26:
                         res_bridge = _pick_best_cluster_3d(
                             pts_sub[col_sub], uv_sub[col_sub], None, ref_xy, min_pts=min_pts, max_span=max_span, link_dist=0.24
                         )
@@ -838,7 +838,11 @@ class DepthBoxEstimator:
 
         # Extract 3D non-target obstacle clusters (cylinders, blue/gray crates, table legs) from remaining workspace points
         def _extract_non_box_obstacles_b(box_center_xy_gt: np.ndarray | None) -> list[tuple[float, float, float]]:
-            m_obs = (z_above >= 0.055) & (z_above <= 0.95) & (np.hypot(pts_gt[:, 0], pts_gt[:, 1]) >= 0.38)
+            r_xy_all = np.hypot(pts_gt[:, 0], pts_gt[:, 1])
+            # Distance-scaled floor margin prevents 2-3 deg walking pitch/roll latency from lifting the far floor
+            # into phantom obstacles at 1.5-2.5 m range while keeping full sensitivity to real obstacles >= 14 cm tall!
+            z_floor_margin = 0.055 + 0.032 * np.maximum(0.0, r_xy_all - 0.70)
+            m_obs = (z_above >= z_floor_margin) & (z_above <= 0.95) & (r_xy_all >= 0.38) & (r_xy_all <= 2.85)
             if color_mask_all is not None:
                 m_obs = m_obs & (~color_mask_all)
             if box_center_xy_gt is not None:
@@ -861,6 +865,10 @@ class DepthBoxEstimator:
                 m_co = lbl_o == cid_o
                 cl_xy = obs_pts[m_co, :2]
                 z_min_co = float(np.percentile(obs_z_ab[m_co], 10.0))
+                z_max_co = float(np.percentile(obs_z_ab[m_co], 90.0))
+                # Reject low floor-tilt/noise ghosts (< 13.5 cm peak height)
+                if z_max_co < 0.135:
+                    continue
                 lo_xy = np.percentile(cl_xy, 5.0, axis=0)
                 hi_xy = np.percentile(cl_xy, 95.0, axis=0)
                 mid_gt = 0.5 * (lo_xy + hi_xy)

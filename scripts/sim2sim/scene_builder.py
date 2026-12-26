@@ -397,24 +397,9 @@ def _load_box_spec_mesh(
     spec: Sim2SimTaskSpec,
     spec_json: Path,
     cache_dir: Path,
-) -> tuple[Path, np.ndarray, np.ndarray, str, dict[str, object]]:
-    """Load dataset-local `box_spec.json` & convex-hull mesh without silent fallback."""
+) -> tuple[Path | None, np.ndarray, np.ndarray, str, dict[str, object]]:
+    """Load dataset-local `box_spec.json` & convex-hull mesh (or explicit `parametric_box`) without silent fallback."""
     meta = json.loads(spec_json.read_text(encoding="utf-8"))
-    mesh_rel = meta.get("mesh_file", "obj_aligned.obj")
-    local_mesh = spec_json.parent / mesh_rel
-    if not local_mesh.is_file():
-        raise FileNotFoundError(
-            f"[Scene Builder] Found `{spec_json}`, but missing dataset mesh `{local_mesh}`. "
-            f"Refusing silent box fallback; please re-run `convert_diplo_to_sugar.py` or `convert_omniretarget_to_sugar.py`."
-        )
-    import trimesh
-
-    loaded = trimesh.load(str(local_mesh), force="mesh")
-    # Use convex hull for clean fast MuJoCo collision/visual (<2k verts)
-    hull = loaded.convex_hull
-    bounds = np.asarray(hull.bounds, dtype=np.float64)
-    center = 0.5 * (bounds[0] + bounds[1])
-    half_ext = np.maximum(0.5 * (bounds[1] - bounds[0]), 0.01)
     ds_tag = str(meta.get("dataset", "custom")).lower()
     overrides: dict[str, object] = {}
     if "mass_kg" in meta:
@@ -432,6 +417,29 @@ def _load_box_spec_mesh(
         )
     if "static_friction" in meta and "dynamic_friction" in meta:
         overrides["floor_friction"] = 0.5 * (float(meta["static_friction"]) + float(meta["dynamic_friction"]))
+
+    mesh_rel = str(meta.get("mesh_file", "obj_aligned.obj"))
+    if mesh_rel == "parametric_box":
+        dims = meta.get("box_size_xyz", meta.get("size_m", [0.34, 0.30, 0.28]))
+        center = np.asarray(meta.get("box_center_xyz", [0.0, 0.0, 0.0]), dtype=np.float64)
+        half_ext = np.maximum(0.5 * np.asarray(dims, dtype=np.float64), 0.01)
+        overrides["analytic_box_collision"] = True
+        return None, center, half_ext, ds_tag, overrides
+
+    local_mesh = spec_json.parent / mesh_rel
+    if not local_mesh.is_file():
+        raise FileNotFoundError(
+            f"[Scene Builder] Found `{spec_json}`, but missing dataset mesh `{local_mesh}`. "
+            f"Refusing silent box fallback; please re-run `convert_diplo_to_sugar.py` or `convert_omniretarget_to_sugar.py`."
+        )
+    import trimesh
+
+    loaded = trimesh.load(str(local_mesh), force="mesh")
+    # Use convex hull for clean fast MuJoCo collision/visual (<2k verts)
+    hull = loaded.convex_hull
+    bounds = np.asarray(hull.bounds, dtype=np.float64)
+    center = 0.5 * (bounds[0] + bounds[1])
+    half_ext = np.maximum(0.5 * (bounds[1] - bounds[0]), 0.01)
     box_vol = float(8.0 * half_ext[0] * half_ext[1] * half_ext[2])
     hull_vol = float(getattr(hull, "volume", 0.0) or 0.0)
     is_cuboid_hull = (box_vol > 1e-8) and (hull_vol > 0.0) and (abs(hull_vol - box_vol) / box_vol < 0.025)

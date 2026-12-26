@@ -1,0 +1,18 @@
+{
+  "name": "unified_carrybox",
+  "dataset": "carrybox_unified_v1",
+  "task": "CarryBox",
+  "version": "v1",
+  "calibrated": true,
+  "mesh_file": "parametric_box",
+  "size_m": [0.34, 0.30, 0.28],
+  "box_size_xyz": [0.34, 0.30, 0.28],
+  "box_center_xyz": [0.0, 0.0, 0.0],
+  "mass_kg": 0.75,
+  "angular_damping": 0.05,
+  "linear_damping": 0.05,
+  "static_friction": 0.8,
+  "dynamic_friction": 0.7,
+  "mujoco_friction": [0.8, 0.02, 0.001],
+  "restitution": 0.05
+}

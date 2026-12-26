@@ -1078,3 +1078,53 @@ D 组 S2 曾两次丢失箱体，三次进入搬运。最终位置误差 11.62 c
 - **终点几何**。[`rot90` 预设](../scripts/sim2real/virtual_g1_sim_bridge.py#L64)目标箱心 (1.85, 0.20, 0.14) m，偏航 0°。[蓝色实心箱](../scripts/sim2sim/scene_builder.py#L1151)位于 (1.88, 0.42, 0.14) m，偏航 −30°，两者半尺寸均为 (0.17, 0.15, 0.14) m。在两种几何中分别将真箱置于目标，`mj_forward` 对 0° 和 C2 等价 180° 都生成两个接触点，`mj_geomDistance = −0.144904 m`，与平面分离轴计算一致。向 −Y 平移 14 cm 仍穿透 4.9 mm，平移 15 cm 时净距约 5.1 mm。精确目标存在几何冲突，不能由此推断整个容差范围无解。建议调整蓝箱或目标位置，并在建场时检查目标净空。此问题与途中碰撞中央桌腿分别处理。
 
 下一轮先验证原版双向 DDS 首包与部署包独立启动，再验证相机和控制周期、放箱锁定与 S4 目标净空。PC2 的 FP16 性能及实机项目另行实测。
+
+---
+
+## 6. Round 2 针对性修复与本地复测基线（主开发机回传）
+
+> **修复基准**：基于远程 Round 1 报告 [`73ade26`](https://github.com/yzm671/sugar-fusion/commit/73ade26)，主开发机已对报告第 1.1 / 2.2 / 5.1 ~ 5.5 节全部问题，以及排查中额外定位的 3 项真机隐性根因（`SafetyGuard` 虚拟 PD 力矩截断、模拟相机未屏蔽 `target_vis` 虚拟框、10 Hz LIO 旋转阶跃与同步 A\* 阻塞）完成源码修复并通过全套回归测试。物理 G1 PC2 (`R1~R6`, `B1~B3`) 与 Jetson Orin NX `trtexec` FP16 仍保持 `PENDING_REAL`。
+
+### 6.1 Round 1 根因定位与修复清单
+
+| 来源章节 | 根因 | 修复内容 | 涉及文件 |
+| :--- | :--- | :--- | :--- |
+| **5.1.1 原版 DDS 0/5** | `unitree_sdk2py 1.0.1` 的 `Channel.SetReader()` 返回 `None`（实例写在 `ch._reader`）；且 `ChannelFactoryInitialize(1, "lo")` 会覆盖 `CYCLONEDDS_URI` 强制启用组播 | 新增 `configure_cyclonedds_loopback_if_needed("lo")`（自动注入 `<AllowMulticast>false</AllowMulticast>` + `Peer 127.0.0.1` 并单参调用 `ChannelFactoryInitialize(domain_id)`）、`resolve_sdk_channel_reader()`（兼容 `SetReader -> None` 回退 `ch._reader`）、`drain_sdk_channel_latest()`（过滤 `InvalidSample`） | `scripts/sim2real/deploy_g1_onboard.py`<br>`scripts/sim2real/virtual_g1_sim_bridge.py` |
+| **1.1 & 5.1.2 独立部署包与干净克隆** | `policy_runtime` 引用 `scripts.sim2sim.obstacle_planner` 触发 `sim2sim/__init__.py -> scene_builder -> torch`；干净仓库缺 `box_spec.json` | 拆出零 PyTorch 纯 NumPy 的 `scripts/sim2real/obstacle_planner.py`；`scripts/sim2sim/__init__.py` 改为 PEP 562 按需懒加载；部署包彻底移除 `scripts/sim2sim`；仓库内置 `sim2real/assets/CarryBoxUnified/box_spec.json` (`parametric_box`, `0.34×0.30×0.28 m, 0.75 kg`)；`TC-09` 新增源树外解压 + 空 `PYTHONPATH` + 禁用 `torch/mujoco/sugar_rl` 子进程实测 | `scripts/sim2real/obstacle_planner.py`<br>`scripts/sim2real/policy_runtime.py`<br>`scripts/sim2real/build_g1_runner_bundle.py`<br>`scripts/sim2sim/__init__.py`<br>`scripts/sim2sim/scene_builder.py`<br>`sim2real/assets/CarryBoxUnified/box_spec.json` |
+| **5.2 同步视觉与渲染阻塞 + 全链路计时** | 50 Hz 主循环内同步 `poll_detection`（168~406 ms）触发 120 ms TX 看门狗；仿真 500 Hz 线程同步 `llvmpipe` 渲染导致 `LowState > 100 ms`；`run.npz` 未细分耗时 | 主控视觉改为后台异步线程（携带采集时刻 `T_W_torso_vision`）；仿真相机改为独立 `multiprocessing` 子进程（零 GIL 争用）；统一 `time.perf_counter()` 记录 `compute_ms`、`loop_total_ms`、`vision_ms`、`lowstate_age_ms`、`tx_watchdog_trips`、`tx_write_failures`；`FastLioUdpReceiver` 融合 50 Hz IMU 姿态 + 10 Hz LIO 消除转弯阶跃；A\* 同步到 Generator 规划周期并加 `max_expansions=3200` 上限 | `scripts/sim2real/deploy_g1_onboard.py`<br>`scripts/sim2real/virtual_g1_sim_bridge.py`<br>`scripts/sim2real/policy_runtime.py`<br>`scripts/sim2real/obstacle_planner.py`<br>`scripts/sim2real/analyze_run_npz.py` |
+| **本地新增根因：`SafetyGuard` 虚拟 PD 力矩截断** | `SafetyGuard` 将 RL Tracker 输出的**虚拟 PD 设定点 `q_target`** 硬截断在物理限位内，导致窄行程关节（`waist_pitch ±0.52 rad`、`ankle_roll ±0.26 rad`）丢失 60%~85% 额定抬箱/侧向平衡力矩，引起半蹲僵死与侧翻 | 新增 `virtual_pd_headroom_rad: 1.60` + `max_q_target_step_rad: 0.60`，在保留硬故障保护与防飞车的同时释放完整额定电机力矩 | `scripts/sim2real/safety_guard.py`<br>`sim2real/configs/g1edu_u2_v6_v35b.yaml` |
+| **5.3 标定 `num_inliers` 与提示覆盖** | `num_inliers=0` 写死；同帧 `[READY]` 覆盖 `Calibrated` 提示；文档 `<0.2°` 与配置 `<1.0°` 不一致 | 写入真实 RANSAC 内点数；同帧保留 `Calibrated ... [READY] ...` 双提示；同步文档与配置门槛（`<1.0°` / `<15 mm`） | `scripts/sim2real/deploy_g1_onboard.py`<br>`docs/SIM2SIM_AND_DEPLOY_HANDOFF.md` |
+| **5.4 放箱后误重锚与近箱盲区误退出** | 未抬起前的“挪箱重锚”未检查 `not has_lifted_box`，导致终点放箱后目标向前跳变 +0.90 m；接近弯腰盲区触发 `reacquire_loss_frames=6` 回退 `SEARCH_AND_STAND` | 严格用 `(not holding_now) and (not has_lifted_box)` 及近箱区 (`dist < 0.72 m` 或 `pelvis_z < 0.68 m`) 屏蔽重锚与盲区掉帧回退；`reacquire_loss_frames` 调至 12、`box_settle_pos_tol_m` 调至 0.06 m | `scripts/sim2real/deploy_g1_onboard.py`<br>`sim2real/configs/g1edu_u2_v6_v35b.yaml` |
+| **5.5 S4 目标净空冲突、虚拟框误检与立柱遮挡** | `rot90` 目标 `(1.85, 0.20)` 与蓝箱 `(1.88, 0.42)` 穿透 14.5 cm；虚拟相机未隐藏 `group=2` 绿色 `target_vis` 幽灵箱；行走倾角延迟将远地面抬成伪障碍；立柱居中劈箱导致 11 cm 偏置与中途切面 | 新增无冲突 `rot90_clutter`（箱 `(1.30, 0.45)`、目标 `(2.30, -0.15)`、`--move_xy 1.00 -0.60`，与蓝箱净距 16 cm）；渲染器隐藏 `geomgroup[2]` 幽灵框；障碍物提取加入距离自适应地面裕度 + 峰高 `>= 13.5 cm` + 3 帧确认；立柱阴影桥接阈值调至 `< 0.26 m`、切面滞后 `-0.85` | `scripts/sim2real/virtual_g1_sim_bridge.py`<br>`scripts/sim2real/depth_box_perception.py`<br>`scripts/sim2real/deploy_g1_onboard.py`<br>`scripts/sim2real/policy_runtime.py` |
+| **2.2 全零 `rot6d` NaN 保护** | 全零 6D 旋转输入 ONNX `obs_encoder` 产生 NaN | `OnnxGeneratorBackend.predict()` 新增 `_sanitize_rot6d_np` 退化保护 | `scripts/sim2real/policy_runtime.py` |
+
+### 6.2 主开发机（Windows）Round 2 本地实测结果（6/6 测试套件 + 双进程完整闭环全通）
+
+- **离线与回归套件（6/6 全部 `exit 0`）**：
+  - `tests/test_sim2real_deployment.py` (`TC-01 ~ TC-12`, 9/9 methods)：**PASS**（`TC-08` `latched=True, min_pz=0.429m, max_oz=0.727m, final_err=13.5cm`；`TC-09` 独立解压包零 PyTorch 子进程 PASS + `loop_p99=8.69ms`；`TC-10` `res_tilt=0.002°`；`TC-11` 双进程 `fsm_p99=6.99ms, loop_p99=10.08ms, ls_age_max=17.6ms, wd=0`；`TC-12` 全部 Round 1 回归 PASS）
+  - `scripts/sim2real/orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: 14/14 ok`, `tracker p99=2.001ms`, `generator max=20.07ms`, `astar p50=0.987ms`, `loop p99=4.639ms`, 3/3 `opset=16, trt85_safe=True, forbidden=[]`）
+  - `scripts/sim2real/build_g1_runner_bundle.py`：**PASS**（`23 files, 53.43 MiB`，零 `scripts/sim2sim` 依赖）
+  - `tests/test_gemini335_onboard_perception.py` / `tests/test_v35_omni_upgrade.py` / `tests/test_mujoco_sim2sim.py`：**3/3 ALL PASS**
+- **双进程实测（`virtual_g1_sim_bridge.py` ↔ `deploy_g1_onboard.py`, UDP + LIO + SHM, `noise_scale=1.0`, `action_delay_ms=12.0`）**：
+
+| 本地双进程用例 | 状态机序列 | FSM p50/p99 (ms) | Loop p50/p99 (ms) | LowState Age p99/max (ms) | TX WD / Fail | 最低骨盆 / 最高箱心 | 终点误差 / C2 | 备注 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **S1** `straight` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` | `4.28 / 10.18` | `6.18 / 15.17` | `14.30 / 18.72` | `0 / 0` | `0.426 m / 0.744 m` | `4.6 cm / 5.6°` | 完整放箱并自动站稳，零故障 |
+| **S3** `straight` (`0.40 kg`) | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` | `4.05 / 9.56` | `6.14 / 16.36` | `14.70 / 20.43` | `0 / 0` | `0.422 m / 0.761 m` | `9.4 cm / 12.0°` | 轻箱完整搬运放稳，零故障 |
+| **S4** `rot90_clutter` (`--move_xy 1.00 -0.60 --enable_avoidance`) | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` | `3.95 / 10.83` | `5.97 / 15.47` | `14.71 / 17.81` | `0 / 0` | `0.427 m / 0.741 m` | `9.2 cm / 10.8°` | 完整搬运并自动 `SAFE_STAND`；全程抱箱搬运/放箱 0 碰撞（初始绕桌腿时有 661 子步轻微擦碰） |
+
+### 6.3 远程 Linux (Ubuntu 22.04 + `unitree_sdk2py` + `cyclonedds`) Round 2 复测填写表
+
+请在远程测试机执行 `git pull origin v2-speed-opt` 后，**不装 PyTorch、不手动生成资产、不加任何外部 DDS 适配脚本**，直接按 [SIM2SIM_AND_DEPLOY_HANDOFF.md](./SIM2SIM_AND_DEPLOY_HANDOFF.md) 复测并回填下表：
+
+| 复测项 | 预期结果 | 远程实测 (`PASS/FAIL`) | 关键数据（状态序列 / FSM p99 / Loop p99 / LowState max / TX WD / 落点误差 / clutter） |
+| :--- | :--- | :---: | :--- |
+| 干净克隆零 PyTorch 跑 `test_sim2real_deployment.py` (`TC-01 ~ TC-12`) | 9/9 PASS（含 `TC-09` 独立包与 `TC-11` 双进程） | | |
+| 独立解压 `fusion-g1-runner-v35b.tar.gz` 源树外执行 `preflight` / `check` / `--help` | 3/3 返回 0（零 `torch/sim2sim` 报错） | | |
+| **S1** 原生 `--transport dds --dds_domain_id 1 --dds_interface lo` | 无需外部适配完成首包 + 完整搬运进 `SAFE_STAND` | | |
+| **S2** 原生 DDS + `rot90` + `(+1.30°, +5.52°)` 倾角 + 按 `c` 标定 | 写入真实 `num_inliers > 0` + 保留双提示 + 90° 搬运进 `SAFE_STAND` | | |
+| **S3** 原生 DDS + `0.40 kg` + 按 `p` 锁臂暂停 3 秒并续搬 | 暂停不掉箱 + 恢复后无目标跳变 + 进 `SAFE_STAND` | | |
+| **S4** 原生 DDS + `rot90 --clutter` + `--move_xy 1.00 -0.60 --enable_avoidance` | 确认障碍 4~5 + 蓝箱无误抓 + 绕行送达进 `SAFE_STAND` | | |
+| **S5** 原生 DDS + `o` 键 / `Ctrl+Z` / `kill -9` 看门狗 | 1 帧阻尼 / 超时自动跌回 `kd=8.0` | | |
+| **PC2 实机 (`R1~R6`, `B1~B3`) & Orin NX `trtexec` FP16** | 上机前单独验证 | `PENDING_REAL` | 未连接物理 G1 / Orin NX |
+

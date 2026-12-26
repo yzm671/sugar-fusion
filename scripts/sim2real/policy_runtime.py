@@ -37,13 +37,26 @@ from scripts.sim2real.kinematics_np import (  # noqa: E402
     subtract_frame_transforms_np,
     sugar_rot6d_from_quat_np,
 )
-from scripts.sim2sim.obstacle_planner import (  # noqa: E402
+from scripts.sim2real.obstacle_planner import (  # noqa: E402
     min_chord_gap_2d,
     min_point_gap_2d,
     plan_world_path_astar_esdf,
     sample_pure_pursuit_target,
     seg_point_dist_2d,
 )
+
+
+def _sanitize_rot6d_np(ori_6d: np.ndarray) -> np.ndarray:
+    """Guard against degenerate all-zero / non-finite 6D rotations before ONNX obs_encoder (prevents NaN obs_tokens)."""
+    arr = np.asarray(ori_6d, dtype=np.float32).copy()
+    flat = arr.reshape(-1, 6)
+    for idx in range(flat.shape[0]):
+        v = flat[idx]
+        c0 = np.array([v[0], v[2], v[4]], dtype=np.float64)
+        c1 = np.array([v[1], v[3], v[5]], dtype=np.float64)
+        if (not np.all(np.isfinite(v))) or float(np.linalg.norm(c0)) < 1e-4 or float(np.linalg.norm(c1)) < 1e-4:
+            flat[idx] = np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    return arr
 
 
 def _quat_to_6d_col_np(q_wxyz: np.ndarray) -> np.ndarray:
@@ -165,10 +178,10 @@ class OnnxGeneratorBackend:
     ) -> np.ndarray:
         """Run full DDIM sampling and return interpolated `(36, 36)` action chunk in IsaacLab BFS order."""
         op = np.ascontiguousarray(obj_pos_b, dtype=np.float32).reshape(1, self.n_obs_steps, 3)
-        oo = np.ascontiguousarray(obj_ori_6d, dtype=np.float32).reshape(1, self.n_obs_steps, 6)
+        oo = _sanitize_rot6d_np(np.ascontiguousarray(obj_ori_6d, dtype=np.float32).reshape(1, self.n_obs_steps, 6))
         la = np.ascontiguousarray(last_action, dtype=np.float32).reshape(1, self.n_obs_steps, self.action_dim)
         tp = np.ascontiguousarray(target_obj_pos_b, dtype=np.float32).reshape(1, self.n_obs_steps, 3)
-        to = np.ascontiguousarray(target_obj_ori_6d, dtype=np.float32).reshape(1, self.n_obs_steps, 6)
+        to = _sanitize_rot6d_np(np.ascontiguousarray(target_obj_ori_6d, dtype=np.float32).reshape(1, self.n_obs_steps, 6))
 
         if self.c2_canonicalize_obj and float(oo[0, 0, 0]) < 0.0:
             oo = -oo
@@ -262,6 +275,11 @@ class AsyncPlanner:
         if self._future is None or self._trigger_step < 0:
             return 0
         return max(0, int(current_step) - int(self._trigger_step))
+
+    def pending_wall_ms(self) -> float:
+        if self._future is None or self._submit_t0 <= 0.0:
+            return 0.0
+        return max(0.0, (time.perf_counter() - self._submit_t0) * 1000.0)
 
     def cancel(self) -> None:
         """Invalidate any in-flight plan so stale results are discarded on arrival without racing TRT context."""
@@ -709,10 +727,17 @@ class PolicyRuntime:
                     t_pos_b = t_pos_b.copy()
                     t_pos_b[:2] = obj_p_b[:2] + 0.85 * u_av
                     yaw_av = math.atan2(float(u_av[1]), float(u_av[0]))
-                    q_av = np.array([math.cos(0.5 * yaw_av), 0.0, 0.0, math.sin(0.5 * yaw_av)], dtype=np.float64)
-                    obj_q_b = q_av
-                    t_ori_b = q_av
+                    w0, x0, y0, z0 = [float(v) for v in obj_q_b]
+                    yaw_o = math.atan2(2.0 * (w0 * z0 + x0 * y0), 1.0 - 2.0 * (y0 * y0 + z0 * z0))
+                    dy_o = ((yaw_av - yaw_o + math.pi) % (2.0 * math.pi)) - math.pi
+                    dq_o = np.array([math.cos(0.5 * dy_o), 0.0, 0.0, math.sin(0.5 * dy_o)], dtype=np.float64)
+                    obj_q_b = quat_normalize_np(quat_mul_np(dq_o, obj_q_b))
                     self._active_empty_avoid_pose_b = (obj_p_b.copy(), sugar_rot6d_from_quat_np(obj_q_b))
+                    wt, xt, yt, zt = [float(v) for v in t_ori_b]
+                    yaw_t = math.atan2(2.0 * (wt * zt + xt * yt), 1.0 - 2.0 * (yt * yt + zt * zt))
+                    dy_t = ((yaw_av - yaw_t + math.pi) % (2.0 * math.pi)) - math.pi
+                    dq_t = np.array([math.cos(0.5 * dy_t), 0.0, 0.0, math.sin(0.5 * dy_t)], dtype=np.float64)
+                    t_ori_b = quat_normalize_np(quat_mul_np(dq_t, t_ori_b))
             else:
                 u_tgt_w = u_tgt_w_pos * float(self._c2_tgt_sign)
                 wp_carry = self._plan_carry_avoid_b(p_rob_w, c_yaw, s_yaw, u_tgt_w, obs_w)
@@ -772,7 +797,7 @@ class PolicyRuntime:
                 box_moved = self._empty_box_move_streak >= 4
             else:
                 self._empty_box_move_streak = 0
-                box_moved = shift > 0.14
+                box_moved = shift > 0.22
         if box_moved:
             self._empty_box_ref_w = p_box_w.copy()
             self._empty_box_yaw_ref_w = None
@@ -828,7 +853,8 @@ class PolicyRuntime:
         rem_arc = d_box
         if not need_replan and self._nav_path_w is not None and self._nav_goal_w is not None:
             p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
-            if cte > 0.34 or ((len(obs_w) != self._nav_obs_count) and (self.step_count - self._nav_last_replan_step) >= 12):
+            cooldown_ok = (self.step_count - self._nav_last_replan_step) >= 25
+            if cooldown_ok and (cte > 0.36 or (len(obs_w) != self._nav_obs_count)):
                 need_replan = True
 
         if need_replan:
@@ -836,16 +862,23 @@ class PolicyRuntime:
             best_path: Optional[np.ndarray] = None
             best_goal: Optional[np.ndarray] = None
             best_k: Optional[int] = None
-            for r_box_try, res_try, sw_try, psq_min_try in ((0.40, 0.08, 0.85, 0.21), (0.36, 0.06, 0.90, 0.18)):
+            for pass_idx, (r_box_try, res_try, sw_try, psq_min_try) in enumerate(
+                ((0.40, 0.08, 0.85, 0.21), (0.36, 0.06, 0.90, 0.18))
+            ):
+                cand_faces = []
                 for k, nk in enumerate(normals_w):
                     pk_w = p_box_w + 0.48 * nk
                     psq_w = p_box_w + 0.58 * nk
-                    if (
-                        min_point_gap_2d(pk_w, obs_w) < 0.23
-                        or min_point_gap_2d(psq_w, obs_w) < psq_min_try
-                        or min_chord_gap_2d(pk_w, p_box_w, obs_w) < 0.23
-                    ):
+                    g_pk = min_point_gap_2d(pk_w, obs_w)
+                    g_psq = min_point_gap_2d(psq_w, obs_w)
+                    g_ch = min_chord_gap_2d(pk_w, p_box_w, obs_w)
+                    if g_pk < 0.23 or g_psq < psq_min_try or g_ch < 0.23:
                         continue
+                    cand_faces.append((min(g_pk, g_psq), k, nk, pk_w, psq_w))
+                if pass_idx > 0 and len(cand_faces) > 2:
+                    cand_faces.sort(key=lambda item: item[0], reverse=True)
+                    cand_faces = cand_faces[:2]
+                for _, k, nk, pk_w, psq_w in cand_faces:
                     cost_k, path_k = plan_world_path_astar_esdf(
                         p_rob_w, pk_w, obs_w, r_hard=0.43, r_soft=0.61, soft_weight=sw_try, res=res_try,
                         box_obstacle=(float(p_box_w[0]), float(p_box_w[1]), r_box_try),
@@ -854,19 +887,19 @@ class PolicyRuntime:
                     if path_k is None or cost_k >= 1e8:
                         continue
                     prox = sum(max(0.0, (ro + 0.55) - math.hypot(float(psq_w[0] - ox), float(psq_w[1] - oy))) * 2.4 for ox, oy, ro in obs_w)
-                    hyst = -0.45 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
+                    hyst = -0.85 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
                     if cost_k + prox + hyst < best_score:
                         best_score, best_path, best_goal, best_k = cost_k + prox + hyst, path_k, pk_w, k
                 if best_path is not None:
                     break
+            self._nav_obs_count = len(obs_w)
+            self._nav_last_replan_step = self.step_count
             if best_path is None:
                 return None if heading_ready else np.array([bx, by], dtype=np.float64)
             self._nav_phase = "empty"
             self._nav_path_w = best_path
             self._nav_goal_w = best_goal
             self._empty_grasp_face_k = best_k
-            self._nav_obs_count = len(obs_w)
-            self._nav_last_replan_step = self.step_count
             p_look_w, rem_arc, _ = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
 
         dist_g = float(np.linalg.norm(p_rob_w - self._nav_goal_w)) if self._nav_goal_w is not None else rem_arc
@@ -926,23 +959,23 @@ class PolicyRuntime:
         rem_arc = float(np.linalg.norm(p_goal_w - p_rob_w))
         if not need_replan and self._nav_path_w is not None:
             p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.68)
-            if cte > 0.34 or ((len(obs_w) != self._nav_obs_count) and (self.step_count - self._nav_last_replan_step) >= 12):
+            if (self.step_count - self._nav_last_replan_step) >= 25 and (cte > 0.36 or (len(obs_w) != self._nav_obs_count)):
                 need_replan = True
         if need_replan:
             _, path_c = plan_world_path_astar_esdf(
-                p_rob_w, p_goal_w, obs_w, r_hard=0.435, r_soft=0.64, soft_weight=1.15, res=0.05, init_heading_xy=(c_yaw, s_yaw)
+                p_rob_w, p_goal_w, obs_w, r_hard=0.435, r_soft=0.64, soft_weight=1.15, res=0.06, init_heading_xy=(c_yaw, s_yaw)
             )
             if path_c is None:
                 _, path_c = plan_world_path_astar_esdf(
-                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.05, init_heading_xy=(c_yaw, s_yaw)
+                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.06, init_heading_xy=(c_yaw, s_yaw)
                 )
+            self._nav_obs_count = len(obs_w)
+            self._nav_last_replan_step = self.step_count
             if path_c is None:
                 return None
             self._nav_phase = "carry"
             self._nav_path_w = path_c
             self._nav_goal_w = p_goal_w.copy()
-            self._nav_obs_count = len(obs_w)
-            self._nav_last_replan_step = self.step_count
             p_look_w, rem_arc, _ = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.68)
 
         dist_g = float(np.linalg.norm(p_rob_w - p_goal_w))
@@ -1034,28 +1067,41 @@ class PolicyRuntime:
                         delta_k = max(0, self.step_count - res.trigger_step)
                         self._install_plan(res.plan_bfs, delta_k=delta_k)
                         self.gen_plan_step = res.trigger_step
-                elif self.planner.is_pending() and self.planner.pending_age_steps(self.step_count) > self.cfg.max_planner_delay_steps:
-                    soft_fault = "planner_timeout(%dsteps)" % self.planner.pending_age_steps(self.step_count)
+                elif (
+                    self.planner.is_pending()
+                    and self.planner.pending_age_steps(self.step_count) > self.cfg.max_planner_delay_steps
+                    and self.planner.pending_wall_ms() > float(self.cfg.max_planner_delay_steps) * 18.0
+                ):
+                    soft_fault = "planner_timeout(%dsteps,%.0fms)" % (
+                        self.planner.pending_age_steps(self.step_count),
+                        self.planner.pending_wall_ms(),
+                    )
                     self.planner.cancel()
 
-                gen_kwargs, is_detour = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
+                nav_active = (self._nav_path_w is not None) or (self._active_empty_avoid_pose_b is not None)
                 eff_interval = (
                     int(self.cfg.detour_generator_call_interval)
-                    if is_detour
+                    if nav_active
                     else int(self.cfg.generator_call_interval)
                 )
                 age = self.step_count - self.gen_plan_step
-                if (sync_first_plan or self.gen_plan_step < 0) and self.planner.can_request():
+                if sync_first_plan and self.gen_plan_step < 0 and self.planner.can_request():
+                    gen_kwargs, _ = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
                     plan_bfs = self.generator.predict(rng=self.rng, **gen_kwargs)
                     self._install_plan(plan_bfs, delta_k=0)
                     self.gen_plan_step = self.step_count
-                elif age >= eff_interval and self.planner.can_request():
+                elif (self.gen_plan_step < 0 or age >= eff_interval) and self.planner.can_request():
+                    gen_kwargs, _ = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
                     gen_kwargs["rng"] = self.rng
                     self.planner.request(self.step_count, gen_kwargs)
 
-                buf_idx = min(max(0, self.step_count - self.gen_plan_step), int(self.gen_cmd_buffer_bfs.shape[0]) - 1)
-                self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[buf_idx].copy()
-                self.current_cmd_36_pol = self.gen_cmd_buffer_pol[buf_idx].copy()
+                if self.gen_plan_step < 0:
+                    self.current_cmd_36_bfs = self.build_stand_cmd_bfs(self.default_q_pol, contact=0.0)
+                    self.current_cmd_36_pol = self._bfs_cmd_to_pol(self.current_cmd_36_bfs)
+                else:
+                    buf_idx = min(max(0, self.step_count - self.gen_plan_step), int(self.gen_cmd_buffer_bfs.shape[0]) - 1)
+                    self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[buf_idx].copy()
+                    self.current_cmd_36_pol = self.gen_cmd_buffer_pol[buf_idx].copy()
 
         # 4. Assemble 510-D Tracker observation vector (sync empty-hand detour mask if active)
         trk_obj_pos = inp.obj_pos_b.astype(np.float32)

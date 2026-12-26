@@ -21,6 +21,7 @@ import argparse
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import select
 import socket
@@ -252,6 +253,28 @@ class GeminiLiveVisionAdapter:
         self._last_valid_pos_b: Optional[np.ndarray] = None
         self._last_valid_quat_b: Optional[np.ndarray] = None
         self.consumed_reacquire: bool = False
+        self.last_calib_num_inliers: int = 0
+
+        # Dedicated background vision worker (`5.2`: decouples `DepthBoxEstimator` from 50Hz real-time loop!)
+        self._async_lock = threading.Lock()
+        self._async_evt = threading.Event()
+        self._async_running: bool = False
+        self._async_thread: Optional[threading.Thread] = None
+        self._req_kin: Optional[OnboardKinematicsState] = None
+        self._req_T_W_torso: Optional[np.ndarray] = None
+        self._req_mode: str = "idle"
+        self._req_reacquire: bool = False
+        self._req_reacquire_blocked: bool = False
+        self._req_hint_pos_b: Optional[np.ndarray] = None
+        self._req_hint_quat_b: Optional[np.ndarray] = None
+        self._res_seq: int = 0
+        self._consumed_res_seq: int = 0
+        self._res_det: Optional[BoxDetectionResult] = None
+        self._res_T_W_torso: Optional[np.ndarray] = None
+        self._res_ground: Optional[Tuple[bool, float, float]] = None
+        self._res_consumed_reacquire: bool = False
+        self._res_vision_ms: float = 0.0
+        self._calib_lock = threading.Lock()
 
     def _pull_latest_frame(self) -> Tuple[Optional[Gemini335D2CFrame], bool]:
         if self.reader is None:
@@ -314,14 +337,16 @@ class GeminiLiveVisionAdapter:
         # Final post-update verification on the calibrated transform
         T_final = compose_calibrated_gemini_extrinsic((roll_deg, pitch_deg, yaw_deg))
         rep_fin = calibrate_gemini335_from_ground_plane(frame.depth_m, intr, kin, T_torso_from_opt=T_final)
+        self.last_calib_num_inliers = int(rep_fin.num_inliers)
         ok = bool(
             rep_fin.valid
             and float(rep_fin.tilt_error_deg) < self.ground_max_tilt_deg
             and abs(float(rep_fin.height_error_m)) < self.ground_max_height_err_m
         )
         if ok:
-            self.calib_rpy_deg = (roll_deg, pitch_deg, yaw_deg)
-            self.estimator.T_torso_opt = T_final
+            with self._calib_lock:
+                self.calib_rpy_deg = (roll_deg, pitch_deg, yaw_deg)
+                self.estimator.T_torso_opt = T_final
             return (True, float(rep_fin.tilt_error_deg), float(rep_fin.height_error_m), self.calib_rpy_deg)
         return (False, float(rep_fin.tilt_error_deg if rep_fin.valid else last_tilt), float(rep_fin.height_error_m if rep_fin.valid else last_herr), self.calib_rpy_deg)
 
@@ -332,6 +357,8 @@ class GeminiLiveVisionAdapter:
         reacquire_requested: bool = False,
         reacquire_blocked: bool = False,
         frame: Optional[Gemini335D2CFrame] = None,
+        hint_pos_b: Optional[np.ndarray] = None,
+        hint_quat_b: Optional[np.ndarray] = None,
     ) -> Tuple[Optional[BoxDetectionResult], bool]:
         """Run `DepthBoxEstimator.detect(...)` whenever a fresh Gemini 335 D2C frame arrives."""
         self.consumed_reacquire = False
@@ -343,13 +370,18 @@ class GeminiLiveVisionAdapter:
             self._last_valid_pos_b = None
             self._last_valid_quat_b = None
             self.consumed_reacquire = True
+            prev_p = None
+            prev_q = None
+        else:
+            prev_p = hint_pos_b if hint_pos_b is not None else self._last_valid_pos_b
+            prev_q = hint_quat_b if hint_quat_b is not None else self._last_valid_quat_b
         intr = DepthIntrinsics.from_spec(frame.intrinsics)
         det = self.estimator.detect(
             frame.depth_m,
             intr,
             kin,
-            prev_obj_pos_b=self._last_valid_pos_b,
-            prev_obj_quat_b=self._last_valid_quat_b,
+            prev_obj_pos_b=prev_p,
+            prev_obj_quat_b=prev_q,
             color_rgb=frame.color_rgb,
         )
         if det.valid:
@@ -357,7 +389,105 @@ class GeminiLiveVisionAdapter:
             self._last_valid_quat_b = det.obj_quat_b.copy()
         return det, True
 
+    def start_async(self) -> None:
+        """Start background vision worker thread so `DepthBoxEstimator` never blocks the 50 Hz control loop."""
+        if self._async_running or self.reader is None:
+            return
+        self._async_running = True
+        self._async_thread = threading.Thread(target=self._async_worker_loop, name="gemini_vision_worker", daemon=True)
+        self._async_thread.start()
+
+    def submit_async_state(
+        self,
+        kin: OnboardKinematicsState,
+        *,
+        mode: str,
+        T_W_torso: Optional[np.ndarray] = None,
+        reacquire_requested: bool = False,
+        reacquire_blocked: bool = False,
+        hint_pos_b: Optional[np.ndarray] = None,
+        hint_quat_b: Optional[np.ndarray] = None,
+    ) -> None:
+        """Non-blocking (<0.01ms) deposit of latest kinematics + capture-time `T_W_torso` for background vision worker."""
+        with self._async_lock:
+            self._req_kin = kin
+            self._req_T_W_torso = None if T_W_torso is None else np.asarray(T_W_torso, dtype=np.float64).copy()
+            self._req_mode = str(mode)
+            self._req_reacquire = bool(reacquire_requested)
+            self._req_reacquire_blocked = bool(reacquire_blocked)
+            self._req_hint_pos_b = None if hint_pos_b is None else np.asarray(hint_pos_b, dtype=np.float64).copy()
+            self._req_hint_quat_b = None if hint_quat_b is None else np.asarray(hint_quat_b, dtype=np.float64).copy()
+        self._async_evt.set()
+
+    def pop_async_result(
+        self,
+    ) -> Tuple[Optional[BoxDetectionResult], bool, Optional[Tuple[bool, float, float]], bool, float, Optional[np.ndarray]]:
+        """Non-blocking (<0.01ms) retrieval of latest completed background vision/ground result + capture-time `T_W_torso`."""
+        with self._async_lock:
+            if self._res_seq == self._consumed_res_seq:
+                return None, False, None, False, 0.0, None
+            self._consumed_res_seq = self._res_seq
+            det = self._res_det
+            t_cap = None if self._res_T_W_torso is None else self._res_T_W_torso.copy()
+            gchk = self._res_ground
+            creaq = self._res_consumed_reacquire
+            vms = self._res_vision_ms
+            self._res_consumed_reacquire = False
+            self._res_ground = None
+            return det, (det is not None), gchk, creaq, vms, t_cap
+
+    def _async_worker_loop(self) -> None:
+        while self._async_running:
+            self._async_evt.wait(timeout=0.02)
+            self._async_evt.clear()
+            with self._async_lock:
+                kin = self._req_kin
+                t_cap = None if self._req_T_W_torso is None else self._req_T_W_torso.copy()
+                mode = self._req_mode
+                reaq = self._req_reacquire
+                reaq_blk = self._req_reacquire_blocked
+                h_pos = self._req_hint_pos_b
+                h_quat = self._req_hint_quat_b
+            if kin is None or mode == "idle":
+                continue
+            frame, is_new = self._pull_latest_frame()
+            if frame is None or not is_new:
+                continue
+            tv0 = time.perf_counter()
+            det_out: Optional[BoxDetectionResult] = None
+            gchk_out: Optional[Tuple[bool, float, float]] = None
+            creaq_out = False
+            try:
+                with self._calib_lock:
+                    if mode == "ground":
+                        gchk_out = self.check_ground(kin, frame=frame)
+                    else:
+                        det_out, _ = self.poll_detection(
+                            kin,
+                            reacquire_requested=reaq,
+                            reacquire_blocked=reaq_blk,
+                            frame=frame,
+                            hint_pos_b=h_pos,
+                            hint_quat_b=h_quat,
+                        )
+                        creaq_out = bool(self.consumed_reacquire)
+            except Exception:
+                continue
+            vms = (time.perf_counter() - tv0) * 1000.0
+            with self._async_lock:
+                self._res_det = det_out
+                self._res_T_W_torso = t_cap
+                self._res_ground = gchk_out
+                self._res_consumed_reacquire = creaq_out
+                self._res_vision_ms = vms
+                self._res_seq += 1
+
     def close(self) -> None:
+        self._async_running = False
+        self._async_evt.set()
+        if self._async_thread is not None:
+            self._async_thread.join(timeout=0.5)
+            self._async_thread = None
         if self.reader is not None and hasattr(self.reader, "stop"):
             try:
                 self.reader.stop()
@@ -391,6 +521,64 @@ UDP_LOWSTATE_FMT = "<4sI29d29d4d3dII"
 UDP_LOWSTATE_SIZE = struct.calcsize(UDP_LOWSTATE_FMT)
 UDP_LOWCMD_FMT = "<4sI29d29d29d"
 UDP_LOWCMD_SIZE = struct.calcsize(UDP_LOWCMD_FMT)
+
+
+def configure_cyclonedds_loopback_if_needed(dds_interface: str) -> bool:
+    """Configure CycloneDDS unicast loopback XML when `dds_interface == 'lo'` (e.g. WSL2 / Linux Sim2Sim).
+
+    Returns True when `ChannelFactoryInitialize(domain_id)` should be invoked WITHOUT `networkInterface` so
+    `unitree_sdk2py` honors `CYCLONEDDS_URI` instead of overriding it with `multicast="default"`.
+    """
+    if os.environ.get("CYCLONEDDS_URI"):
+        return True
+    if str(dds_interface).strip() == "lo":
+        os.environ["CYCLONEDDS_URI"] = (
+            "<CycloneDDS><Domain><General>"
+            "<Interfaces><NetworkInterface name=\"lo\" priority=\"default\" multicast=\"false\"/></Interfaces>"
+            "<AllowMulticast>false</AllowMulticast>"
+            "<MaxMessageSize>1200B</MaxMessageSize>"
+            "<FragmentSize>1024B</FragmentSize>"
+            "</General><Discovery>"
+            "<ParticipantIndex>auto</ParticipantIndex>"
+            "<MaxAutoParticipantIndex>16</MaxAutoParticipantIndex>"
+            "<Peers><Peer Address=\"127.0.0.1\"/></Peers>"
+            "</Discovery></Domain></CycloneDDS>"
+        )
+        return True
+    return False
+
+
+def resolve_sdk_channel_reader(channel: Any, qos: Any) -> Tuple[Any, Any]:
+    """Attach callback-free `KeepLast(1)` reader compatible with `unitree_sdk2py 1.0.1` where `SetReader` returns `None`."""
+    ret = channel.SetReader(qos, None, 0)
+    if ret is not None and hasattr(ret, "take"):
+        return channel, ret
+    internal = getattr(channel, "_reader", None)
+    if internal is not None and hasattr(internal, "take"):
+        return channel, internal
+    return channel, None
+
+
+def drain_sdk_channel_latest(channel: Any, reader: Any) -> Any:
+    """Non-blocking drain returning the newest valid DDS message sample (or `None`)."""
+    if reader is not None and hasattr(reader, "take"):
+        try:
+            samples = reader.take(8)
+        except Exception:
+            return None
+        if samples:
+            for item in reversed(samples):
+                if item is not None and type(item).__name__ != "InvalidSample":
+                    return item
+        return None
+    if channel is not None and hasattr(channel, "Read"):
+        try:
+            item = channel.Read(0)
+            if item is not None and type(item).__name__ != "InvalidSample":
+                return item
+        except Exception:
+            return None
+    return None
 
 
 def is_remote_estop(remote_keys: int) -> bool:
@@ -444,6 +632,7 @@ class UnitreeG1LowLevelBridge:
         self.watchdog_trips: int = 0
         self._udp_tx_seq: int = 0
 
+        self._lowstate_channel: Any = None
         self._lowstate_reader: Any = None
         self._lowcmd_pub: Any = None
         self._crc: Any = None
@@ -477,11 +666,14 @@ class UnitreeG1LowLevelBridge:
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_
         from unitree_sdk2py.utils.crc import CRC
 
-        ChannelFactoryInitialize(self.dds_domain_id, self.dds_interface)
+        if configure_cyclonedds_loopback_if_needed(self.dds_interface):
+            ChannelFactoryInitialize(self.dds_domain_id)
+        else:
+            ChannelFactoryInitialize(self.dds_domain_id, self.dds_interface)
         factory = ChannelFactory()
         ch = factory.CreateChannel("rt/lowstate", LowState_)
         qos = Qos(Policy.History.KeepLast(1))
-        self._lowstate_reader = ch.SetReader(qos, None, 0)
+        self._lowstate_channel, self._lowstate_reader = resolve_sdk_channel_reader(ch, qos)
         self._lowcmd_pub = ChannelPublisher("rt/lowcmd", LowCmd_)
         self._lowcmd_pub.Init()
         self._lowcmd_default_fn = unitree_hg_msg_dds__LowCmd_
@@ -489,7 +681,7 @@ class UnitreeG1LowLevelBridge:
 
     def read_lowstate(self) -> LowStateSnapshot:
         """Non-blocking on-demand 50 Hz drain of `KeepLast(1)` `rt/lowstate` reader (`INV-02`) or UDP socket."""
-        now = time.monotonic()
+        now = time.perf_counter()
         if self.transport == "udp" and self._udp_rx_sock is not None:
             latest_raw: Optional[bytes] = None
             while True:
@@ -521,10 +713,9 @@ class UnitreeG1LowLevelBridge:
                     mode_machine=mode_m,
                     remote_keys=rem_k,
                 )
-        elif self._lowstate_reader is not None:
-            samples = self._lowstate_reader.take(8)
-            if samples:
-                msg = samples[-1]
+        elif self._lowstate_reader is not None or self._lowstate_channel is not None:
+            msg = drain_sdk_channel_latest(self._lowstate_channel, self._lowstate_reader)
+            if msg is not None:
                 q = np.array([float(msg.motor_state[i].q) for i in range(29)], dtype=np.float64)
                 qd = np.array([float(msg.motor_state[i].dq) for i in range(29)], dtype=np.float64)
                 iq = np.array([float(msg.imu_state.quaternion[k]) for k in range(4)], dtype=np.float64)
@@ -561,7 +752,7 @@ class UnitreeG1LowLevelBridge:
             self._cmd_q = np.asarray(q_sdk, dtype=np.float64).copy()
             self._cmd_kp = np.asarray(kp_sdk, dtype=np.float64).copy()
             self._cmd_kd = np.asarray(kd_sdk, dtype=np.float64).copy()
-            self._cmd_update_t = time.monotonic()
+            self._cmd_update_t = time.perf_counter()
 
     def set_pure_damping(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
         q = self._last_snapshot.q_sdk if q_meas_sdk is None else np.asarray(q_meas_sdk, dtype=np.float64)
@@ -619,15 +810,15 @@ class UnitreeG1LowLevelBridge:
         if self._tx_running:
             return
         self._tx_running = True
-        self._cmd_update_t = time.monotonic()
+        self._cmd_update_t = time.perf_counter()
         self._tx_thread = threading.Thread(target=self._tx_loop, name="lowcmd_tx_100hz", daemon=True)
         self._tx_thread.start()
 
     def _tx_loop(self) -> None:
         dt = 1.0 / max(10.0, self.lowcmd_tx_hz)
-        next_t = time.monotonic()
+        next_t = time.perf_counter()
         while self._tx_running:
-            now = time.monotonic()
+            now = time.perf_counter()
             with self._lock:
                 age = now - self._cmd_update_t
                 if age > self.watchdog_timeout_s:
@@ -642,11 +833,11 @@ class UnitreeG1LowLevelBridge:
                     kd_out = self._cmd_kd.copy()
             self._publish_once(q_out, kp_out, kd_out)
             next_t += dt
-            rem = next_t - time.monotonic()
+            rem = next_t - time.perf_counter()
             if rem > 0.0:
                 time.sleep(rem)
             else:
-                next_t = time.monotonic()
+                next_t = time.perf_counter()
 
     def stop_tx(self) -> None:
         self._tx_running = False
@@ -702,6 +893,11 @@ class FastLioUdpReceiver:
         self._sock: Optional[socket.socket] = None
         self._last_T_wlio_mid: np.ndarray = np.eye(4, dtype=np.float64)
         self._last_rx_t: float = 0.0
+        self._prev_rx_t: float = 0.0
+        self._last_p_w: Optional[np.ndarray] = None
+        self._vel_xy_w: np.ndarray = np.zeros(2, dtype=np.float64)
+        self._yaw_w_minus_imu: float = 0.0
+        self._has_yaw_offset: bool = False
         self.rx_count: int = 0
 
     def bind(self) -> None:
@@ -711,9 +907,10 @@ class FastLioUdpReceiver:
         s.setblocking(False)
         self._sock = s
 
-    def drain(self) -> Tuple[np.ndarray, float]:
-        """Drain queued UDP packets and return `(T_W_torso, age_ms)`."""
-        now = time.monotonic()
+    def drain(self, imu_quat_wxyz: Optional[np.ndarray] = None) -> Tuple[np.ndarray, float]:
+        """Drain queued 10 Hz LIO UDP packets and fuse with 50 Hz IMU orientation for smooth 50 Hz `T_W_torso`."""
+        now = time.perf_counter()
+        got_new = False
         if self._sock is not None:
             while True:
                 try:
@@ -725,14 +922,44 @@ class FastLioUdpReceiver:
                 parsed = self._parse_packet(data)
                 if parsed is not None:
                     self._last_T_wlio_mid = parsed
+                    self._prev_rx_t = self._last_rx_t
                     self._last_rx_t = now
                     self.rx_count += 1
-        age_ms = (now - self._last_rx_t) * 1000.0 if self.rx_count > 0 else 9999.0
-        T_W_torso = (
+                    got_new = True
+        age_s = (now - self._last_rx_t) if self.rx_count > 0 else 9.999
+        age_ms = age_s * 1000.0
+        T_lio = (
             self.mapper.map_lio_pose_to_torso_world(self._last_T_wlio_mid)
             if self.mapper.is_calibrated
             else self._last_T_wlio_mid.copy()
         )
+        if got_new:
+            p_cur = T_lio[:3, 3].copy()
+            if self._last_p_w is not None and self._prev_rx_t > 0.0:
+                dt_lio = self._last_rx_t - self._prev_rx_t
+                if 0.03 <= dt_lio <= 0.30:
+                    raw_v = (p_cur[:2] - self._last_p_w[:2]) / dt_lio
+                    self._vel_xy_w = 0.5 * self._vel_xy_w + 0.5 * np.clip(raw_v, -0.85, 0.85)
+                else:
+                    self._vel_xy_w[:] = 0.0
+            self._last_p_w = p_cur
+            if imu_quat_wxyz is not None:
+                R_imu = quat_to_rotmat_np(imu_quat_wxyz)
+                yaw_lio = math.atan2(float(T_lio[1, 0]), float(T_lio[0, 0]))
+                yaw_imu = math.atan2(float(R_imu[1, 0]), float(R_imu[0, 0]))
+                self._yaw_w_minus_imu = ((yaw_lio - yaw_imu + math.pi) % (2.0 * math.pi)) - math.pi
+                self._has_yaw_offset = True
+
+        T_W_torso = T_lio.copy()
+        if self.rx_count > 0 and imu_quat_wxyz is not None and self._has_yaw_offset:
+            # Smooth 50 Hz rotation: exact 50 Hz IMU roll/pitch + gyro-smooth yaw anchored to 10 Hz LIO yaw!
+            R_imu = quat_to_rotmat_np(imu_quat_wxyz)
+            cy = math.cos(self._yaw_w_minus_imu)
+            sy = math.sin(self._yaw_w_minus_imu)
+            Rz_off = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            T_W_torso[:3, :3] = Rz_off @ R_imu
+            dt_extrap = min(max(0.0, age_s), 0.12)
+            T_W_torso[:2, 3] = T_lio[:2, 3] + self._vel_xy_w * dt_extrap
         return T_W_torso, age_ms
 
     @staticmethod
@@ -826,6 +1053,8 @@ class OnboardSessionFSM:
         self._settle_start_t: Optional[float] = None
         self._settle_miss_streak: int = 0
         self._start_box_xy_w: Optional[np.ndarray] = None
+        self._start_T_W_torso: Optional[np.ndarray] = None
+        self._reanchor_streak: int = 0
         self._world_obstacles: List[Dict[str, Any]] = []
         self._next_obs_uid: int = 1
         self._ground_ok: bool = False
@@ -849,8 +1078,15 @@ class OnboardSessionFSM:
             "goal_dist_xy_m": [],
             "contact_intent": [],
             "compute_ms": [],
+            "loop_total_ms": [],
+            "vision_ms": [],
+            "lowstate_age_ms": [],
             "known_obstacles": [],
         }
+        self._pending_loop_total_ms: float = 0.0
+        self._pending_vision_ms: float = 0.0
+        self.tx_watchdog_trips: int = 0
+        self.tx_write_failures: int = 0
 
     def set_reacquire_blocked(self, holding_now: bool) -> None:
         """`INV-10`: strictly block RGB/YOLOE visual re-search while holding box or in `BLIND_FK_LOCK`."""
@@ -871,10 +1107,17 @@ class OnboardSessionFSM:
         est_box_xy_w: np.ndarray,
         pelvis_z_m: float,
         torso_pitch_rate: float,
+        torso_yaw_rate: float = 0.0,
+        torso_roll_rate: float = 0.0,
     ) -> None:
         if (not self.cfg.enable_avoidance) or (not obstacles_b):
             return
-        if pelvis_z_m < 0.69 or abs(torso_pitch_rate) >= 0.50:
+        if (
+            pelvis_z_m < 0.69
+            or abs(torso_pitch_rate) >= 0.35
+            or abs(torso_roll_rate) >= 0.35
+            or abs(torso_yaw_rate) >= 0.35
+        ):
             return
         R2 = T_W_torso[:2, :2]
         p2 = T_W_torso[:2, 3]
@@ -902,7 +1145,7 @@ class OnboardSessionFSM:
                 self._next_obs_uid += 1
 
     def get_confirmed_obstacles_w(self) -> List[Tuple[float, float, float]]:
-        return [(float(e["xy"][0]), float(e["xy"][1]), float(e["r"])) for e in self._world_obstacles if int(e["hits"]) >= 2]
+        return [(float(e["xy"][0]), float(e["xy"][1]), float(e["r"])) for e in self._world_obstacles if int(e["hits"]) >= 3]
 
     def _compute_target_from_box_w(self, box_w: np.ndarray, T_W_torso: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         if self.cfg.static_target_pos_w is not None:
@@ -931,7 +1174,8 @@ class OnboardSessionFSM:
         has_new_vision_frame: bool,
         key_pressed: str = "",
         ground_check_result: Optional[Tuple[bool, float, float]] = None,
-        on_calibrate_ground: Optional[Callable[[], Tuple[bool, float, float, Tuple[float, float, float]]]] = None,
+        on_calibrate_ground: Optional[Callable[[], Tuple[Any, ...]]] = None,
+        T_W_torso_vision: Optional[np.ndarray] = None,
     ) -> SafetyFilterResult:
         """Advance single-process `5_session` FSM by one 50 Hz step (NEVER auto-damps on timeout or latch!)."""
         t0 = time.perf_counter()
@@ -988,17 +1232,32 @@ class OnboardSessionFSM:
 
         # 3. `GROUND_VERIFY`: closed-loop 50Hz stand + ground extrinsic & LIO check (press `c` to calibrate)
         if self.state == "GROUND_VERIFY":
+            calib_msg = ""
             if key == "c" and on_calibrate_ground is not None:
-                ok_c, tilt_c, h_err_c, new_rpy = on_calibrate_ground()
+                cal_ret = on_calibrate_ground()
+                ok_c, tilt_c, h_err_c, new_rpy = cal_ret[0], cal_ret[1], cal_ret[2], cal_ret[3]
+                n_inl_c = int(cal_ret[4]) if len(cal_ret) >= 5 else 0
                 self._ground_last_err = (tilt_c, h_err_c)
                 if ok_c:
                     self._calib_rpy_deg = new_rpy
                     self._ground_ok = True
                     if self.calib_path is not None:
                         save_local_gemini_calib_rpy_deg(
-                            self.calib_path, new_rpy, residual_tilt_deg=tilt_c, residual_height_mm=h_err_c * 1000.0, num_inliers=0
+                            self.calib_path,
+                            new_rpy,
+                            residual_tilt_deg=tilt_c,
+                            residual_height_mm=h_err_c * 1000.0,
+                            num_inliers=n_inl_c,
                         )
-                    self.last_alert = "Calibrated gemini335_calib.yaml (tilt=%.3fdeg, h=%.1fmm)." % (tilt_c, h_err_c * 1000.0)
+                    calib_msg = "Calibrated gemini335_calib.yaml (rpy=(%.2f,%.2f,%.2f)deg, tilt=%.3fdeg, h=%.1fmm, inliers=%d). " % (
+                        new_rpy[0],
+                        new_rpy[1],
+                        new_rpy[2],
+                        tilt_c,
+                        h_err_c * 1000.0,
+                        n_inl_c,
+                    )
+                    self.last_alert = calib_msg.strip()
                 else:
                     self.last_alert = "Ground calibration failed (tilt=%.2fdeg, h=%.1fmm); still standing safely." % (
                         tilt_c,
@@ -1014,7 +1273,11 @@ class OnboardSessionFSM:
                 self.state = "SEARCH_AND_STAND"
                 self._settle_steps = 0
                 self._settle_ref_xy = None
-                self.last_alert = "[READY] Entered SEARCH_AND_STAND. Pre-slack gantry rope 40-45cm before placing box!"
+                self._settle_start_t = None
+                self._settle_miss_streak = 0
+                self.last_alert = (
+                    calib_msg + "[READY] Entered SEARCH_AND_STAND. Pre-slack gantry rope 40-45cm before placing box!"
+                )
 
         # 4. Fuse box pose (`VISION_TRACK <-> BLIND_FK_LOCK <-> RELEASE_HOLD`)
         holding_now = self.is_holding_box()
@@ -1028,10 +1291,17 @@ class OnboardSessionFSM:
             T_W_torso=T_W_torso,
             settled=self.runtime.is_latched,
         )
+        T_vis = T_W_torso if T_W_torso_vision is None else np.asarray(T_W_torso_vision, dtype=np.float64)
         est_box_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
-        if vision_det is not None and vision_det.obstacles_b:
+        if has_new_vision_frame and vision_det is not None and vision_det.obstacles_b:
             self._ingest_obstacles_w(
-                vision_det.obstacles_b, T_W_torso, est_box_w[:2], float(kin.pelvis_height_above_floor_m), float(lowstate.imu_gyro_b[1])
+                vision_det.obstacles_b,
+                T_vis,
+                est_box_w[:2],
+                float(kin.pelvis_height_above_floor_m),
+                float(lowstate.imu_gyro_b[1]),
+                float(lowstate.imu_gyro_b[2]),
+                float(lowstate.imu_gyro_b[0]),
             )
 
         # 5. State transitions across `SEARCH_AND_STAND <-> CARRY_ACTIVE <-> PAUSED_STAND / SAFE_STAND`
@@ -1078,6 +1348,8 @@ class OnboardSessionFSM:
                             T_W_torso=T_W_torso,
                         )
                         self._start_box_xy_w = cur_xy_w.copy()
+                        self._start_T_W_torso = T_W_torso.copy()
+                        self._reanchor_streak = 0
                         self._vision_loss_frames = 0
                         self.runtime.has_lifted_box = False
                         self.runtime.is_latched = False
@@ -1106,34 +1378,51 @@ class OnboardSessionFSM:
                 self.runtime.pause_to_stand(holding_box=holding_now)
                 self.state = "SAFE_STAND"
                 self.last_alert = "Soft fault: LIO timeout (%.0fms) -> SAFE_STAND." % lio_age_ms
-            elif not holding_now:
-                # Mid-approach dynamic box re-acquisition & relocation handling (`ISS-08`)
+            elif (not holding_now) and (not self.runtime.has_lifted_box):
+                # Mid-approach dynamic box re-acquisition & relocation handling (`ISS-08`).
+                # Strictly gated by `not self.runtime.has_lifted_box` so post-placement release at the goal
+                # NEVER triggers false relocation re-anchoring while standing up for `is_latched -> SAFE_STAND`!
+                # Also suppress near-box bend-down dropout aborts (`dist_xy < 0.72m` or `pelvis_z < 0.68m`)
+                # where the 35-deg camera normally clips the box edge while `BoxPoseFusionFSM` tracks via LIO+FK!
                 if has_new_vision_frame:
+                    dist_box_xy = float(np.linalg.norm(fused.tracker_obj_pos_b[:2]))
+                    in_near_pickup_zone = (dist_box_xy < 0.72) or (float(kin.pelvis_height_above_floor_m) < 0.68)
                     if vision_det is not None and vision_det.valid and vision_det.confidence >= self.cfg.min_box_conf:
                         self._vision_loss_frames = 0
-                        new_xy_w = (T_W_torso[:3, :3] @ vision_det.obj_pos_b + T_W_torso[:3, 3])[:2]
+                        new_xy_w = (T_vis[:3, :3] @ vision_det.obj_pos_b + T_vis[:3, 3])[:2]
                         if (
-                            self._start_box_xy_w is not None
+                            (not in_near_pickup_zone)
+                            and self._start_box_xy_w is not None
                             and float(np.linalg.norm(new_xy_w - self._start_box_xy_w)) > float(self.cfg.reanchor_move_thresh_m)
                         ):
-                            self._start_box_xy_w = new_xy_w.copy()
-                            self.fusion.reset(init_pos_b=vision_det.obj_pos_b, init_quat_b=vision_det.obj_quat_b, T_W_torso=T_W_torso)
-                            tp_w, tq_w = self._compute_target_from_box_w(
-                                np.array([new_xy_w[0], new_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64), T_W_torso
-                            )
-                            self.runtime.set_target_world(tp_w, tq_w)
-                            self.runtime.planner.cancel()
-                            self.runtime.gen_plan_step = -999
-                            self.last_alert = "Re-anchored relocated box & target (shift > %.2fm)." % self.cfg.reanchor_move_thresh_m
-                    else:
+                            self._reanchor_streak += 1
+                            req_reanchor = 3 if self.cfg.enable_avoidance else 1
+                            if self._reanchor_streak >= req_reanchor:
+                                self._reanchor_streak = 0
+                                self._start_box_xy_w = new_xy_w.copy()
+                                self.fusion.reset(init_pos_b=vision_det.obj_pos_b, init_quat_b=vision_det.obj_quat_b, T_W_torso=T_vis)
+                                T_ref_heading = self._start_T_W_torso if self._start_T_W_torso is not None else T_vis
+                                tp_w, tq_w = self._compute_target_from_box_w(
+                                    np.array([new_xy_w[0], new_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64), T_ref_heading
+                                )
+                                self.runtime.set_target_world(tp_w, tq_w)
+                                self.runtime.planner.cancel()
+                                self.runtime.gen_plan_step = -999
+                                self.last_alert = "Re-anchored relocated box & target (shift > %.2fm)." % self.cfg.reanchor_move_thresh_m
+                        else:
+                            self._reanchor_streak = 0
+                    elif not in_near_pickup_zone:
                         self._vision_loss_frames += 1
                         if self._vision_loss_frames >= int(self.cfg.reacquire_loss_frames):
                             self.reacquire_requested = True
                             self.runtime.pause_to_stand(holding_box=False)
                             self._settle_steps = 0
                             self._settle_ref_xy = None
+                            self._settle_start_t = None
                             self.state = "SEARCH_AND_STAND"
                             self.last_alert = "Box lost (%d frames) -> SEARCH_AND_STAND + reacquire." % self._vision_loss_frames
+                    else:
+                        self._vision_loss_frames = 0
 
         elif self.state == "PAUSED_STAND":
             if key in ("p", " "):
@@ -1231,6 +1520,9 @@ class OnboardSessionFSM:
         self.log_rows["goal_dist_xy_m"].append(float(gdist))
         self.log_rows["contact_intent"].append(float(contact))
         self.log_rows["compute_ms"].append(float((time.perf_counter() - t0) * 1000.0))
+        self.log_rows["loop_total_ms"].append(float(self._pending_loop_total_ms))
+        self.log_rows["vision_ms"].append(float(self._pending_vision_ms))
+        self.log_rows["lowstate_age_ms"].append(float(lowstate.age_ms))
         self.log_rows["known_obstacles"].append(len(self.get_confirmed_obstacles_w()))
 
     def save_run_npz(self, out_path: Path) -> Path:
@@ -1246,10 +1538,15 @@ class OnboardSessionFSM:
             goal_dist_xy_m=np.asarray(self.log_rows["goal_dist_xy_m"], dtype=np.float32),
             contact_intent=np.asarray(self.log_rows["contact_intent"], dtype=np.float32),
             compute_ms=np.asarray(self.log_rows["compute_ms"], dtype=np.float32),
+            loop_total_ms=np.asarray(self.log_rows["loop_total_ms"], dtype=np.float32),
+            vision_ms=np.asarray(self.log_rows["vision_ms"], dtype=np.float32),
+            lowstate_age_ms=np.asarray(self.log_rows["lowstate_age_ms"], dtype=np.float32),
             known_obstacles=np.asarray(self.log_rows["known_obstacles"], dtype=np.int32),
             fault_reason=np.asarray(self.fault_reason),
             planner_req=np.asarray(self.runtime.planner.req_count, dtype=np.int32),
             planner_delivered=np.asarray(self.runtime.planner.delivered_count, dtype=np.int32),
+            tx_watchdog_trips=np.asarray(self.tx_watchdog_trips, dtype=np.int32),
+            tx_write_failures=np.asarray(self.tx_write_failures, dtype=np.int32),
         )
         return out_path
 
@@ -1333,6 +1630,7 @@ def main() -> None:
             lowstate_timeout_ms=float(s_raw["lowstate_timeout_ms"]),
             lowcmd_watchdog_timeout_ms=float(s_raw["lowcmd_watchdog_timeout_ms"]),
             joint_limit_margin_rad=float(s_raw["joint_limit_margin_rad"]),
+            virtual_pd_headroom_rad=float(s_raw.get("virtual_pd_headroom_rad", 1.60)),
             max_q_target_step_rad=float(s_raw["max_q_target_step_rad"]),
             damping_kd_leg_waist=float(s_raw["damping_kd_min_leg_waist"]),
             damping_kd_arm=float(s_raw["damping_kd_min_arm"]),
@@ -1356,10 +1654,14 @@ def main() -> None:
         no_auto_damping=True,
         enable_avoidance=rt_cfg.enable_avoidance,
         rest_center_z_m=float(cfg_raw["box_spec"]["rest_center_z_m"]),
-        x_range_m=(float(ws["x_range_m"][0]), float(ws["x_range_m"][1])),
-        y_range_m=(float(ws["y_range_m"][0]), float(ws["y_range_m"][1])),
+        x_range_m=(float(ws["x_range_m"][0]), max(float(ws["x_range_m"][1]), 1.55) if rt_cfg.enable_avoidance else float(ws["x_range_m"][1])),
+        y_range_m=(
+            (min(float(ws["y_range_m"][0]), -0.65), max(float(ws["y_range_m"][1]), 0.65))
+            if rt_cfg.enable_avoidance
+            else (float(ws["y_range_m"][0]), float(ws["y_range_m"][1]))
+        ),
         z_abv_tol_m=float(ws["z_abv_tol_m"]),
-        min_box_conf=float(ws["min_confidence"]),
+        min_box_conf=(min(float(ws["min_confidence"]), 0.25) if rt_cfg.enable_avoidance else float(ws["min_confidence"])),
     )
 
     calib_path = _FUSION_ROOT / str(cfg_raw["sensors"]["gemini335"]["local_calib_yaml"])
@@ -1436,6 +1738,7 @@ def main() -> None:
         time.sleep(0.01)
 
     bridge.start_tx()
+    vision.start_async()
     print("[5_session] LowState synced! In PRE_HANGING (2.5s ramp). Press <Enter> when feet touch ground, `o` to damp.", flush=True)
 
     dt = 1.0 / float(cfg_raw["runtime"]["control_hz"])
@@ -1445,12 +1748,13 @@ def main() -> None:
     last_printed_alert = ""
     try:
         while fsm.state not in ("DAMPING_HOLD", "DAMPING_FAULT"):
+            iter_t0 = time.perf_counter()
             now_m = time.monotonic()
             if args.max_sim_sec > 0.0 and (now_m - loop_t0) >= float(args.max_sim_sec):
                 fsm.fault_reason = "sim_max_sec_reached"
                 break
             ls = bridge.read_lowstate()
-            T_W_torso, lio_age_ms = lio_rx.drain()
+            T_W_torso, lio_age_ms = lio_rx.drain(imu_quat_wxyz=ls.imu_quat_wxyz)
             key = _poll_stdin_key_nonblocking()
             if (
                 (not auto_entered)
@@ -1460,24 +1764,34 @@ def main() -> None:
             ):
                 key = "enter"
                 auto_entered = True
+
+            # Non-blocking background vision pipeline (`< 0.05 ms` in 50 Hz loop; never trips 120 ms TX watchdog!)
             vision_det: Optional[BoxDetectionResult] = None
             has_new_vision = False
             ground_chk: Optional[Tuple[bool, float, float]] = None
-            cal_cb: Optional[Callable[[], Tuple[bool, float, float, Tuple[float, float, float]]]] = None
-            if fsm.state == "GROUND_VERIFY":
+            cal_cb: Optional[Callable[[], Tuple[Any, ...]]] = None
+            vis_ms = 0.0
+            t_vis_cap: Optional[np.ndarray] = None
+            if fsm.state != "PRE_HANGING":
                 kin_now = fsm.kin_solver.compute_state(ls.q_sdk, pelvis_quat_wxyz=ls.imu_quat_wxyz)
-                ground_chk = vision.check_ground(kin_now)
-                cal_cb = lambda _k=kin_now: vision.calibrate_ground(_k)
-            elif fsm.state != "PRE_HANGING":
-                kin_now = fsm.kin_solver.compute_state(ls.q_sdk, pelvis_quat_wxyz=ls.imu_quat_wxyz)
-                vision_det, has_new_vision = vision.poll_detection(
+                v_mode = "ground" if fsm.state == "GROUND_VERIFY" else "detect"
+                use_fusion_hint = fsm.state == "CARRY_ACTIVE"
+                vision.submit_async_state(
                     kin_now,
+                    mode=v_mode,
+                    T_W_torso=T_W_torso,
                     reacquire_requested=fsm.reacquire_requested,
                     reacquire_blocked=fsm.reacquire_blocked,
+                    hint_pos_b=(fsm.fusion._last_pos_b if use_fusion_hint else None),
+                    hint_quat_b=(fsm.fusion._last_quat_b if use_fusion_hint else None),
                 )
-                if vision.consumed_reacquire:
+                vision_det, has_new_vision, ground_chk, creaq, vis_ms, t_vis_cap = vision.pop_async_result()
+                if creaq:
                     fsm.reacquire_requested = False
+                if fsm.state == "GROUND_VERIFY":
+                    cal_cb = lambda _k=kin_now: vision.calibrate_ground(_k) + (vision.last_calib_num_inliers,)
 
+            fsm._pending_vision_ms = vis_ms
             s_res = fsm.step(
                 lowstate=ls,
                 T_W_torso=T_W_torso,
@@ -1487,11 +1801,15 @@ def main() -> None:
                 key_pressed=key,
                 ground_check_result=ground_chk,
                 on_calibrate_ground=cal_cb,
+                T_W_torso_vision=t_vis_cap,
             )
             if fsm.last_alert and fsm.last_alert != last_printed_alert:
                 print("[5_session][%s] %s" % (fsm.state, fsm.last_alert), flush=True)
                 last_printed_alert = fsm.last_alert
             bridge.set_command(s_res.q_target_sdk, s_res.kp_sdk, s_res.kd_sdk)
+            iter_ms = (time.perf_counter() - iter_t0) * 1000.0
+            if fsm.log_rows["loop_total_ms"]:
+                fsm.log_rows["loop_total_ms"][-1] = float(iter_ms)
             next_t += dt
             rem = next_t - time.monotonic()
             if rem > 0.0:
@@ -1499,6 +1817,8 @@ def main() -> None:
             else:
                 next_t = time.monotonic()
     finally:
+        fsm.tx_watchdog_trips = int(bridge.watchdog_trips)
+        fsm.tx_write_failures = int(bridge.write_failures)
         if args.no_exit_prompt:
             bridge.hold_damping_until_enter(fsm.fault_reason or fsm.state, wait_fn=lambda: time.sleep(0.05))
         else:

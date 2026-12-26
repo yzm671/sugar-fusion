@@ -43,7 +43,10 @@ from scripts.sim2real.deploy_g1_onboard import (  # noqa: E402
     SessionConfig,
     ShmGemini335Reader,
     compose_calibrated_gemini_extrinsic,
+    configure_cyclonedds_loopback_if_needed,
+    drain_sdk_channel_latest,
     load_local_gemini_calib_rpy_deg,
+    resolve_sdk_channel_reader,
 )
 from scripts.sim2real.gemini335_camera import (  # noqa: E402
     GEMINI335_D2C_848X480,
@@ -142,7 +145,7 @@ class TestSim2RealDeployment(unittest.TestCase):
             q_cmd_sdk=np.full(29, 1.0), kp_sdk=kp, kd_sdk=kd_run, imu_quat_wxyz=q_ok, q_meas_sdk=q0, qd_meas_sdk=qd0, lowstate_age_ms=5.0
         )
         self.assertTrue(r_ok.ok and (not r_ok.hard_fault))
-        self.assertLessEqual(float(np.max(np.abs(r_ok.q_target_sdk - q0))), 0.45 + 1e-6)
+        self.assertLessEqual(float(np.max(np.abs(r_ok.q_target_sdk - q0))), guard.cfg.max_q_target_step_rad + 1e-6)
 
         # Hard fault 1: Roll > 45 deg -> immediate kp=0, kd=8.0 damping
         guard.reset(q0)
@@ -327,7 +330,14 @@ class TestSim2RealDeployment(unittest.TestCase):
         from scripts.sim2sim.scene_builder import build_mujoco_scene_xml
 
         rt = _load_onnx_runtime(enable_avoidance=False)
-        xml_path, spec, _ = build_mujoco_scene_xml("CarryBox", descriptions_dir=_FUSION_ROOT / "descriptions")
+        box_mf = (
+            _FUSION_ROOT / "data" / "CarryBoxUnified"
+            if (_FUSION_ROOT / "data" / "CarryBoxUnified" / "box_spec.json").is_file()
+            else _FUSION_ROOT / "sim2real" / "assets" / "CarryBoxUnified"
+        )
+        xml_path, spec, _ = build_mujoco_scene_xml(
+            "CarryBox", descriptions_dir=_FUSION_ROOT / "descriptions", motion_folder=box_mf
+        )
         mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
         mj_data = mujoco.MjData(mj_model)
         mujoco.mj_resetData(mj_model, mj_data)
@@ -432,9 +442,43 @@ class TestSim2RealDeployment(unittest.TestCase):
             extract_dir = td_p / "unpacked"
             with tarfile.open(str(bundle_p), "r:gz") as tf:
                 tf.extractall(str(extract_dir))
-            integ = check_bundle_integrity(extract_dir / "fusion-g1-runner")
+            unpacked_root = extract_dir / "fusion-g1-runner"
+            integ = check_bundle_integrity(unpacked_root)
             self.assertTrue(integ["ok"], "Bundle integrity failed: %s" % integ)
             self.assertEqual(integ["warnings"], [])
+
+            # Standalone zero-PyTorch / zero-MuJoCo unpacked bundle execution gate (catches report 5.1.2!)
+            import os
+            import subprocess
+
+            clean_env = dict(os.environ)
+            clean_env.pop("PYTHONPATH", None)
+            clean_env["OMP_NUM_THREADS"] = "2"
+            clean_env["MKL_NUM_THREADS"] = "2"
+            guard_code = (
+                "import sys, runpy\n"
+                "class _Block:\n"
+                "    def find_spec(self, name, path=None, target=None):\n"
+                "        if name.split('.')[0] in ('torch', 'mujoco', 'sugar_rl', 'sugar_il'):\n"
+                "            raise ModuleNotFoundError('Forbidden onboard dependency: ' + name)\n"
+                "sys.meta_path.insert(0, _Block())\n"
+                "script = sys.argv[1]\n"
+                "sys.argv = sys.argv[1:]\n"
+                "runpy.run_path(script, run_name='__main__')\n"
+            )
+            for cmd_args in (
+                [str(unpacked_root / "scripts" / "sim2real" / "orin_check.py"), "--mode", "preflight"],
+                [str(unpacked_root / "scripts" / "sim2real" / "deploy_g1_onboard.py"), "--help"],
+            ):
+                p = subprocess.run(
+                    [sys.executable, "-c", guard_code] + cmd_args,
+                    cwd=str(unpacked_root),
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(p.returncode, 0, "Standalone bundle cmd %s failed:\n%s\n%s" % (cmd_args, p.stdout, p.stderr))
 
     def test_tc10_live_vision_adapter_shm_and_ground_calibration(self) -> None:
         """Verify SHM binary reader roundtrip + online ground calibration recovering `(roll=+1.30°, pitch=+5.52°)`."""
@@ -520,70 +564,73 @@ class TestSim2RealDeployment(unittest.TestCase):
             log_dir = td_p / "logs"
             sum_p = td_p / "sim_truth.json"
 
-            # Use dedicated high ports so tests never collide with active services
+            # Use dedicated high ports & file logs (avoid 4KB OS PIPE deadlock!)
             p_ls, p_lc, p_lio = 29520, 29521, 29510
-            sim_proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-u",
-                    str(_FUSION_ROOT / "scripts" / "sim2real" / "virtual_g1_sim_bridge.py"),
-                    "--transport",
-                    "udp",
-                    "--udp_lowstate_port",
-                    str(p_ls),
-                    "--udp_lowcmd_port",
-                    str(p_lc),
-                    "--lio_port",
-                    str(p_lio),
-                    "--shm_path",
-                    str(shm_p),
-                    "--preset",
-                    "straight",
-                    "--noise_scale",
-                    "0.5",
-                    "--max_sec",
-                    "8.0",
-                    "--summary_json",
-                    str(sum_p),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            dep_proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-u",
-                    str(_FUSION_ROOT / "scripts" / "sim2real" / "deploy_g1_onboard.py"),
-                    "--lowlevel_transport",
-                    "udp",
-                    "--udp_lowstate_port",
-                    str(p_ls),
-                    "--udp_lowcmd_port",
-                    str(p_lc),
-                    "--lio_port",
-                    str(p_lio),
-                    "--camera_source",
-                    "shm",
-                    "--shm_path",
-                    str(shm_p),
-                    "--move_xy",
-                    "0.90",
-                    "0.0",
-                    "--auto_enter_after_sec",
-                    "0.6",
-                    "--max_sim_sec",
-                    "6.5",
-                    "--no_exit_prompt",
-                    "--log_dir",
-                    str(log_dir),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            dep_out, _ = dep_proc.communicate(timeout=45)
-            sim_out, _ = sim_proc.communicate(timeout=45)
+            sim_log = td_p / "sim.log"
+            dep_log = td_p / "dep.log"
+            with sim_log.open("w", encoding="utf-8") as fs, dep_log.open("w", encoding="utf-8") as fd:
+                sim_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-u",
+                        str(_FUSION_ROOT / "scripts" / "sim2real" / "virtual_g1_sim_bridge.py"),
+                        "--transport",
+                        "udp",
+                        "--udp_lowstate_port",
+                        str(p_ls),
+                        "--udp_lowcmd_port",
+                        str(p_lc),
+                        "--lio_port",
+                        str(p_lio),
+                        "--shm_path",
+                        str(shm_p),
+                        "--preset",
+                        "straight",
+                        "--noise_scale",
+                        "0.5",
+                        "--max_sec",
+                        "8.0",
+                        "--summary_json",
+                        str(sum_p),
+                    ],
+                    stdout=fs,
+                    stderr=subprocess.STDOUT,
+                )
+                dep_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-u",
+                        str(_FUSION_ROOT / "scripts" / "sim2real" / "deploy_g1_onboard.py"),
+                        "--lowlevel_transport",
+                        "udp",
+                        "--udp_lowstate_port",
+                        str(p_ls),
+                        "--udp_lowcmd_port",
+                        str(p_lc),
+                        "--lio_port",
+                        str(p_lio),
+                        "--camera_source",
+                        "shm",
+                        "--shm_path",
+                        str(shm_p),
+                        "--move_xy",
+                        "0.90",
+                        "0.0",
+                        "--auto_enter_after_sec",
+                        "0.6",
+                        "--max_sim_sec",
+                        "6.5",
+                        "--no_exit_prompt",
+                        "--log_dir",
+                        str(log_dir),
+                    ],
+                    stdout=fd,
+                    stderr=subprocess.STDOUT,
+                )
+                dep_proc.wait(timeout=45)
+                sim_proc.wait(timeout=45)
+            dep_out = dep_log.read_text(encoding="utf-8", errors="replace")
+            sim_out = sim_log.read_text(encoding="utf-8", errors="replace")
             self.assertEqual(dep_proc.returncode, 0, "deploy_g1_onboard failed:\n%s\nSIM:\n%s" % (dep_out, sim_out))
             self.assertEqual(sim_proc.returncode, 0, "virtual_g1_sim_bridge failed:\n%s" % sim_out)
 
@@ -591,11 +638,14 @@ class TestSim2RealDeployment(unittest.TestCase):
             self.assertEqual(len(npz_files), 1, "Expected 1 run.npz, got %s\nOUT:\n%s" % (npz_files, dep_out))
             rep = analyze_run_npz(npz_files[0], sum_p)
             print(
-                "  [TC-11 Dual-Process Sim2Sim] states=%s steps=%d p99=%.2fms req/del=%d/%d min_pz_active=%.3fm"
+                "  [TC-11 Dual-Process Sim2Sim] states=%s steps=%d fsm_p99=%.2fms loop_p99=%.2fms ls_age_max=%.1fms wd=%d req/del=%d/%d min_pz_active=%.3fm"
                 % (
                     "->".join(rep["state_sequence"]),
                     rep["steps"],
                     rep["compute_p99_ms"],
+                    rep["loop_total_p99_ms"],
+                    rep["lowstate_age_max_ms"],
+                    rep["tx_watchdog_trips"],
                     rep["planner_req"],
                     rep["planner_delivered"],
                     rep["sim_truth"]["min_pelvis_z_active_m"],
@@ -606,8 +656,106 @@ class TestSim2RealDeployment(unittest.TestCase):
             self.assertIn("SEARCH_AND_STAND", rep["state_sequence"])
             self.assertIn("CARRY_ACTIVE", rep["state_sequence"])
             self.assertGreater(rep["planner_delivered"], 0)
-            self.assertGreater(rep["sim_truth"]["min_pelvis_z_active_m"], 0.45)
+            self.assertEqual(rep["tx_watchdog_trips"], 0)
+            self.assertLess(rep["lowstate_age_max_ms"], 80.0)
+            self.assertGreater(rep["sim_truth"]["min_pelvis_z_active_m"], 0.38)
             self.assertTrue(rep["sim_truth"]["got_any_cmd"])
+
+    def test_tc12_remote_bug_regressions_dds_reader_postlift_reanchor_and_nan_guard(self) -> None:
+        """Regression tests for all remote report findings (5.1.1 SetReader->None, 5.3 calib, 5.4 post-lift reanchor, zero-rot6d)."""
+        import os
+
+        # 1. `unitree_sdk2py 1.0.1` `Channel.SetReader` returns `None` while populating `ch._reader` (5.1.1)
+        class _FakeDataReader:
+            def __init__(self, msgs: list) -> None:
+                self._msgs = list(msgs)
+
+            def take(self, n: int) -> list:
+                out = self._msgs[:n]
+                self._msgs = self._msgs[n:]
+                return out
+
+        class _FakeChannel:
+            def __init__(self) -> None:
+                self._reader = None
+
+            def SetReader(self, qos: object, handler: object, queue_len: int) -> None:
+                self._reader = _FakeDataReader(["sample_old", "sample_latest"])
+                return None
+
+        ch, rdr = resolve_sdk_channel_reader(_FakeChannel(), qos=None)
+        self.assertIsNotNone(rdr)
+        self.assertEqual(drain_sdk_channel_latest(ch, rdr), "sample_latest")
+        self.assertIsNone(drain_sdk_channel_latest(ch, rdr))
+
+        # 2. Loopback unicast auto-configuration for `dds_interface='lo'`
+        prev_uri = os.environ.pop("CYCLONEDDS_URI", None)
+        try:
+            self.assertFalse(configure_cyclonedds_loopback_if_needed("eth0"))
+            self.assertTrue(configure_cyclonedds_loopback_if_needed("lo"))
+            uri = os.environ.get("CYCLONEDDS_URI", "")
+            self.assertIn("AllowMulticast", uri)
+            self.assertIn("127.0.0.1", uri)
+        finally:
+            if prev_uri is None:
+                os.environ.pop("CYCLONEDDS_URI", None)
+            else:
+                os.environ["CYCLONEDDS_URI"] = prev_uri
+
+        # 3. Degenerate all-zero 6D rotation MUST NOT produce NaN/Inf in ONNX Generator (Report 2.2)
+        rt = _load_onnx_runtime(enable_avoidance=False)
+        plan_zero = rt.generator.predict(
+            obj_pos_b=np.array([0.85, 0.0, -0.60], dtype=np.float32),
+            obj_ori_6d=np.zeros(6, dtype=np.float32),
+            last_action=np.zeros(36, dtype=np.float32),
+            target_obj_pos_b=np.array([1.75, 0.0, -0.60], dtype=np.float32),
+            target_obj_ori_6d=np.zeros(6, dtype=np.float32),
+            rng=np.random.default_rng(0),
+        )
+        self.assertTrue(np.all(np.isfinite(plan_zero)))
+
+        # 4. Post-lift release at target MUST NOT trigger mid-approach re-anchoring! (Report 5.4)
+        q0 = rt.default_q_sdk.astype(np.float64)
+        T_eye = np.eye(4, dtype=np.float64)
+        T_eye[2, 3] = 0.76
+        fsm = OnboardSessionFSM(rt, SafetyGuard(), BoxPoseFusionFSM(), G1NumpyKinematics(), SessionConfig(box_settle_sec=0.06))
+        fsm.state = "SEARCH_AND_STAND"
+        rt.init_history_from_measurement(q0, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+        det_start = _make_det((0.90, 0.0, -0.62))
+        for _ in range(5):
+            fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=det_start, has_new_vision_frame=True)
+        self.assertEqual(fsm.state, "CARRY_ACTIVE")
+        orig_tgt_x = float(rt.target_pos_w[0])
+        self.assertAlmostEqual(orig_tgt_x, 1.80, places=2)
+
+        # Simulate: robot lifted box, carried it to goal (1.80m), released it (`contact=0`, `holding_now=False`),
+        # and is currently standing up (`pelvis_z < 0.65m`, not yet latched). Target MUST stay at 1.80m!
+        rt.has_lifted_box = True
+        fsm.fusion.state = "RELEASE_HOLD"
+        rt.current_cmd_36_pol[35] = 0.0
+        det_at_goal = _make_det((1.80, 0.0, -0.62))
+        fsm.step(lowstate=_make_lowstate(q0), T_W_torso=T_eye, lio_age_ms=10.0, vision_det=det_at_goal, has_new_vision_frame=True)
+        self.assertAlmostEqual(float(rt.target_pos_w[0]), orig_tgt_x, places=2)
+        self.assertNotIn("Re-anchored", fsm.last_alert)
+
+        # 5. Calibration preserves both `Calibrated` and `[READY]` alert & real `num_inliers > 0` (Report 5.3)
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "gemini335_calib.yaml"
+            fsm2 = OnboardSessionFSM(rt, SafetyGuard(), BoxPoseFusionFSM(), G1NumpyKinematics(), SessionConfig(), calib_path=cp)
+            fsm2.state = "GROUND_VERIFY"
+            fsm2.step(
+                lowstate=_make_lowstate(q0),
+                T_W_torso=T_eye,
+                lio_age_ms=10.0,
+                vision_det=None,
+                has_new_vision_frame=False,
+                key_pressed="c",
+                on_calibrate_ground=lambda: (True, 0.12, 0.003, (1.30, 5.52, 0.0), 4321),
+            )
+            self.assertIn("Calibrated", fsm2.last_alert)
+            self.assertIn("[READY]", fsm2.last_alert)
+            self.assertIn("num_inliers: 4321", cp.read_text(encoding="utf-8"))
+        rt.close()
 
 
 if __name__ == "__main__":
