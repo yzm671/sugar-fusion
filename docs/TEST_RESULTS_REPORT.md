@@ -1627,14 +1627,1008 @@ deploy_g1_onboard.main     → read_lowstate
 
 请在远程测试机执行 `git pull origin v2-speed-opt` 后，在**严格无 PyTorch 隔离环境、不手动生成资产、不加任何外部 DDS 适配脚本**的条件下复测并回填下表：
 
+**Round 3 结论（2026-12-26 UTC）**　零 PyTorch 离线套件和独立包在接电后连续两轮通过，原生 DDS 35/35 首帧同步。S1～S4 的 20 次运行均未满足 Loop p99 < 20 ms。**S5 有 4/10 次恢复首包带非零 `kp`，零漏包验收失败。** 建议先解决这一问题并复测，再评估上机。下表以接电、默认调度的 A / B 两轮为主，保留初测和分核对照，S5 汇总全部逐包检查。
+
 | 复测项 | 预期结果 | 远程实测 (`PASS/FAIL`) | 关键数据（状态序列 / FSM p99 / Loop p99 / LowState max / TX WD / 落点误差 / clutter） |
 | :--- | :--- | :---: | :--- |
-| 干净克隆零 PyTorch 跑 `test_sim2real_deployment.py` (`TC-01 ~ TC-12`) | **9/9 PASS**（含无 `torch` 下的 `TC-08`、`TC-09`、`TC-11`、`TC-12`） | `PENDING` | |
-| `orin_check.py --mode all --ddim_steps 4`（无 PyTorch） | AST 14/14、3/3 opset-16 `trt85_safe=True`、Loop p99 `< 14 ms` | `PENDING` | |
-| 独立解压 `fusion-g1-runner-v35b.tar.gz` 源树外执行 `preflight` / `check` / `--help` | 3/3 返回 0 | `PENDING` | |
-| **S1** 原生 `--transport dds --dds_domain_id 1 --dds_interface lo`（无窗口 & 可选带窗口） | 无需外部适配即刻收到首帧 `LowState`，完整搬运进入 `SAFE_STAND`，`TX WD=0` | `PENDING` | |
-| **S2** 原生 DDS + `rot90` + `(+1.30°, +5.52°)` 倾角 + 按 `c` 异步标定 | **按 `c` 零卡顿 (`TX WD=0`)**、写入真实 `num_inliers > 0`、保留 `Calibrated + [READY]`、90° 搬运进 `SAFE_STAND` | `PENDING` | |
-| **S3** 原生 DDS + `0.40 kg` + 按 `p` 锁臂暂停 3 秒并续搬 | 暂停不掉箱、恢复无目标跳变、完成搬运进 `SAFE_STAND` | `PENDING` | |
-| **S4** 原生 DDS + `rot90 --clutter` + `--move_xy 1.00 -0.60 --enable_avoidance` | 确认障碍 4~5、蓝箱无误抓、绕行送达进 `SAFE_STAND` | `PENDING` | |
-| **S5** 原生 DDS + `o` 键急停 & `SIGSTOP/SIGCONT`（1.2 s）卡顿恢复 | `o` 键 1 拍进 `kp=0, kd=8.0`；**暂停恢复后永久锁存阻尼，零非零 `kp` 漏包** | `PENDING` | |
+| 干净克隆零 PyTorch 跑 `test_sim2real_deployment.py` (`TC-01 ~ TC-12`) | **9/9 PASS**（含无 `torch` 下的 `TC-08`、`TC-09`、`TC-11`、`TC-12`） | **PASS** | 接电 A / B 连续 9/9，无跳过。TC-08 放箱锁定，TC-11 双进程进入搬运，TC-12 通过。早期 TC-09 有性能波动，见 7.3.1。 |
+| `orin_check.py --mode all --ddim_steps 4`（无 PyTorch） | AST 14/14、3/3 opset-16 `trt85_safe=True`、Loop p99 `< 14 ms` | **PASS** | 接电两轮 AST 14/14、3/3 ONNX 安全检查通过，Loop p99 为 8.269 / 9.894 ms。 |
+| 独立解压 `fusion-g1-runner-v35b.tar.gz` 源树外执行 `preflight` / `check` / `--help` | 3/3 返回 0 | **PASS** | 源树外独立解压，校验 22/22。接电两轮均返回 `0 / 0 / 0`，包内 Loop p99 为 7.349 / 8.878 ms。 |
+| **S1** 原生 `--transport dds --dds_domain_id 1 --dds_interface lo`（无窗口 & 可选带窗口） | 无需外部适配即刻收到首帧 `LowState`，完整搬运进入 `SAFE_STAND`，`TX WD=0` | **FAIL** | 接电两轮均同步，WD 0。A 横滚超限，B 俯仰超限。含分核对照 5 次仅 1 次进 `SAFE_STAND`。 |
+| **S2** 原生 DDS + `rot90` + `(+1.30°, +5.52°)` 倾角 + 按 `c` 异步标定 | **按 `c` 零卡顿 (`TX WD=0`)**、写入真实 `num_inliers > 0`、保留 `Calibrated + [READY]`、90° 搬运进 `SAFE_STAND` | **PASS（标定与搬运流程） / FAIL（目标朝向）** | 接电两轮分别 3975 / 3984 个内点，标定窗口 Loop 最大 10.99 / 13.86 ms，WD 0。均进 `SAFE_STAND`，锁定附近 C2 误差仍为 32.6° / 68.3°。 |
+| **S3** 原生 DDS + `0.40 kg` + 按 `p` 锁臂暂停 3 秒并续搬 | 暂停不掉箱、恢复无目标跳变、完成搬运进 `SAFE_STAND` | **PASS（暂停续搬）** | 接电两轮均持箱暂停约 3 秒，续搬进 `SAFE_STAND`，WD 0。全程 Loop p99 为 24.83 / 41.54 ms，时延超标。 |
+| **S4** 原生 DDS + `rot90 --clutter` + `--move_xy 1.00 -0.60 --enable_avoidance` | 确认障碍 4~5、蓝箱无误抓、绕行送达进 `SAFE_STAND` | **FAIL** | 接电 A / B 障碍峰值 9 / 4，杂物接触 513 / 22 子步，WD 0。均未进 `SAFE_STAND`。 |
+| **S5** 原生 DDS + `o` 键急停 & `SIGSTOP/SIGCONT`（1.2 s）卡顿恢复 | `o` 键 1 拍进 `kp=0, kd=8.0`；**暂停恢复后永久锁存阻尼，零非零 `kp` 漏包** | **FAIL** | 按 `o` 的 5 次均在下一帧转入阻尼，3 次首个阻尼包晚于 20 ms。暂停恢复 4/10 次首包 `kp_max=99.0984`，含接电 1/5。进入阻尼后未见反跳。 |
 | **PC2 实机 (`R1~R6`, `B1~B3`) & Orin NX `trtexec` FP16** | 上机前单独验证 | `PENDING_REAL` | 未连接物理 G1 / Orin NX |
+
+#### 7.3.1 零 PyTorch 套件与独立包
+
+从拉取后的 [`6e225a387e54`](https://github.com/yzm671/sugar-fusion/commit/6e225a387e5492175186a76371fd971108952a47) 另建干净克隆，使用 WSL2 Ubuntu 22.04.5、i5-10210U、Python 3.10.12、NumPy 2.2.6、MuJoCo 3.5.0、ONNX Runtime 1.22.0 CPU、Mesa llvmpipe、`unitree_sdk2py 1.0.1` 和 `cyclonedds 0.10.2`。独立虚拟环境不继承系统或用户包，清空 `PYTHONPATH`，`find_spec('torch')` 返回 `None`。主控、虚拟桥、渲染子进程和分析器使用同一个无 torch 环境。
+
+未改动受跟踪源码，未生成箱体资产。没有 `data/CarryBoxUnified/`、`data/OmniCarryBox/` 或外置 G1 STL。使用[仓库内置规格](../sim2real/assets/CarryBoxUnified/box_spec.json)和默认 CAD 几何，箱体为 0.34 × 0.30 × 0.28 m、0.75 kg，S3 覆盖为 0.40 kg。
+
+**接电两轮均按交接命令设置 `OMP_NUM_THREADS=2 MKL_NUM_THREADS=2`。** `python -u tests/test_sim2real_deployment.py` 在 A / B 轮分别用时 21.053 / 20.208 s，均为 9/9 方法通过，无跳过。
+
+| 用例 | 接电 A | 接电 B | 如何解读 |
+| :--- | :--- | :--- | :--- |
+| TC-08 | 730 步，`latched=True` | 730 步，`latched=True` | 均为最低骨盆 0.444 m、最高箱心 0.703 m、最终误差 8.0 cm |
+| TC-09 | Loop p99 7.004 ms | Loop p99 8.276 ms | 内置源树外解压自检通过，另行核对独立包三条命令 |
+| TC-10 | 残余倾角 0.002° | 残余倾角 0.002° | 在线标定单元用例通过 |
+| TC-11 | 325 步，FSM / Loop p99 14.33 / 17.11 ms，LS 最大 1.2 ms，规划 8/8 | 324 步，14.68 / 21.52 ms，LS 最大 1.3 ms，规划 9/9 | 内置 UDP 双进程均进入 `CARRY_ACTIVE`、WD 0。两轮 FSM 均超过 14 ms，B 轮 Loop 超过 20 ms |
+| TC-12 | PASS | PASS | 覆盖嵌套 reader、禁用 `Channel.Read(0)`、异步标定与锁存后的写入保护。[测试](../tests/test_sim2real_deployment.py#L795)直接调用锁存后再写指令，没有覆盖发送中途暂停进程的情况 |
+
+源树执行 `python -u scripts/sim2real/orin_check.py --mode all --ddim_steps 4`。两轮 Py3.8 AST 14/14，tracker、generator_obs_encoder、generator_denoiser 均为 `opset=16, trt85_safe=True, forbidden=[]`。下表单位为 ms，反映本机 x86 CPU 性能。
+
+| 离线检查 | Tracker p50 / p99 | Generator p50 / max | A* p50 | Loop p50 / p99 |
+| :--- | :--- | :--- | :--- | :--- |
+| 接电 A · 源树 | 1.386 / 2.500 | 18.50 / 23.37 | 2.672 | 4.157 / 8.269 |
+| 接电 A · 独立包 | 1.213 / 2.216 | 17.45 / 21.75 | 1.385 | 3.150 / 7.349 |
+| 接电 B · 源树 | 1.322 / 2.398 | 19.80 / 25.51 | 1.990 | 5.164 / 9.894 |
+| 接电 B · 独立包 | 1.420 / 2.111 | 19.20 / 25.31 | 1.809 | 3.903 / 8.878 |
+
+使用 `python -u scripts/sim2real/build_g1_runner_bundle.py` 构建 `fusion-g1-runner-v35b.tar.gz`，23 个文件、53.44 MiB，`REVISION.txt` 指向 `6e225a387e54`。归档 SHA-256 为 `ff8d80961ac38342b41f7744c037e86819450a29f90af0940e0c3770b0896bbb`。每轮重新解压至源树外同级目录，`SHA256SUMS` 校验 22/22，源树不在 `sys.path`，不可导入 `torch`、`sugar_rl` 或 `scripts.sim2sim`。依次执行 `bash run_real.sh preflight`（AST 13/13）、`bash run_real.sh check --ddim_steps 4`、`python -u scripts/sim2real/deploy_g1_onboard.py --help`。接电 A、B 均返回 `0 / 0 / 0`。
+
+**供电与负载敏感。** 接电前完整套件有两次仅 TC-09 超时延预算，独立包的 `preflight` 与 `--help` 均通过，但 `check` 的 Tracker 或整环 p99 超标。接电后同一归档连续两次通过。保留全部观测，未放宽阈值。供电、调度和负载共同变化，不能将差异全部归因于供电。
+
+<details>
+<summary>全部离线试次与首次接电 orin_check 输出</summary>
+
+“线程”指 OMP 与 MKL 环境变量。CPU 编号表示进程亲和性。后两列依次列出 Tracker / Loop p99，预算为 < 6 / < 14 ms。各次 Generator max 均 < 120 ms。横线表示该次只查独立包。
+
+| 试次 | 套件 | TC-09 Loop p99 | TC-11 FSM / Loop p99 | 源树检查 | 独立包 check |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 初测 · 1 线程 | 8/9 | 34.703 | 23.14 / 37.95 | PASS 4.511 / 11.358 | FAIL 6.550 / 16.907 |
+| 重跑 · 1 线程 | 9/9 | 10.512 | 20.33 / 32.01 | FAIL 5.842 / 14.834 | FAIL 4.031 / 16.264 |
+| CPU 0,2,4,6 · 1 线程 | 9/9 | 12.277 | 19.96 / 30.48 | FAIL 3.839 / 22.014 | FAIL 5.285 / 20.852 |
+| 单独复查包 · 1 线程 | — | — | — | — | FAIL 9.174 / 11.758 |
+| 交接命令 · 2 线程 | 8/9 | 18.272 | 14.95 / 26.98 | FAIL 3.632 / 16.732 | FAIL 8.612 / 12.681 |
+| 单独复查包 · 2 线程 | — | — | — | — | FAIL 3.343 / 18.146 |
+| 包 CPU 2,4,6 · 2 线程 | — | — | — | — | FAIL 3.502 / 16.645 |
+| 包 CPU 4,6 · 2 线程 | — | — | — | — | FAIL 7.549 / 25.156 |
+| 交接命令重跑 · 2 线程 | 9/9 | 11.342 | 17.56 / 26.07 | FAIL 9.170 / 29.390 | FAIL 3.377 / 16.120 |
+| 接电 A · 2 线程 | 9/9 | 7.004 | 14.33 / 17.11 | PASS 2.500 / 8.269 | PASS 2.216 / 7.349 |
+| 接电 B · 2 线程 | 9/9 | 8.276 | 14.68 / 21.52 | PASS 2.398 / 9.894 | PASS 2.111 / 8.878 |
+
+```text
+[PREFLIGHT] Py3.8 AST: checked=14 ok=True
+[ORIN_CHECK] Metrics: {"ddim_steps": 4, "tracker_p50_ms": 1.386, "tracker_p99_ms": 2.5, "generator_p50_ms": 18.5, "generator_max_ms": 23.37, "astar_p50_ms": 2.672, "loop_compute_p50_ms": 4.157, "loop_compute_p99_ms": 8.269}
+  ONNX tracker                | opset=16 | trt85_safe=True | forbidden=[]
+  ONNX generator_obs_encoder  | opset=16 | trt85_safe=True | forbidden=[]
+  ONNX generator_denoiser     | opset=16 | trt85_safe=True | forbidden=[]
+[ORIN_CHECK] OFFLINE CHECK PASSED!
+  PC2 TensorRT 8.5.2 FP16 build commands:
+    trtexec --onnx=sim2real/models/v35b_onnx/generator_obs_encoder.onnx --saveEngine=sim2real/models/v35b_trt_fp16/obs_encoder_fp16.engine --fp16
+    trtexec --onnx=sim2real/models/v35b_onnx/generator_denoiser.onnx --saveEngine=sim2real/models/v35b_trt_fp16/denoiser_fp16.engine --fp16
+```
+
+末尾两行 `trtexec` 是工具输出的命令提示，未执行实机引擎构建。
+
+</details>
+
+#### 7.3.2 原生 DDS 首帧、时延与搬运结果
+
+每次直接启动仓库内的 `virtual_g1_sim_bridge.py --transport dds` 与 `deploy_g1_onboard.py --lowlevel_transport dds`，两端都指定 `--dds_domain_id 1 --dds_interface lo`。每对进程单独使用仅有 `lo` 的网络命名空间。未设置 `CYCLONEDDS_URI`，无外部 DDS 适配、消息注入或 UDP 低层回退。沿用内置 UDP LIO 与 SHM 深度相机。全部无窗口，仿真 `--noise_scale 1.0 --action_delay_ms 12.0`，主控 DDIM 4，OMP、MKL、OpenBLAS 与 llvmpipe 均设为 1 线程。
+
+接电 A / B 采用默认 CPU 调度。初测和分核对照另列。工具仅负责启动、记录、按键和发送暂停信号，S5 另做被动抓包。同步 2.65 s 后按 Enter，日志出现 `Placement latched -> SAFE_STAND` 后继续观察约 1.6 s 再按 `o`。未放箱且没有主动故障时，从同步算起最多观察 155 s（初测 88 s），到时按 `o` 结束。`operator_o_key` 仅表示退出方式。
+
+**首帧 35/35 成功。** 从主控打印 `Waiting for first valid LowState` 到 `LowState synced!` 为 2.31～16.52 ms，接电 A / B 的 12 次为 2.34～4.74 ms。若从 `Ready ... Connecting` 算起，35 次为 449.26～881.66 ms，含初始化。时间来自同一单调时钟记录的控制台输出。每次均收到 LowCmd，主控均进入 `CARRY_ACTIVE`，未复现启动互等。35 次均无写失败。排除 10 次主动注入暂停后，24/25 次 WD 为 0，例外是分核 2 的 S1。[读端](../scripts/sim2real/deploy_g1_onboard.py#L657)用非阻塞 `take(8)`，[仿真桥](../scripts/sim2real/virtual_g1_sim_bridge.py#L643)在首次轮询 LowCmd 前已发布 LowState。
+
+**运行时延仍超预算。** 接电 A / B 的 8 次 S1～S4 中，FSM p99 有 3/8 低于 14 ms，Loop p99 有 0/8 低于 20 ms。共 1,491 / 36,901 个采样步的 Loop 达到或超过 20 ms，8 次 WD 和写失败均为 0。仿真时间 / 墙钟时间为 0.721～0.884，本机未持续实时运行。短时 S5 在 A / B 中均满足 p99 预算，但注入暂停时 Loop 最大值达 1.22 s。只看 p99 会漏掉单次长停顿。
+
+表中同步从 `Waiting` 算起。“LS 最大”为[读端距上次取到有效 LowState 的时间](../scripts/sim2real/deploy_g1_onboard.py#L815)，新样本记 0。桥端最大发布间隔另见 `max_ls_dt`（全组 8.88～38.08 ms），两者均不能直接度量端到端网络时延。XY / C2 为仿真结束时箱心平面误差和按 180° 对称折算的朝向误差，可能包含退出阻尼后的位移。障碍 / 接触为最大确认数和存在杂物接触的物理子步数。
+
+| DDS 会话 | 同步 ms | FSM / Loop p99 ms | LS 最大 ms | WD / 写失败 | 末帧 XY cm / C2 ° | 障碍 / 接触 | 结果或退出原因 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 接电 A S1 | 2.49 | 12.864 / 20.865 | 2.46 | 0 / 0 | 22.84 / 16.53 | 0 / 0 | `roll_exceeded(47.1deg)` |
+| 接电 A S2 | 4.20 | 13.018 / 22.816 | 0.00 | 0 / 0 | 23.14 / 64.56 | 0 / 0 | `锁定放箱` |
+| 接电 A S3 | 3.15 | 14.034 / 24.828 | 0.00 | 0 / 0 | 23.75 / 34.08 | 0 / 0 | `锁定放箱` |
+| 接电 A S4 | 3.41 | 16.978 / 30.242 | 0.00 | 0 / 0 | 34.82 / 21.36 | 9 / 513 | `观察截止按 o` |
+| 接电 A S5 按键 | 4.74 | 7.388 / 13.907 | 0.00 | 0 / 0 | 90.00 / 0.00 | 0 / 0 | `operator_o_key` |
+| 接电 A S5 暂停 | 2.34 | 7.014 / 14.347 | 0.00 | 0 / 0 | 70.32 / 9.98 | 0 / 0 | `control_loop_stall(1222.1ms>120.0ms)` |
+| 接电 B S1 | 2.74 | 16.514 / 30.854 | 2.74 | 0 / 0 | 13.60 / 8.11 | 0 / 0 | `pitch_exceeded(-35.8deg)` |
+| 接电 B S2 | 3.49 | 16.677 / 28.454 | 21.71 | 0 / 0 | 5.51 / 68.28 | 0 / 0 | `锁定放箱` |
+| 接电 B S3 | 2.75 | 19.922 / 41.543 | 2.80 | 0 / 0 | 17.86 / 8.67 | 0 / 0 | `锁定放箱` |
+| 接电 B S4 | 2.49 | 12.854 / 22.428 | 0.00 | 0 / 0 | 150.11 / 29.59 | 4 / 22 | `pitch_exceeded(-36.7deg)` |
+| 接电 B S5 按键 | 3.36 | 7.497 / 13.970 | 0.00 | 0 / 0 | 90.00 / 0.00 | 0 / 0 | `operator_o_key` |
+| 接电 B S5 暂停 | 3.05 | 7.432 / 14.846 | 3.05 | 2 / 0 | 81.76 / 9.76 | 0 / 0 | `lowcmd_watchdog_latched` |
+
+<details>
+<summary>初测及两轮分核对照 · S1～S4 共 12 次</summary>
+
+初测使用默认调度。两轮分核用 `taskset` 将虚拟桥及其子进程限制在逻辑 CPU 0～3，主控在 4～7。分核 2 已接电。12 次的 Loop p99 均超预算。分核 2 的 S1 在没有注入暂停时记录 Loop 最大 139.09 ms，WD 2，转入 `lowcmd_watchdog_latched`。其余 11 次 WD 0。分核 1 的 S3 箱高峰值仅 0.266 m，未满足持箱按键条件。分核 2 的 S3 已持箱暂停并恢复，到 155 s 仍未锁定放箱。
+
+| DDS 会话 | 同步 ms | FSM / Loop p99 ms | LS 最大 ms | WD / 写失败 | 末帧 XY cm / C2 ° | 障碍 / 接触 | 结果或退出原因 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 初测 S1 | 8.85 | 18.220 / 33.366 | 0.00 | 0 / 0 | 6.94 / 10.03 | 0 / 0 | `roll_exceeded(-49.1deg)` |
+| 初测 S2 | 5.22 | 19.243 / 35.617 | 0.00 | 0 / 0 | 38.93 / 34.04 | 0 / 0 | `观察截止按 o` |
+| 初测 S3 | 6.79 | 20.628 / 35.683 | 0.00 | 0 / 0 | 13.87 / 10.48 | 0 / 0 | `roll_exceeded(53.6deg)` |
+| 初测 S4 | 6.04 | 26.432 / 37.684 | 0.00 | 0 / 0 | 116.62 / 90.00 | 4 / 527 | `roll_exceeded(47.7deg)` |
+| 分核 1 S1 | 12.80 | 21.815 / 33.587 | 0.00 | 0 / 0 | 8.69 / 17.13 | 0 / 0 | `锁定放箱` |
+| 分核 1 S2 | 3.49 | 28.998 / 40.906 | 0.00 | 0 / 0 | 95.25 / 44.67 | 0 / 0 | `pitch_exceeded(-37.6deg)` |
+| 分核 1 S3 | 5.28 | 16.381 / 28.131 | 0.00 | 0 / 0 | 113.25 / 38.14 | 0 / 0 | `观察截止按 o` |
+| 分核 1 S4 | 16.52 | 26.544 / 33.616 | 0.00 | 0 / 0 | 116.62 / 90.00 | 4 / 403 | `pitch_exceeded(-36.1deg)` |
+| 分核 2 S1 | 3.54 | 16.935 / 25.427 | 0.00 | 2 / 0 | 82.33 / 1.07 | 0 / 0 | `lowcmd_watchdog_latched` |
+| 分核 2 S2 | 2.37 | 18.625 / 34.119 | 0.00 | 0 / 0 | 70.29 / 42.76 | 0 / 0 | `roll_exceeded(-45.7deg)` |
+| 分核 2 S3 | 2.79 | 21.047 / 39.098 | 0.00 | 0 / 0 | 8.50 / 12.58 | 0 / 0 | `观察截止按 o` |
+| 分核 2 S4 | 3.27 | 19.513 / 31.679 | 0.00 | 0 / 0 | 119.07 / 84.62 | 4 / 136 | `pitch_exceeded(-35.1deg)` |
+
+</details>
+
+**S1 直行。** 接电 A / B 都曾抱起并将箱子送近目标。抬箱后在箱心高度不超过 0.16 m 的 1 Hz 输出里，最小 XY 误差分别为 5.9 / 10.4 cm。两次均未锁定放箱，在第 153.10 / 117.94 s 因横滚 47.1° / 俯仰 −35.8° 退出。只有分核 1 在第 41.64 s 进入 `SAFE_STAND`，5 次共成功 1 次。
+
+**S2 在线标定。** `rot90`，注入 `--calib_err_rpy_deg 1.30 5.52 0.0`。进入 `GROUND_VERIFY` 约 1 s 后按 `c`。5 次均保留 `Calibrated` 与 `[READY]`，内点数非零，倾角残差 < 1° 且高度残差绝对值 < 15 mm，全程 WD 0。每次读取结果后都删除了 `sim2real/configs/gemini335_calib.yaml`，所有会话启动前均确认该文件不存在。
+
+| S2 | 内点数 | 残差 ° / mm | 按 c 到结果 ms | 窗口 FSM / Loop 最大 ms | 最大相邻时间戳差 ms | SAFE_STAND |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 接电 A | 3975 | 0.3447 / +9.56 | 99.29 | 5.296 / 10.994 | 20.117 | 是 |
+| 接电 B | 3984 | 0.1356 / +6.16 | 162.75 | 6.260 / 13.865 | 20.363 | 是 |
+| 初测 | 4241 | 0.2066 / +5.85 | 336.57 | 9.973 / 18.059 | 20.510 | 否 |
+| 分核 1 | 3624 | 0.1564 / -0.11 | 236.92 | 8.370 / 16.037 | 20.866 | 否 |
+| 分核 2 | 3713 | 0.0641 / -1.60 | 347.57 | 19.399 / 36.646 | 36.651 | 否 |
+
+时间窗口从按键前一帧到输出标定结果后的第一帧。A / B 的控制步未被 99 / 163 ms 的后台标定阻塞。分核 2 的窗口内出现 36.65 ms 长步，无法据此断定由标定引起。
+
+**S2 的状态与朝向要分开判断。** 初始箱朝向 90°，场景及主控目标为 0°。A / B 都完成 `rot90` 抱起、搬运和放箱，但接近锁定时仍分别偏 32.6° / 68.3°。[放箱判定](../scripts/sim2real/policy_runtime.py#L1042)检查抬箱历史、估计箱高与速度、平面距离、骨盆和脚踝高度，[默认要求](../scripts/sim2real/policy_runtime.py#L345)估计平面距离小于 0.55 m 并连续满足 10 帧，未检查朝向。`SAFE_STAND` 不能证明完成了 90° 转向。下表取每次放箱日志附近最近的一条 1 Hz 仿真真值，时差相对进入该状态的 NPZ 时间，不代表精确触发帧。
+
+| 已锁定放箱 | 进入 SAFE_STAND s | 仿真采样 s | 时差 s | 箱高 m | 当时 XY cm / C2 ° | 结束 XY cm / C2 ° |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 接电 A S2 | 76.80 | 64 | -0.611 | 0.150 | 10.9 / 32.6 | 23.14 / 64.56 |
+| 接电 A S3 | 120.12 | 93 | +0.358 | 0.153 | 10.3 / 8.5 | 23.75 / 34.08 |
+| 接电 B S2 | 75.94 | 58 | +0.411 | 0.150 | 5.5 / 68.3 | 5.51 / 68.28 |
+| 接电 B S3 | 26.04 | 20 | +0.533 | 0.140 | 17.9 / 8.7 | 17.86 / 8.67 |
+| 分核 1 S1 | 41.64 | 29 | -0.394 | 0.140 | 8.7 / 17.1 | 8.69 / 17.13 |
+
+**S3 持箱暂停。** `--box_mass 0.40`，在途中箱心高于 0.52 m 时按 `p`，进入 `PAUSED_STAND` 3 s 后再按 `p`。接电两轮均记录 `holding_box=True`，暂停全段 `contact_intent=1`，没有掉箱或重新锚定的记录。恢复相邻两帧的估计目标距离分别变化 0.105 / 0.119 cm，随后都进入 `SAFE_STAND`。
+
+| S3 | 两次按键 / 状态持续 s | 暂停帧数 / 恢复索引 | 暂停箱高采样 m | 恢复前后距离 cm | 续搬单步最大变化 cm | 臂部命令最大极差 rad |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 接电 A | 3.032 / 3.014 | 144 / 719 | 0.680、0.687 | 51.333 → 51.228 | 6.464 | 0.482 |
+| 接电 B | 3.023 / 3.021 | 143 / 726 | 0.684 | 53.260 → 53.141 | 7.335 | 0.715 |
+
+NPZ 记录的是估计目标距离及低层 `q_cmd_sdk`。上表最后一列取暂停时 SDK 15～28 号关节各自的最大值减最小值，再选其中最大者。可确认持箱、暂停和续搬，日志没有保存[高层锁臂参考](../scripts/sim2real/policy_runtime.py#L547)或完整目标坐标，无法逐帧验证两者恒定。
+
+**S4 避障。** 按交接参数启动 `rot90 --clutter` 和 `--move_xy 1.00 -0.60 --enable_avoidance`，5 次均实际使用 `rot90_clutter`，目标净距 0.162 m，5 次均有杂物接触且未进入 `SAFE_STAND`。接电 A 确认数峰值 9，仿真第 38、39、40 秒的箱高为 0.637、0.637、0.646 m，接触累计从 155 增至 369、438 子步，持箱阶段已违反[交接文档第 2.4 节的零接触要求](SIM2SIM_AND_DEPLOY_HANDOFF.md)。第 113 秒真值箱高 0.140 m，距目标 34.9 cm。相邻 NPZ 第 7543 帧（从 0 计，早 1.95 ms）仍为 `CARRY_ACTIVE`，估计距离 69.78 cm，`contact_intent=0.9994`。观察至上限后按 `o`。接电 B 确认数峰值 4，箱高最高 0.262 m，俯仰超限退出。接触计数未列出接触物体身份，无法单凭该字段确认蓝箱是否误抓。
+
+#### 7.3.3 S5 按键急停及 1.2 s 暂停恢复
+
+**恢复时仍可能先发出一条旧指令。** 5 次按键与 10 次整进程暂停均在 `CARRY_ACTIVE` 单独触发。只在该会话隔离回环上被动抓包，结束后用 SDK 的 `LowCmd_` IDL 解析 RTPS DATA，核对前 29 个受控关节的原始 `kp / kd` 字段与 SDK CRC。共核验 14,899 个 LowCmd，各会话序号连续、无重复，抓包内核丢包为 0。下列时差从写入按键或发送 `SIGCONT` 前的时间戳量到回环抓包时间，包含进程调度。用 RTPS 源时间戳交叉检查发出顺序。
+
+**按 `o`。** 5 次均在接收按键后的首个状态机更新转入 `DAMPING_HOLD`，原因是 `operator_o_key`。下表列出从输入到首个全 29 关节 `kp=0, kd=8` 包的实际时延。5 次中有 3 次超过名义 20 ms 周期。主控尚未处理完按键时仍可观察到常规 100 Hz 包。没有观察到首个阻尼包之后再次出现非零 `kp`。
+
+| 按键会话 | 相邻两帧的 LowState 时间相对按键 ms | 首个阻尼包 ms | 按键后、阻尼前的非零 kp 包 | 从首个阻尼包到退出 | WD |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 初测 | -4.72 / +15.59 | 22.097 | 2 | 326 | 0 |
+| 复核 1 | -6.10 / +13.62 | 20.066 | 2 | 425 | 0 |
+| 复核 2 | -10.62 / +9.33 | 14.191 | 1 | 423 | 0 |
+| 接电 A | -6.03 / +13.92 | 22.312 | 2 | 505 | 0 |
+| 接电 B | -17.92 / +2.13 | 7.734 | 1 | 506 | 0 |
+
+**暂停与恢复。** `SIGSTOP` 到 `SIGCONT` 实测 1201.19～1201.62 ms，期间没有 LowCmd。虚拟桥的 1 Hz 日志有 6 次采到暂停期间 `cmd_age` 为 354～1108 ms 的样本，超过[接收端 150 ms 超时线](../scripts/sim2real/virtual_g1_sim_bridge.py#L680)。其余 4 次暂停区间没有对应的 1 Hz 输出，抓包仅核实发送端。恢复后 4/10 次各出现 1 个非零 `kp` 首包，这 4 个包的 29 个关节均有非零 `kp`，峰值 99.0984，逐关节 `kp / kd` 与暂停前末包相同。四次均从第二包开始阻尼。全部 4,556 个自首个阻尼包起的命令均为 `kp=0, kd=8`。每次持续观察到退出，跨度 3.242～5.030 s。有限观测只能确认这段时间内的锁存。
+
+下表中“漏包 / 恢复包”指从 `SIGCONT` 到退出间含非零 `kp` 的包数 / 所有 LowCmd 包数。“序号 @ 时差”按会话从头编号，单位 ms。额外复核错开暂停相位，在已停住的本地进程上只读采集 Python 栈。
+
+| 暂停会话 | 停顿 ms | 停住时 TX 位置 | WD | 漏包 / 恢复包 | 恢复首包序号 @ 时差 | 阻尼首包序号 @ 时差 | 连续阻尼包 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 初测 | 1201.30 | 未采栈 | 1 | 1 / 327 | 609 @ +2.687 | 610 @ +8.299 | 326 |
+| 复核 1 | 1201.28 | CRC | 1 | 1 / 426 | 550 @ +1.185 | 551 @ +2.775 | 425 |
+| 复核 2 | 1201.28 | 等待下一拍 | 2 | 0 / 425 | 538 @ +7.826 | 538 @ +7.826 | 425 |
+| 复核 3 | 1201.19 | 等待下一拍 | 3 | 0 / 426 | 572 @ +12.763 | 572 @ +12.763 | 426 |
+| 复核 4 | 1201.49 | CRC | 3 | 1 / 430 | 550 @ +12.631 | 551 @ +17.297 | 429 |
+| 接电 A | 1201.62 | 未采栈 | 0 | 0 / 505 | 509 @ +3.430 | 509 @ +3.430 | 505 |
+| 接电 B | 1201.29 | 等待下一拍 | 2 | 0 / 505 | 505 @ +3.342 | 505 @ +3.342 | 505 |
+| 接电 C | 1201.50 | 等待下一拍 | 0 | 0 / 505 | 514 @ +8.325 | 514 @ +8.325 | 505 |
+| 接电 D | 1201.30 | 写出前 L920 | 1 | 1 / 506 | 508 @ +0.925 | 509 @ +2.091 | 505 |
+| 接电 E | 1201.27 | 等待下一拍 | 2 | 0 / 505 | 611 @ +3.885 | 611 @ +3.885 | 505 |
+
+**可复现的发送时序。** 初测 `#609` 的 RTPS 源时间与抓包时间分别在 `SIGCONT` 后 0.796 / 2.687 ms，`kp_max=99.0984`，`#610` 才是全关节阻尼。复核 1、4 均停在 [CRC 计算](../scripts/sim2real/deploy_g1_onboard.py#L919)，接电 D 停在[写出调用](../scripts/sim2real/deploy_g1_onboard.py#L920)（`#508` 在恢复后 0.925 ms 到达，`#509` 在 2.091 ms 转入阻尼），三次的恢复首包均带有非零增益。其余 5 份停在[等待下一拍](../scripts/sim2real/deploy_g1_onboard.py#L966)的线程栈对应的恢复首包均为阻尼。初测和接电 A 不采栈。
+
+[TX 线程](../scripts/sim2real/deploy_g1_onboard.py#L946)在锁内选择并复制指令，随后调用 `_publish_once`。[写锁](../scripts/sim2real/deploy_g1_onboard.py#L887)使各次发送串行执行，写出前没有再次核对指令时效。如果进程暂停在复制与写出之间，恢复后已选出的旧指令可以先写出，再运行新一轮超时判断。[主循环](../scripts/sim2real/deploy_g1_onboard.py#L1897)和 TX 线程都能先触发锁存，WD 是 TX 过期计数。接电 A 的 WD 为 0，退出原因仍是 `control_loop_stall`。建议在 TC-12 中覆盖发送中途暂停与恢复，验证最终写出前的指令时效和锁存状态，并独立验证接收端拒收过期命令。验收应继续逐包区分恢复首包和锁存后的包。
+
+#### 7.3.4 原始诊断表（35 组）
+
+每次保存黑匣子后，使用 `python -u scripts/sim2real/analyze_run_npz.py <run.npz> --sim_truth <对应真值.json>` 生成下表，加 `--json` 读取汇总数据。对 35 对输入各重算一次，两种格式共 70 份输出与首次结果逐字节一致。共 72,525 个采样步，NPZ 数值字段均为有限值，独立重算 FSM 和 Loop p99 与 JSON 一致。折叠区只调整标题层级，保留工具的数值精度和默认目标列。S5 有意触发阻尼，不能套用工具的常规搬运终态目标。
+
+<details>
+<summary>接电 A · S1～S5（6 组）</summary>
+
+**接电 A S1** · `session_20261227-002329/run.npz` · `s1_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `7632` steps (`153.10 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `roll_exceeded(47.1deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `4.34 / 12.86 / 29.31 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `8.94 / 20.86 / 43.52 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `103.79 / 423.42 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 2.46 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `310 / 309` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `6.45 rad/s` / `1.967 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.076 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `0.2 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.369m (all=0.257m)`, `max_obj_z=0.724m`, `final_err=22.8cm`, `c2_err=16.5deg`, `clutter_contacts=0`, `max_ls_dt=22.5ms`
+
+**接电 A S2** · `session_20261227-002451/run.npz` · `s2_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `3900` steps (`78.42 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `4.83 / 13.02 / 31.19 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.03 / 22.82 / 57.38 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `108.03 / 316.06 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `149 / 148` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `7.28 rad/s` / `2.121 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.171 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `1.8 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.444m (all=0.418m)`, `max_obj_z=0.705m`, `final_err=23.1cm`, `c2_err=64.6deg`, `clutter_contacts=0`, `max_ls_dt=16.2ms`
+
+**接电 A S3** · `session_20261227-002657/run.npz` · `s3_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `6035` steps (`121.74 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> PAUSED_STAND -> CARRY_ACTIVE -> SAFE_STAND -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.14 / 14.03 / 40.04 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.85 / 24.83 / 59.72 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `144.96 / 499.04 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `235 / 233` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `5.46 rad/s` / `1.938 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.072 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `3.3 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.446m (all=0.248m)`, `max_obj_z=0.724m`, `final_err=23.8cm`, `c2_err=34.1deg`, `clutter_contacts=0`, `max_ls_dt=15.7ms`
+
+**接电 A S4** · `session_20261227-002937/run.npz` · `s4_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `7595` steps (`155.01 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.63 / 16.98 / 49.75 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.86 / 30.24 / 68.46 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `48.79 / 429.97 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `561 / 561` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `7.90 rad/s` / `1.920 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.173 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `0.1 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `9` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.439m (all=0.288m)`, `max_obj_z=0.709m`, `final_err=34.8cm`, `c2_err=21.4deg`, `clutter_contacts=513`, `max_ls_dt=16.9ms`
+
+**接电 A S5 按键** · `session_20261227-002951/run.npz` · `s5o_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `279` steps (`5.56 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `3.39 / 7.39 / 8.92 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `6.27 / 13.91 / 15.89 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `23.28 / 45.50 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.50 rad/s` / `0.652 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.070 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.139m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=13.6ms`
+
+**接电 A S5 暂停** · `session_20261227-003005/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `255` steps (`6.28 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `control_loop_stall(1222.1ms>120.0ms)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `2.46 / 7.01 / 8.00 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `3.87 / 14.35 / 1222.07 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `25.62 / 55.22 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.60 rad/s` / `0.635 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.747 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.242m)`, `max_obj_z=0.141m`, `final_err=70.3cm`, `c2_err=10.0deg`, `clutter_contacts=0`, `max_ls_dt=10.1ms`
+
+</details>
+
+<details>
+<summary>接电 B · S1～S5（6 组）</summary>
+
+**接电 B S1** · `session_20261227-003237/run.npz` · `s1_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `5795` steps (`117.94 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `pitch_exceeded(-35.8deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.38 / 16.51 / 33.31 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.42 / 30.85 / 69.47 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `72.65 / 391.95 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 2.74 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `233 / 233` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `6.99 rad/s` / `2.129 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.116 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `0.1 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.140m (all=0.092m)`, `max_obj_z=0.726m`, `final_err=13.6cm`, `c2_err=8.1deg`, `clutter_contacts=0`, `max_ls_dt=16.2ms`
+
+**接电 B S2** · `session_20261227-003358/run.npz` · `s2_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `3815` steps (`77.56 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.29 / 16.68 / 45.78 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.25 / 28.45 / 68.89 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `129.89 / 380.28 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 21.71 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `145 / 145` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `5.05 rad/s` / `2.173 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.163 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `0.2 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.450m (all=0.270m)`, `max_obj_z=0.746m`, `final_err=5.5cm`, `c2_err=68.3deg`, `clutter_contacts=0`, `max_ls_dt=23.1ms`
+
+**接电 B S3** · `session_20261227-003430/run.npz` · `s3_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `1325` steps (`27.66 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> PAUSED_STAND -> CARRY_ACTIVE -> SAFE_STAND -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.42 / 19.92 / 40.34 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.43 / 41.54 / 67.62 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `59.23 / 770.35 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 2.80 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `38 / 38` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `6.09 rad/s` / `2.288 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.149 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `3.1 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.453m (all=0.388m)`, `max_obj_z=0.727m`, `final_err=17.9cm`, `c2_err=8.7deg`, `clutter_contacts=0`, `max_ls_dt=16.3ms`
+
+**接电 B S4** · `session_20261227-003450/run.npz` · `s4_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `804` steps (`16.16 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `pitch_exceeded(-36.7deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.30 / 12.85 / 37.73 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.93 / 22.43 / 42.87 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `50.76 / 208.55 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `44 / 44` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `5.45 rad/s` / `0.892 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.177 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `95.1 cm` / `0.01` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `4` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.435m (all=0.273m)`, `max_obj_z=0.262m`, `final_err=150.1cm`, `c2_err=29.6deg`, `clutter_contacts=22`, `max_ls_dt=8.9ms`
+
+**接电 B S5 按键** · `session_20261227-003503/run.npz` · `s5o_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `252` steps (`5.02 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `2.64 / 7.50 / 7.93 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `4.34 / 13.97 / 15.13 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `25.82 / 57.41 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.77 rad/s` / `0.691 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.065 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.750m (all=0.146m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=14.8ms`
+
+**接电 B S5 暂停** · `session_20261227-003518/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `253` steps (`6.24 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `2.24 / 7.43 / 11.06 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `3.47 / 14.85 / 1221.61 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `26.38 / 65.34 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 3.05 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `2 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.58 rad/s` / `0.692 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.814 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.142m)`, `max_obj_z=0.142m`, `final_err=81.8cm`, `c2_err=9.8deg`, `clutter_contacts=0`, `max_ls_dt=15.5ms`
+
+</details>
+
+<details>
+<summary>初测 · S1～S5（6 组）</summary>
+
+**初测 S1** · `session_20261227-000058/run.npz` · `s1_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `2733` steps (`56.01 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `roll_exceeded(-49.1deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.48 / 18.22 / 47.51 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.89 / 33.37 / 58.53 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `46.86 / 411.08 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `104 / 104` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `6.67 rad/s` / `1.862 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.115 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `2.3 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.403m (all=0.177m)`, `max_obj_z=0.706m`, `final_err=6.9cm`, `c2_err=10.0deg`, `clutter_contacts=0`, `max_ls_dt=22.4ms`
+
+**初测 S2** · `session_20261227-000232/run.npz` · `s2_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `4272` steps (`88.01 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.51 / 19.24 / 36.09 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `12.00 / 35.62 / 69.17 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `101.93 / 472.85 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `167 / 167` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `8.10 rad/s` / `1.926 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.159 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `0.2 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.445m (all=0.445m)`, `max_obj_z=0.692m`, `final_err=38.9cm`, `c2_err=34.0deg`, `clutter_contacts=0`, `max_ls_dt=27.5ms`
+
+**初测 S3** · `session_20261227-000352/run.npz` · `s3_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `3544` steps (`73.77 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> PAUSED_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `roll_exceeded(53.6deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.51 / 20.63 / 38.51 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `12.09 / 35.68 / 66.29 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `161.69 / 527.64 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `133 / 133` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `7.23 rad/s` / `2.282 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.081 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `1.6 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.377m (all=0.203m)`, `max_obj_z=0.736m`, `final_err=13.9cm`, `c2_err=10.5deg`, `clutter_contacts=0`, `max_ls_dt=19.7ms`
+
+**初测 S4** · `session_20261227-000415/run.npz` · `s4_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `760` steps (`15.97 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `roll_exceeded(47.7deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `6.05 / 26.43 / 42.67 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `13.85 / 37.68 / 60.06 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `68.50 / 411.31 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `43 / 43` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `14.88 rad/s` / `1.436 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.146 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `94.5 cm` / `0.01` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `4` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.345m (all=0.345m)`, `max_obj_z=0.140m`, `final_err=116.6cm`, `c2_err=90.0deg`, `clutter_contacts=527`, `max_ls_dt=20.2ms`
+
+**初测 S5 按键** · `session_20261227-000429/run.npz` · `s5o_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `259` steps (`5.21 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.43 / 19.54 / 31.93 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `9.74 / 25.51 / 35.24 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `42.84 / 92.61 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.73 rad/s` / `0.681 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.061 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.168m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=17.0ms`
+
+**初测 S5 暂停** · `session_20261227-000446/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `240` steps (`8.01 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `9.66 / 35.78 / 1232.27 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `20.29 / 60.00 / 1252.77 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `144.02 / 331.31 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `1 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `1 / 1` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `3.00 rad/s` / `0.587 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.719 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `89.3 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.750m (all=0.158m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=38.1ms`
+
+</details>
+
+<details>
+<summary>分核 1 · S1～S4（4 组）</summary>
+
+**分核 1 S1** · `session_20261227-001301/run.npz` · `s1_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `2087` steps (`43.27 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.55 / 21.82 / 47.90 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `12.22 / 33.59 / 61.57 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `79.73 / 567.59 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `74 / 74` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `5.02 rad/s` / `2.360 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.118 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `1.3 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.453m (all=0.453m)`, `max_obj_z=0.733m`, `final_err=8.7cm`, `c2_err=17.1deg`, `clutter_contacts=0`, `max_ls_dt=25.2ms`
+
+**分核 1 S2** · `session_20261227-001321/run.npz` · `s2_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `583` steps (`12.44 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `pitch_exceeded(-37.6deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `6.41 / 29.00 / 35.97 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `13.13 / 40.91 / 82.54 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `62.88 / 370.86 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `14 / 14` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `7.70 rad/s` / `1.363 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.135 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `70.7 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.137m (all=0.103m)`, `max_obj_z=0.209m`, `final_err=95.2cm`, `c2_err=44.7deg`, `clutter_contacts=0`, `max_ls_dt=20.1ms`
+
+**分核 1 S3** · `session_20261227-001601/run.npz` · `s3_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `7621` steps (`155.01 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.31 / 16.38 / 65.61 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.20 / 28.13 / 94.28 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `22.11 / 140.58 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `309 / 309` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `5.75 rad/s` / `2.019 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.116 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `1.4 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.453m (all=0.169m)`, `max_obj_z=0.266m`, `final_err=113.2cm`, `c2_err=38.1deg`, `clutter_contacts=0`, `max_ls_dt=20.7ms`
+
+**分核 1 S4** · `session_20261227-001622/run.npz` · `s4_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `677` steps (`14.10 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `pitch_exceeded(-36.1deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.96 / 26.54 / 39.20 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `12.85 / 33.62 / 45.15 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `60.13 / 142.39 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `35 / 35` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `5.84 rad/s` / `1.172 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.185 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `98.4 cm` / `0.01` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `4` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.318m (all=0.108m)`, `max_obj_z=0.140m`, `final_err=116.6cm`, `c2_err=90.0deg`, `clutter_contacts=403`, `max_ls_dt=16.1ms`
+
+</details>
+
+<details>
+<summary>分核 2 · S1～S4（4 组）</summary>
+
+**分核 2 S1** · `session_20261227-003620/run.npz` · `s1_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `528` steps (`10.74 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `4.49 / 16.93 / 25.14 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `8.40 / 25.43 / 139.09 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `26.16 / 340.72 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `2 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `14 / 13` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `3.57 rad/s` / `1.918 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.148 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `72.2 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.453m (all=0.453m)`, `max_obj_z=0.673m`, `final_err=82.3cm`, `c2_err=1.1deg`, `clutter_contacts=0`, `max_ls_dt=26.5ms`
+
+**分核 2 S2** · `session_20261227-003637/run.npz` · `s2_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `661` steps (`13.50 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `roll_exceeded(-45.7deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.26 / 18.62 / 42.02 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.71 / 34.12 / 63.34 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `41.08 / 330.33 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `16 / 16` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `4.65 rad/s` / `1.411 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.131 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `79.0 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.283m (all=0.138m)`, `max_obj_z=0.245m`, `final_err=70.3cm`, `c2_err=42.8deg`, `clutter_contacts=0`, `max_ls_dt=15.4ms`
+
+**分核 2 S3** · `session_20261227-003916/run.npz` · `s3_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `7414` steps (`155.02 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> PAUSED_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.72 / 21.05 / 62.19 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `12.37 / 39.10 / 103.53 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `164.16 / 596.69 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `294 / 294` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `4.20 rad/s` / `1.914 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.067 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `8.7 cm` / `1.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.446m (all=0.124m)`, `max_obj_z=0.728m`, `final_err=8.5cm`, `c2_err=12.6deg`, `clutter_contacts=0`, `max_ls_dt=19.5ms`
+
+**分核 2 S4** · `session_20261227-003935/run.npz` · `s4_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `731` steps (`14.98 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `pitch_exceeded(-35.1deg)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.53 / 19.51 / 37.71 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `11.70 / 31.68 / 58.83 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `66.26 / 143.46 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `39 / 39` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `4.50 rad/s` / `0.847 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.180 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `96.7 cm` / `0.01` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `4` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.473m (all=0.093m)`, `max_obj_z=0.151m`, `final_err=119.1cm`, `c2_err=84.6deg`, `clutter_contacts=136`, `max_ls_dt=14.6ms`
+
+</details>
+
+<details>
+<summary>复核 1～4 · S5 按键与暂停（6 组）</summary>
+
+**复核 1 S5 按键** · `session_20261227-000804/run.npz` · `s5o_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `278` steps (`5.78 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `6.30 / 21.18 / 26.05 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.38 / 31.69 / 45.48 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `54.01 / 149.99 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.84 rad/s` / `0.695 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.048 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `89.6 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.149m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=24.2ms`
+
+**复核 1 S5 暂停** · `session_20261227-000821/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `275` steps (`6.70 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.32 / 12.41 / 1207.85 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `8.88 / 26.86 / 1211.08 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `26.35 / 143.23 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `1 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.77 rad/s` / `0.693 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.823 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `89.9 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.561m (all=0.212m)`, `max_obj_z=0.142m`, `final_err=84.6cm`, `c2_err=5.4deg`, `clutter_contacts=0`, `max_ls_dt=21.6ms`
+
+**复核 2 S5 按键** · `session_20261227-000930/run.npz` · `s5o_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `278` steps (`5.66 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_HOLD` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `operator_o_key` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.89 / 22.64 / 38.33 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.51 / 31.74 / 40.66 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `42.08 / 192.02 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.71 rad/s` / `0.713 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.060 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.151m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=17.0ms`
+
+**复核 2 S5 暂停** · `session_20261227-000838/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `273` steps (`6.78 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.28 / 20.82 / 40.54 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `8.78 / 37.37 / 1220.49 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `28.95 / 96.08 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `2 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `3.02 rad/s` / `0.662 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.837 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `89.9 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.236m)`, `max_obj_z=0.140m`, `final_err=89.8cm`, `c2_err=0.3deg`, `clutter_contacts=0`, `max_ls_dt=19.4ms`
+
+**复核 3 S5 暂停** · `session_20261227-000856/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `284` steps (`7.01 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `5.96 / 17.48 / 24.72 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `10.65 / 29.82 / 1238.77 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `50.19 / 161.41 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `3 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.71 rad/s` / `0.687 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.868 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `89.6 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.750m (all=0.143m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=23.1ms`
+
+**复核 4 S5 暂停** · `session_20261227-000914/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `271` steps (`6.95 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `6.74 / 27.89 / 38.69 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `12.91 / 43.20 / 1260.75 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `62.45 / 294.50 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `3 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.88 rad/s` / `0.655 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.896 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `89.9 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.574m (all=0.142m)`, `max_obj_z=0.140m`, `final_err=90.0cm`, `c2_err=0.0deg`, `clutter_contacts=0`, `max_ls_dt=19.4ms`
+
+</details>
+
+<details>
+<summary>接电 C～E · S5 暂停（3 组）</summary>
+
+**接电 C S5 暂停** · `session_20261227-003532/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `255` steps (`6.33 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `control_loop_stall(1221.6ms>120.0ms)` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `3.38 / 17.01 / 17.94 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `5.35 / 30.35 / 1221.63 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `36.77 / 112.32 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `0 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.56 rad/s` / `0.717 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.815 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.748m (all=0.230m)`, `max_obj_z=0.142m`, `final_err=79.2cm`, `c2_err=7.0deg`, `clutter_contacts=0`, `max_ls_dt=12.5ms`
+
+**接电 D S5 暂停** · `session_20261227-003546/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `255` steps (`6.28 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `1.86 / 7.75 / 8.95 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `2.97 / 13.72 / 1221.15 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `25.48 / 44.91 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 2.67 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `1 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.54 rad/s` / `0.661 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.888 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.197m)`, `max_obj_z=0.143m`, `final_err=73.3cm`, `c2_err=10.9deg`, `clutter_contacts=0`, `max_ls_dt=10.1ms`
+
+**接电 E S5 暂停** · `session_20261227-003601/run.npz` · `s5stall_truth.json`
+
+##### Run Diagnostics (`run.npz`)
+
+| Metric | Value | Budget / Target |
+| :--- | :--- | :--- |
+| Steps / Duration | `306` steps (`7.31 s`) | 50 Hz continuous |
+| State Sequence | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> DAMPING_FAULT` | `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND` |
+| Fault / Exit Reason | `lowcmd_watchdog_latched` | Empty or operator `o`/`L2+B` |
+| FSM Compute (`p50 / p99 / max`) | `3.29 / 9.95 / 1207.17 ms` | `p99 < 14.0 ms` (`INV-11`) |
+| Full 50Hz Loop (`p50 / p99 / max`) | `5.99 / 24.71 / 1209.70 ms` | `< 20.0 ms` (zero blocking) |
+| Async Vision (`p50 / p99`) | `22.72 / 45.27 ms` | Background worker (non-blocking) |
+| LowState Age (`p99 / max`) | `0.00 / 0.00 ms` | `< 100.0 ms` (`INV-03`) |
+| TX Watchdog Trips / Write Fails | `2 / 0` | `0 / 0` |
+| Async Planner (`req / delivered`) | `2 / 2` | Non-zero in `CARRY_ACTIVE` |
+| Max Joint Speed / Track Err | `2.53 rad/s` / `0.678 rad` | `< 28.0 rad/s` |
+| Ankle High-Freq Jitter | `0.787 deg` | `< 0.50 deg` (no chatter) |
+| Min Carry Goal Dist / Max Contact | `90.0 cm` / `0.00` | `< 15 cm`, `contact ~ 1.0` |
+| Confirmed World Obstacles | `0` | `0` (Stage A) / `>=1` (Stage B) |
+
+**Sim Truth**: `min_pz_active=0.749m (all=0.191m)`, `max_obj_z=0.145m`, `final_err=78.9cm`, `c2_err=5.7deg`, `clutter_contacts=0`, `max_ls_dt=14.5ms`
+
+</details>
