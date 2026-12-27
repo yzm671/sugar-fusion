@@ -1167,6 +1167,29 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertFalse(ad_med.last_calib_fallback)
         self.assertAlmostEqual(rpy_m[0], 1.50, delta=0.25)
         self.assertAlmostEqual(rpy_m[1], 7.50, delta=0.25)
+
+        # 13. Zero-wait TX event wake: `set_command()` MUST wake `_tx_loop` immediately (< 15 ms even with 10 Hz keepalive)!
+        wake_times: list = []
+
+        class _WakeRecordBridge(UnitreeG1LowLevelBridge):
+            def _publish_once(self, q_sdk, kp_sdk, kd_sdk, *, is_damping=False, cmd_version=-1) -> None:
+                if cmd_version == 2:
+                    wake_times.append(time.perf_counter())
+
+        br_wk = _WakeRecordBridge(transport="udp", lowcmd_tx_hz=10.0, lowcmd_watchdog_timeout_ms=500.0)
+        br_wk.set_command(q0, np.full(29, 40.0), np.full(29, 2.5))  # ver=1
+        br_wk.start_tx()
+        try:
+            time.sleep(0.015)  # TX thread is now parked inside 100 ms wait
+            t_set = time.perf_counter()
+            br_wk.set_command(q0 + 0.01, np.full(29, 40.0), np.full(29, 2.5))  # ver=2 -> MUST wake immediately!
+            deadline_wk = t_set + 0.05
+            while (not wake_times) and time.perf_counter() < deadline_wk:
+                time.sleep(0.001)
+            self.assertTrue(len(wake_times) >= 1)
+            self.assertLess((wake_times[0] - t_set) * 1000.0, 20.0)
+        finally:
+            br_wk.stop_tx()
         rt.close()
 
 

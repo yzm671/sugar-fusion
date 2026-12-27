@@ -1076,6 +1076,7 @@ class UnitreeG1LowLevelBridge:
 
         self._lock = threading.Lock()
         self._tx_io_lock = threading.Lock()
+        self._tx_wake_evt = threading.Event()
         self._zero_kp_sdk = np.zeros(29, dtype=np.float64)
         self._cmd_q = np.zeros(29, dtype=np.float64)
         self._cmd_kp = np.zeros(29, dtype=np.float64)
@@ -1237,6 +1238,7 @@ class UnitreeG1LowLevelBridge:
             self._cmd_kd = np.asarray(kd_sdk, dtype=np.float64).copy()
             self._cmd_version += 1
             self._cmd_update_t = time.perf_counter()
+        self._tx_wake_evt.set()
 
     def set_pure_damping(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
         q = self._last_snapshot.q_sdk if q_meas_sdk is None else np.asarray(q_meas_sdk, dtype=np.float64)
@@ -1246,6 +1248,7 @@ class UnitreeG1LowLevelBridge:
             self._cmd_kd = self.damping_kd_sdk.copy()
             self._cmd_version += 1
             self._cmd_update_t = time.perf_counter()
+        self._tx_wake_evt.set()
 
     def latch_damping_fault(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
         """Immediately latch pure `kp=0, kd=8.0` damping and flush 1 packet now (blocks post-SIGCONT `kp>0`!)."""
@@ -1262,6 +1265,7 @@ class UnitreeG1LowLevelBridge:
             kp_out = self._cmd_kp.copy()
             kd_out = self._cmd_kd.copy()
         self._publish_once(q_out, kp_out, kd_out, is_damping=True, cmd_version=ver_out)
+        self._tx_wake_evt.set()
 
     def _fill_dds_lowcmd(self, cmd: Any, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> Any:
         cmd.mode_pr = self.expected_mode_pr
@@ -1451,8 +1455,8 @@ class UnitreeG1LowLevelBridge:
 
     def _tx_loop(self) -> None:
         dt = 1.0 / max(10.0, self.lowcmd_tx_hz)
-        next_t = time.perf_counter()
         while self._tx_running:
+            self._tx_wake_evt.clear()
             now = time.perf_counter()
             is_damp_pkt = False
             with self._lock:
@@ -1474,15 +1478,15 @@ class UnitreeG1LowLevelBridge:
                     cmd_ver = int(self._cmd_version)
                     is_damp_pkt = float(np.max(kp_out)) <= 0.0
             self._publish_once(q_out, kp_out, kd_out, is_damping=is_damp_pkt, cmd_version=cmd_ver)
-            next_t += dt
-            rem = next_t - time.perf_counter()
+            rem = dt - (time.perf_counter() - now)
             if rem > 0.0:
-                time.sleep(rem)
-            else:
-                next_t = time.perf_counter()
+                # Wake immediately (< 0.1 ms) when 50 Hz control posts a new `set_command()` instead of waiting 0..10 ms!
+                # Keeps full 100 Hz keepalive & 120 ms watchdog heartbeat when no new command arrives.
+                self._tx_wake_evt.wait(timeout=rem)
 
     def stop_tx(self) -> None:
         self._tx_running = False
+        self._tx_wake_evt.set()
         if self._tx_thread is not None:
             self._tx_thread.join(timeout=0.5)
             self._tx_thread = None

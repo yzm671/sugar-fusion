@@ -764,12 +764,15 @@ def main() -> None:
                     flush=True,
                 )
 
-            if step_idx % 10 == 0:
-                next_tick += 10.0 * sim_dt
+            # Smooth 4 ms (2-substep) real-time pacing instead of 20 ms burst-sleep:
+            # eliminates 0..20 ms LowState staleness + 0..20 ms LowCmd wait beat jitter that pushed
+            # dual-process closed-loop delay past 35 ms (into Tracker oscillation margin) while keeping CPU idle!
+            if step_idx % 2 == 0:
+                next_tick += 2.0 * sim_dt
                 rem = next_tick - time.perf_counter()
                 if rem > 0.0:
                     time.sleep(rem)
-                else:
+                elif rem < -0.020:
                     next_tick = time.perf_counter()
     except KeyboardInterrupt:
         pass
