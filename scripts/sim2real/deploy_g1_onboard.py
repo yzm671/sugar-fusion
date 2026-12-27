@@ -18,6 +18,7 @@ Strictly enforces ALL 12 real-robot hard invariants (`INV-01` ~ `INV-12`):
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass, field
 import gc
 import json
@@ -84,6 +85,7 @@ from scripts.sim2real.safety_guard import (  # noqa: E402
     SafetyGuard,
     SafetyGuardConfig,
     compute_damping_kd_sdk,
+    quat_wxyz_to_roll_pitch_deg,
 )
 
 
@@ -927,6 +929,19 @@ class LowStateSnapshot:
     imu_gyro_b: np.ndarray         # (3,)
     mode_machine: int = 5
     remote_keys: int = 0           # Bitmask from wireless_remote (`L2+B` E-stop)
+    motor_temp_max_c: float = 25.0 # Max motor winding/MOS temperature across 29 DoFs (deg C)
+    motor_temp_hot_idx: int = -1   # SDK joint index of hottest motor
+
+
+def _extract_motor_temp_c(temp_val: Any) -> float:
+    """Safely parse Unitree HG `MotorState_.temperature` (scalar or `[winding, mos]` sequence) into Celsius."""
+    if temp_val is None:
+        return 0.0
+    if isinstance(temp_val, (list, tuple, np.ndarray)):
+        vals = [float(x) for x in temp_val if math.isfinite(float(x))]
+        return max(vals) if vals else 0.0
+    v = float(temp_val)
+    return v if math.isfinite(v) else 0.0
 
 
 # Unitree wireless remote key bits (`L2 = 1<<5`, `B = 1<<9` in standard G1 KeyMap)
@@ -1153,6 +1168,66 @@ class UnitreeG1LowLevelBridge:
         self._lowcmd_default_fn = unitree_hg_msg_dds__LowCmd_
         self._crc = CRC()
 
+    def ensure_debug_mode(
+        self,
+        *,
+        auto_release: bool = True,
+        timeout_s: float = 5.0,
+        client: Any = None,
+    ) -> Tuple[bool, str]:
+        """Verify G1 is in low-level Debug Mode (release built-in `ai`/motion controller to prevent control-fighting).
+
+        NEVER calls `SelectMode("ai")` (`INV-04`). Automatically skipped on UDP or loopback Sim2Sim (`lo`)
+        unless an explicit mock `client` is injected for testing.
+        """
+        if client is None:
+            if self.transport != "dds":
+                return True, "udp_transport_skip"
+            if str(self.dds_interface).strip() == "lo":
+                return True, "sim2sim_loopback_skip"
+            from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
+
+            client = MotionSwitcherClient()
+            client.SetTimeout(float(timeout_s))
+            client.Init()
+
+        def _parse_check(ret: Any) -> Tuple[int, str]:
+            if isinstance(ret, tuple) and len(ret) >= 2:
+                st, res = int(ret[0]), ret[1]
+            else:
+                st, res = -1, None
+            name = ""
+            if isinstance(res, dict):
+                name = str(res.get("name", "") or "").strip()
+            elif res is not None:
+                name = str(getattr(res, "name", "") or "").strip()
+            return st, name
+
+        try:
+            st0, mode0 = _parse_check(client.CheckMode())
+        except Exception as exc:
+            return False, "check_mode_error(%s)" % exc
+        if st0 == 0 and mode0 == "":
+            return True, "already_debug_mode"
+        if not auto_release:
+            return False, "active_mode=%s(status=%d,auto_release=False)" % (mode0 or "unknown", st0)
+
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        last_st, last_mode = st0, mode0
+        while time.monotonic() < deadline:
+            try:
+                client.ReleaseMode()
+            except Exception as exc:
+                return False, "release_mode_error(%s)" % exc
+            time.sleep(0.2)
+            try:
+                last_st, last_mode = _parse_check(client.CheckMode())
+            except Exception as exc:
+                return False, "check_mode_poll_error(%s)" % exc
+            if last_st == 0 and last_mode == "":
+                return True, "released_from_%s_to_debug_mode" % (mode0 or "active")
+        return False, "release_mode_timeout(status=%d,mode=%s)" % (last_st, last_mode or "unknown")
+
     def read_lowstate(self) -> LowStateSnapshot:
         """Non-blocking on-demand 50 Hz drain of `KeepLast(1)` `rt/lowstate` reader (`INV-02`) or UDP socket."""
         now = time.perf_counter()
@@ -1196,6 +1271,13 @@ class UnitreeG1LowLevelBridge:
                 ig = np.array([float(msg.imu_state.gyroscope[k]) for k in range(3)], dtype=np.float64)
                 rem_bytes = bytes(msg.wireless_remote[:4])
                 rem_keys = struct.unpack("<H", rem_bytes[2:4])[0] if len(rem_bytes) >= 4 else 0
+                t_max = 0.0
+                t_idx = -1
+                for i in range(29):
+                    ti = _extract_motor_temp_c(getattr(msg.motor_state[i], "temperature", 0.0))
+                    if ti > t_max:
+                        t_max = ti
+                        t_idx = i
                 self._last_state_t = now
                 self._last_snapshot = LowStateSnapshot(
                     valid=True,
@@ -1207,6 +1289,8 @@ class UnitreeG1LowLevelBridge:
                     imu_gyro_b=ig,
                     mode_machine=int(msg.mode_machine),
                     remote_keys=int(rem_keys),
+                    motor_temp_max_c=float(t_max),
+                    motor_temp_hot_idx=int(t_idx),
                 )
         age_ms = (now - self._last_state_t) * 1000.0 if self._last_snapshot.valid else 9999.0
         return LowStateSnapshot(
@@ -1219,6 +1303,8 @@ class UnitreeG1LowLevelBridge:
             imu_gyro_b=self._last_snapshot.imu_gyro_b.copy(),
             mode_machine=self._last_snapshot.mode_machine,
             remote_keys=self._last_snapshot.remote_keys,
+            motor_temp_max_c=float(self._last_snapshot.motor_temp_max_c),
+            motor_temp_hot_idx=int(self._last_snapshot.motor_temp_hot_idx),
         )
 
     @property
@@ -1525,6 +1611,13 @@ class UnitreeG1LowLevelBridge:
             if wait_fn is not None:
                 wait_fn()
             else:
+                if sys.platform != "win32" and sys.stdin.isatty():
+                    try:
+                        import termios
+
+                        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+                    except Exception:
+                        pass
                 input()
         finally:
             stop_evt.set()
@@ -1713,6 +1806,13 @@ class SessionConfig:
     static_target_pos_w: Optional[Tuple[float, float, float]] = None
     target_yaw_deg: float = 0.0
     min_move_dist_m: float = 0.55
+    max_move_dist_m: float = 2.50
+    manual_start_carry: bool = False
+    require_ramp_complete_for_takeover: bool = True
+    takeover_max_tilt_deg: float = 15.0
+    geofence_radius_m: float = 3.50
+    motor_temp_warn_c: float = 75.0
+    motor_temp_soft_c: float = 85.0
     box_settle_sec: float = 1.5
     box_settle_pos_tol_m: float = 0.03
     reanchor_move_thresh_m: float = 0.15
@@ -1783,6 +1883,14 @@ class OnboardSessionFSM:
         self.last_alert: str = ""
         self._hang_start_q_sdk: Optional[np.ndarray] = None
         self._hang_step: int = 0
+        self._carry_armed: bool = False
+        self._armed_anchor_xy_w: Optional[np.ndarray] = None
+        self._armed_det_pos_b: Optional[np.ndarray] = None
+        self._armed_det_quat_b: Optional[np.ndarray] = None
+        self._armed_gdist_m: float = 0.0
+        self._geofence_origin_xy_w: Optional[np.ndarray] = None
+        self._step_counter: int = 0
+        self._last_temp_warn_step: int = -1000
 
         # Black-box telemetry ring for `run.npz`
         self.log_rows: Dict[str, List[Any]] = {
@@ -1809,6 +1917,7 @@ class OnboardSessionFSM:
             "nav_target_b": [],
             "fusion_state": [],
             "palm_span_m": [],
+            "motor_temp_max_c": [],
         }
         self._pending_loop_total_ms: float = 0.0
         self._pending_read_ms: float = 0.0
@@ -1914,6 +2023,7 @@ class OnboardSessionFSM:
     ) -> SafetyFilterResult:
         """Advance single-process `5_session` FSM by one 50 Hz step (NEVER auto-damps on timeout or latch!)."""
         t0 = time.perf_counter()
+        self._step_counter += 1
         key = str(key_pressed).strip().lower()
 
         # 0. Global instant damping trigger: `o` key or remote `L2+B` (`INV-04/05`)
@@ -1942,14 +2052,37 @@ class OnboardSessionFSM:
                 self._hang_start_q_sdk = lowstate.q_sdk.copy()
                 self._hang_step = 0
                 self.safety.reset(lowstate.q_sdk)
+            takeover_accepted = False
             if key in ("enter", "\r", "\n", "]"):
-                self.runtime.init_history_from_measurement(lowstate.q_sdk, lowstate.qd_sdk, lowstate.imu_gyro_b, proj_g)
-                self.state = "GROUND_VERIFY"
-                self._ground_ok = False
-                self.last_alert = "Entered GROUND_VERIFY (closed-loop 50Hz stand)."
-            else:
+                roll_deg, pitch_deg = quat_wxyz_to_roll_pitch_deg(lowstate.imu_quat_wxyz)
+                if self.cfg.require_ramp_complete_for_takeover and self._hang_step < 125:
+                    rem_s = max(0.0, float(125 - self._hang_step) * float(self.cfg.control_dt))
+                    self.last_alert = (
+                        "[BLOCKED] PRE_HANGING ramp incomplete (%d/125 steps, %.1fs left). Wait until ramp completes before Enter."
+                        % (self._hang_step, rem_s)
+                    )
+                elif (
+                    abs(roll_deg) >= float(self.cfg.takeover_max_tilt_deg)
+                    or abs(pitch_deg) >= float(self.cfg.takeover_max_tilt_deg)
+                ):
+                    self.last_alert = (
+                        "[BLOCKED] PRE_HANGING tilt too large (roll=%.1fdeg, pitch=%.1fdeg, limit=%.1fdeg). Plant feet upright before Enter."
+                        % (roll_deg, pitch_deg, float(self.cfg.takeover_max_tilt_deg))
+                    )
+                else:
+                    takeover_accepted = True
+                    self.runtime.init_history_from_measurement(lowstate.q_sdk, lowstate.qd_sdk, lowstate.imu_gyro_b, proj_g)
+                    self._geofence_origin_xy_w = np.asarray(T_W_torso[:2, 3], dtype=np.float64).copy()
+                    self.state = "GROUND_VERIFY"
+                    self._ground_ok = False
+                    self.last_alert = "Entered GROUND_VERIFY (closed-loop 50Hz stand-locked, geofence origin set)."
+            if not takeover_accepted:
                 alpha = min(1.0, float(self._hang_step + 1) / 125.0)
                 self._hang_step += 1
+                if self._hang_step == 125 and self.cfg.require_ramp_complete_for_takeover:
+                    self.last_alert = (
+                        "[READY] PRE_HANGING 2.5s ramp complete! Plant both feet flat on floor and press <Enter> to stand-lock."
+                    )
                 q_cmd = (1.0 - alpha) * self._hang_start_q_sdk + alpha * self.runtime.default_q_sdk.astype(np.float64)
                 res = self.safety.filter_command(
                     q_cmd_sdk=q_cmd,
@@ -1959,6 +2092,8 @@ class OnboardSessionFSM:
                     q_meas_sdk=lowstate.q_sdk,
                     qd_meas_sdk=lowstate.qd_sdk,
                     lowstate_age_ms=lowstate.age_ms,
+                    motor_temp_max_c=lowstate.motor_temp_max_c,
+                    motor_temp_hot_idx=lowstate.motor_temp_hot_idx,
                 )
                 if res.hard_fault:
                     self.state = "DAMPING_FAULT"
@@ -2022,9 +2157,19 @@ class OnboardSessionFSM:
                 self._settle_ref_xy = None
                 self._settle_start_t = None
                 self._settle_miss_streak = 0
-                self.last_alert = (
-                    calib_msg + "[READY] Entered SEARCH_AND_STAND. Pre-slack gantry rope 40-45cm before placing box!"
-                )
+                self._carry_armed = False
+                self._armed_anchor_xy_w = None
+                self._armed_det_pos_b = None
+                self._armed_det_quat_b = None
+                if self.cfg.manual_start_carry:
+                    self.last_alert = (
+                        calib_msg
+                        + "[READY] Entered SEARCH_AND_STAND (stand-locked). Pre-slack rope 40-45cm, place box, wait for [ARMED], then press 'g' to carry!"
+                    )
+                else:
+                    self.last_alert = (
+                        calib_msg + "[READY] Entered SEARCH_AND_STAND. Pre-slack gantry rope 40-45cm before placing box!"
+                    )
 
         # 4. Fuse box pose (`VISION_TRACK <-> BLIND_FK_LOCK <-> RELEASE_HOLD`)
         holding_now = self.is_holding_box()
@@ -2060,6 +2205,20 @@ class OnboardSessionFSM:
             )
 
         # 5. State transitions across `SEARCH_AND_STAND <-> CARRY_ACTIVE <-> PAUSED_STAND / SAFE_STAND`
+        if (
+            float(self.cfg.motor_temp_warn_c) > 0.0
+            and float(lowstate.motor_temp_max_c) >= float(self.cfg.motor_temp_warn_c)
+            and float(lowstate.motor_temp_max_c) < float(self.cfg.motor_temp_soft_c)
+            and (self._step_counter - self._last_temp_warn_step) >= 100
+        ):
+            self._last_temp_warn_step = self._step_counter
+            self.last_alert = "[WARN] Motor temperature high: %.1fC (sdk=%d, soft=%.1fC, hard=%.1fC)." % (
+                float(lowstate.motor_temp_max_c),
+                int(lowstate.motor_temp_hot_idx),
+                float(self.cfg.motor_temp_soft_c),
+                float(self.safety.cfg.motor_temp_hard_c),
+            )
+
         if self.state == "SEARCH_AND_STAND":
             ok_box, why_box = valid_start_box(
                 vision_det,
@@ -2077,6 +2236,7 @@ class OnboardSessionFSM:
                     self._settle_ref_xy = cur_xy_w.copy()
                     self._settle_steps = 1
                     self._settle_start_t = float(lowstate.timestamp_s)
+                    self._carry_armed = False
                 else:
                     self._settle_ref_xy = 0.90 * self._settle_ref_xy + 0.10 * cur_xy_w
                     self._settle_steps += 1
@@ -2097,7 +2257,30 @@ class OnboardSessionFSM:
                     ok_dist, gdist = self.runtime.set_target_world(
                         tp_w, tq_w, box_pos_w=np.array([anchor_xy_w[0], anchor_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64)
                     )
-                    if ok_dist:
+                    ok_max_dist = (float(self.cfg.max_move_dist_m) <= 0.0) or (float(gdist) <= float(self.cfg.max_move_dist_m))
+                    if not ok_dist:
+                        self._carry_armed = False
+                        self.last_alert = "REFUSED start: net carry distance %.2fm < %.2fm (`INV-08`)." % (
+                            gdist,
+                            self.cfg.min_move_dist_m,
+                        )
+                    elif not ok_max_dist:
+                        self._carry_armed = False
+                        self.last_alert = "REFUSED start: net carry distance %.2fm > %.2fm (max_move_dist_m)." % (
+                            gdist,
+                            self.cfg.max_move_dist_m,
+                        )
+                    elif self.cfg.manual_start_carry:
+                        self._carry_armed = True
+                        self._armed_anchor_xy_w = anchor_xy_w.copy()
+                        self._armed_det_pos_b = np.asarray(vision_det.obj_pos_b, dtype=np.float64).copy()
+                        self._armed_det_quat_b = np.asarray(vision_det.obj_quat_b, dtype=np.float64).copy()
+                        self._armed_gdist_m = float(gdist)
+                        self.last_alert = (
+                            "[ARMED] Stand-locked & box ready (gdist=%.2fm). Press 'g' to start CARRY_ACTIVE (or 'o' to damp)."
+                            % gdist
+                        )
+                    else:
                         self.fusion.reset(
                             init_pos_b=vision_det.obj_pos_b,
                             init_quat_b=vision_det.obj_quat_b,
@@ -2113,19 +2296,66 @@ class OnboardSessionFSM:
                         self.runtime.gen_plan_step = -999
                         self.state = "CARRY_ACTIVE"
                         self.last_alert = "CARRY_ACTIVE started (gdist=%.2fm)." % gdist
-                    else:
-                        self.last_alert = "REFUSED start: net carry distance %.2fm < %.2fm (`INV-08`)." % (
-                            gdist,
-                            self.cfg.min_move_dist_m,
-                        )
             elif has_new_vision_frame:
                 self._settle_miss_streak += 1
                 if self._settle_miss_streak >= 3:
                     self._settle_steps = 0
                     self._settle_ref_xy = None
                     self._settle_start_t = None
+                    self._carry_armed = False
+
+            if self.state == "SEARCH_AND_STAND" and self.cfg.manual_start_carry and key == "g":
+                if self._carry_armed and self._armed_anchor_xy_w is not None and self._armed_det_pos_b is not None:
+                    if float(lio_age_ms) > float(self.cfg.lio_timeout_ms):
+                        self.last_alert = "[BLOCKED] Press 'g' rejected: LIO stale (%.0fms > %.0fms)." % (
+                            float(lio_age_ms),
+                            float(self.cfg.lio_timeout_ms),
+                        )
+                    else:
+                        anchor_xy_w = self._armed_anchor_xy_w.copy()
+                        tp_w, tq_w = self._compute_target_from_box_w(
+                            np.array([anchor_xy_w[0], anchor_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64),
+                            T_W_torso,
+                        )
+                        ok_dist, gdist = self.runtime.set_target_world(
+                            tp_w,
+                            tq_w,
+                            box_pos_w=np.array([anchor_xy_w[0], anchor_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64),
+                        )
+                        ok_max_dist = (float(self.cfg.max_move_dist_m) <= 0.0) or (float(gdist) <= float(self.cfg.max_move_dist_m))
+                        if ok_dist and ok_max_dist:
+                            self.fusion.reset(
+                                init_pos_b=self._armed_det_pos_b,
+                                init_quat_b=self._armed_det_quat_b,
+                                T_W_torso=T_W_torso,
+                            )
+                            self._start_box_xy_w = anchor_xy_w.copy()
+                            self._start_T_W_torso = T_W_torso.copy()
+                            self._reanchor_streak = 0
+                            self._vision_loss_frames = 0
+                            self._carry_armed = False
+                            self.runtime.has_lifted_box = False
+                            self.runtime.is_latched = False
+                            self.runtime.is_paused = False
+                            self.runtime.gen_plan_step = -999
+                            self.state = "CARRY_ACTIVE"
+                            self.last_alert = "CARRY_ACTIVE started by operator 'g' (gdist=%.2fm)." % gdist
+                        else:
+                            self._carry_armed = False
+                            self.last_alert = "REFUSED start on 'g': carry distance %.2fm outside [%.2f, %.2f]m." % (
+                                gdist,
+                                self.cfg.min_move_dist_m,
+                                self.cfg.max_move_dist_m,
+                            )
+                else:
+                    self.last_alert = "[BLOCKED] Press 'g' ignored: waiting for box settled & [ARMED] in workspace."
 
         elif self.state == "CARRY_ACTIVE":
+            geo_dist_m = (
+                float(np.linalg.norm(np.asarray(T_W_torso[:2, 3], dtype=np.float64) - self._geofence_origin_xy_w))
+                if self._geofence_origin_xy_w is not None
+                else 0.0
+            )
             if key in ("p", " "):
                 self.runtime.pause_to_stand(holding_box=holding_now)
                 self.state = "PAUSED_STAND"
@@ -2134,6 +2364,21 @@ class OnboardSessionFSM:
                 self.runtime.pause_to_stand(holding_box=holding_now)
                 self.state = "SAFE_STAND"
                 self.last_alert = "Soft fault: LIO timeout (%.0fms) -> SAFE_STAND." % lio_age_ms
+            elif float(self.cfg.motor_temp_soft_c) > 0.0 and float(lowstate.motor_temp_max_c) >= float(self.cfg.motor_temp_soft_c):
+                self.runtime.pause_to_stand(holding_box=holding_now)
+                self.state = "SAFE_STAND"
+                self.last_alert = "Soft fault: motor overtemp (sdk=%d, %.1fC >= %.1fC) -> SAFE_STAND." % (
+                    int(lowstate.motor_temp_hot_idx),
+                    float(lowstate.motor_temp_max_c),
+                    float(self.cfg.motor_temp_soft_c),
+                )
+            elif float(self.cfg.geofence_radius_m) > 0.0 and geo_dist_m > float(self.cfg.geofence_radius_m):
+                self.runtime.pause_to_stand(holding_box=holding_now)
+                self.state = "SAFE_STAND"
+                self.last_alert = "Soft fault: LIO geofence exceeded (%.2fm > %.2fm) -> SAFE_STAND." % (
+                    geo_dist_m,
+                    float(self.cfg.geofence_radius_m),
+                )
             elif (not holding_now) and (not self.runtime.has_lifted_box):
                 # Mid-approach dynamic box re-acquisition & relocation handling (`ISS-08`).
                 # Strictly gated by `not self.runtime.has_lifted_box` so post-placement release at the goal
@@ -2210,6 +2455,9 @@ class OnboardSessionFSM:
                     self.runtime.is_paused = False
                     self._settle_steps = 0
                     self._settle_ref_xy = None
+                    self._settle_start_t = None
+                    self._settle_miss_streak = 0
+                    self._carry_armed = False
                     self.state = "SEARCH_AND_STAND"
                     self.last_alert = "Returned to SEARCH_AND_STAND from empty pause."
 
@@ -2219,6 +2467,9 @@ class OnboardSessionFSM:
                 self.runtime.is_latched = False
                 self._settle_steps = 0
                 self._settle_ref_xy = None
+                self._settle_start_t = None
+                self._settle_miss_streak = 0
+                self._carry_armed = False
                 self.state = "SEARCH_AND_STAND"
                 self.last_alert = "Returned to SEARCH_AND_STAND from SAFE_STAND."
 
@@ -2254,10 +2505,12 @@ class OnboardSessionFSM:
         if self.state == "CARRY_ACTIVE":
             if rt_out.is_latched:
                 self.state = "SAFE_STAND"
-                self.last_alert = "Placement latched -> SAFE_STAND (closed-loop stand, no auto-damping)."
+                self._carry_armed = False
+                self.last_alert = "Placement latched -> SAFE_STAND (stand-locked, no auto-damping; press 'p' for next box or 'o' to damp)."
             elif rt_out.soft_fault is not None:
                 self.runtime.pause_to_stand(holding_box=self.is_holding_box())
                 self.state = "SAFE_STAND"
+                self._carry_armed = False
                 self.last_alert = "Soft fault (%s) -> SAFE_STAND." % rt_out.soft_fault
 
         # 7. Hard-fault millisecond safety filter (`INV-05`)
@@ -2269,6 +2522,8 @@ class OnboardSessionFSM:
             q_meas_sdk=lowstate.q_sdk,
             qd_meas_sdk=lowstate.qd_sdk,
             lowstate_age_ms=lowstate.age_ms,
+            motor_temp_max_c=lowstate.motor_temp_max_c,
+            motor_temp_hot_idx=lowstate.motor_temp_hot_idx,
         )
         if s_res.hard_fault:
             self.state = "DAMPING_FAULT"
@@ -2326,6 +2581,7 @@ class OnboardSessionFSM:
         self.log_rows["nav_target_b"].append(np.asarray(getattr(self.runtime, "last_nav_target_b", np.zeros(2)), dtype=np.float32).reshape(2))
         self.log_rows["fusion_state"].append(str(fusion_state))
         self.log_rows["palm_span_m"].append(float(palm_span_m))
+        self.log_rows["motor_temp_max_c"].append(float(lowstate.motor_temp_max_c))
 
     def save_run_npz(self, out_path: Path) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2354,6 +2610,7 @@ class OnboardSessionFSM:
             nav_target_b=np.asarray(self.log_rows["nav_target_b"], dtype=np.float32),
             fusion_state=np.asarray(self.log_rows["fusion_state"]),
             palm_span_m=np.asarray(self.log_rows["palm_span_m"], dtype=np.float32),
+            motor_temp_max_c=np.asarray(self.log_rows["motor_temp_max_c"], dtype=np.float32),
             fault_reason=np.asarray(self.fault_reason),
             planner_req=np.asarray(self.runtime.planner.req_count, dtype=np.int32),
             planner_delivered=np.asarray(self.runtime.planner.delivered_count, dtype=np.int32),
@@ -2384,6 +2641,73 @@ def _poll_stdin_key_nonblocking() -> str:
     return ""
 
 
+class _NonBlockingKeyReader:
+    """Instant single-key non-blocking keyboard reader (POSIX TTY `cbreak` + Windows console/pipe)."""
+
+    def __init__(self) -> None:
+        self._posix_fd: Optional[int] = None
+        self._posix_old_attrs: Any = None
+        self._win_queue: Optional[Any] = None
+        self._win_lock = threading.Lock()
+        self._win_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if sys.platform == "win32":
+            try:
+                is_tty = bool(sys.stdin is not None and sys.stdin.isatty())
+            except Exception:
+                is_tty = False
+            if not is_tty and sys.stdin is not None:
+                self._win_queue = deque(maxlen=64)
+
+                def _pump() -> None:
+                    while True:
+                        try:
+                            ch = sys.stdin.read(1)
+                        except Exception:
+                            break
+                        if not ch:
+                            break
+                        with self._win_lock:
+                            if self._win_queue is not None:
+                                self._win_queue.append("enter" if ch in ("\r", "\n") else ch)
+
+                self._win_thread = threading.Thread(target=_pump, name="stdin_pipe_reader", daemon=True)
+                self._win_thread.start()
+            return
+        try:
+            if sys.stdin is not None and sys.stdin.isatty():
+                import termios
+                import tty
+
+                fd = sys.stdin.fileno()
+                self._posix_old_attrs = termios.tcgetattr(fd)
+                self._posix_fd = fd
+                tty.setcbreak(fd)
+        except Exception:
+            self._posix_fd = None
+            self._posix_old_attrs = None
+
+    def poll(self) -> str:
+        if self._win_queue is not None:
+            with self._win_lock:
+                if self._win_queue:
+                    return str(self._win_queue.popleft())
+            return ""
+        return _poll_stdin_key_nonblocking()
+
+    def restore(self) -> None:
+        if self._posix_fd is not None and self._posix_old_attrs is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self._posix_fd, termios.TCSADRAIN, self._posix_old_attrs)
+            except Exception:
+                pass
+            self._posix_fd = None
+            self._posix_old_attrs = None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Continuous 5_session Onboard Deployer for Unitree G1 EDU (v3.5b)")
     parser.add_argument("--config", type=str, default=str(_FUSION_ROOT / "sim2real" / "configs" / "g1edu_u2_v6_v35b.yaml"))
@@ -2391,6 +2715,11 @@ def main() -> None:
     parser.add_argument("--target_pos_w", type=float, nargs=3, default=None, help="Optional static target world XYZ")
     parser.add_argument("--target_yaw_deg", type=float, default=0.0)
     parser.add_argument("--enable_avoidance", action="store_true", help="Enable Stage B world-frame A* ESDF avoidance")
+    parser.add_argument("--manual_start", action="store_true", help="Require explicit 'g' key in SEARCH_AND_STAND to start CARRY_ACTIVE")
+    parser.add_argument("--auto_start_carry", action="store_true", help="Auto-start CARRY_ACTIVE after 1.5s box settle (overrides --manual_start/YAML)")
+    parser.add_argument("--skip_mode_switch", action="store_true", help="Skip MotionSwitcherClient Debug-Mode check & mode_machine gate")
+    parser.add_argument("--geofence_radius_m", type=float, default=None, help="Override LIO soft-stop geofence radius in meters (<=0 disables)")
+    parser.add_argument("--max_move_dist_m", type=float, default=None, help="Override maximum allowed carry displacement in meters (<=0 disables)")
     parser.add_argument("--lowlevel_transport", type=str, choices=("dds", "udp"), default="dds", help="LowState/LowCmd transport")
     parser.add_argument("--dds_domain_id", type=int, default=None, help="Override DDS domain id (e.g. 1 for Sim2Sim, 0 for real G1)")
     parser.add_argument("--dds_interface", type=str, default=None, help="Override DDS NIC (e.g. lo for Sim2Sim, eth0 for real G1)")
@@ -2447,15 +2776,48 @@ def main() -> None:
             damping_kd_leg_waist=float(s_raw["damping_kd_min_leg_waist"]),
             damping_kd_arm=float(s_raw["damping_kd_min_arm"]),
             damping_kd_wrist=float(s_raw["damping_kd_min_wrist"]),
+            motor_temp_hard_c=float(s_raw.get("motor_temp_hard_c", 95.0)),
+            stall_track_err_rad=float(s_raw.get("stall_track_err_rad", 1.85)),
+            stall_vel_thresh_rad_s=float(s_raw.get("stall_vel_thresh_rad_s", 0.25)),
+            stall_max_steps=int(s_raw.get("stall_max_steps", 25)),
         )
     )
     move_xy = tuple(cfg_raw["runtime"]["default_move_xy"]) if args.move_xy is None else (float(args.move_xy[0]), float(args.move_xy[1]))
+    max_move_dist_m = (
+        float(cfg_raw["runtime"].get("max_move_dist_m", 2.50))
+        if args.max_move_dist_m is None
+        else float(args.max_move_dist_m)
+    )
+    if args.target_pos_w is None and max_move_dist_m > 0.0:
+        req_dist = math.hypot(float(move_xy[0]), float(move_xy[1]))
+        if req_dist > max_move_dist_m:
+            raise ValueError(
+                "Refusing --move_xy %s: norm %.2fm exceeds max_move_dist_m=%.2fm!"
+                % (move_xy, req_dist, max_move_dist_m)
+            )
+    manual_start_flag = (
+        False
+        if args.auto_start_carry
+        else (True if args.manual_start else bool(cfg_raw["runtime"].get("manual_start_carry", False)))
+    )
+    geofence_r = (
+        float(s_raw.get("geofence_radius_m", 3.50))
+        if args.geofence_radius_m is None
+        else float(args.geofence_radius_m)
+    )
     ws = cfg_raw["box_spec"]["safe_initial_workspace"]
     sess_cfg = SessionConfig(
         move_xy=(float(move_xy[0]), float(move_xy[1])),
         static_target_pos_w=(None if args.target_pos_w is None else tuple(float(v) for v in args.target_pos_w)),
         target_yaw_deg=float(args.target_yaw_deg),
         min_move_dist_m=float(cfg_raw["runtime"]["min_move_dist_m"]),
+        max_move_dist_m=max_move_dist_m,
+        manual_start_carry=manual_start_flag,
+        require_ramp_complete_for_takeover=(args.auto_enter_after_sec < 0.0),
+        takeover_max_tilt_deg=float(s_raw.get("takeover_max_tilt_deg", 15.0)),
+        geofence_radius_m=geofence_r,
+        motor_temp_warn_c=float(s_raw.get("motor_temp_warn_c", 75.0)),
+        motor_temp_soft_c=float(s_raw.get("motor_temp_soft_c", 85.0)),
         box_settle_sec=float(cfg_raw["runtime"]["box_settle_sec"]),
         box_settle_pos_tol_m=float(cfg_raw["runtime"]["box_settle_pos_tol_m"]),
         reanchor_move_thresh_m=float(cfg_raw["runtime"]["reanchor_move_thresh_m"]),
@@ -2531,11 +2893,26 @@ def main() -> None:
         extract_obstacles=rt_cfg.enable_avoidance,
     )
     print(
-        "[5_session] Ready (transport=%s domain=%d nic=%s, avoidance=%s, cam=%s, ddim=%d, move_xy=%s). Connecting..."
-        % (args.lowlevel_transport, dds_domain, dds_nic, rt_cfg.enable_avoidance, args.camera_source, ddim, sess_cfg.move_xy),
+        "[5_session] Ready (transport=%s domain=%d nic=%s, avoidance=%s, manual_start=%s, cam=%s, ddim=%d, move_xy=%s, geofence=%.1fm). Connecting..."
+        % (
+            args.lowlevel_transport,
+            dds_domain,
+            dds_nic,
+            rt_cfg.enable_avoidance,
+            sess_cfg.manual_start_carry,
+            args.camera_source,
+            ddim,
+            sess_cfg.move_xy,
+            sess_cfg.geofence_radius_m,
+        ),
         flush=True,
     )
     bridge.connect_lowstate()
+    if not args.skip_mode_switch:
+        ok_dbg, dbg_msg = bridge.ensure_debug_mode(auto_release=True)
+        print("[5_session] Debug mode check: ok=%s (%s)" % (ok_dbg, dbg_msg), flush=True)
+        if not ok_dbg:
+            raise RuntimeError("Refusing to start TX: failed to verify/enter G1 Debug Mode (%s)!" % dbg_msg)
     lio_rx.bind()
 
     # Wait for first valid LowState sample before engaging PRE_HANGING ramp (prevents cold-start q=0 jump!)
@@ -2544,6 +2921,11 @@ def main() -> None:
     while True:
         ls0 = bridge.read_lowstate()
         if ls0.valid:
+            if (not args.skip_mode_switch) and int(ls0.mode_machine) != int(bridge.expected_mode_machine):
+                raise RuntimeError(
+                    "LowState mode_machine=%d != expected %d (check G1 29-DoF / Debug Mode)! Refusing to start TX."
+                    % (int(ls0.mode_machine), int(bridge.expected_mode_machine))
+                )
             bridge.set_pure_damping(ls0.q_sdk)
             break
         if args.max_sim_sec > 0.0 and (time.monotonic() - wait_t0) > float(args.max_sim_sec):
@@ -2559,8 +2941,18 @@ def main() -> None:
     gc.collect()
     gc_stats_start = [int(s["collections"]) for s in gc.get_stats()]
     bridge.start_tx()
-    print("[5_session] LowState synced! In PRE_HANGING (2.5s ramp). Press <Enter> when feet touch ground, `o` to damp.", flush=True)
+    print(
+        "[5_session] LowState synced (mode_machine=%d)! In PRE_HANGING (2.5s ramp).\n"
+        "[5_session] Keys: <Enter>=stand-lock (after 2.5s ramp & upright) | c=ground-calib | %s | p/Space=pause/resume | o=DAMPING E-STOP"
+        % (
+            int(ls0.mode_machine),
+            "g=start-carry (MANUAL)" if sess_cfg.manual_start_carry else "auto-carry after 1.5s box settle",
+        ),
+        flush=True,
+    )
 
+    key_reader = _NonBlockingKeyReader()
+    key_reader.start()
     dt = 1.0 / float(cfg_raw["runtime"]["control_hz"])
     wd_limit_ms = float(s_raw["lowcmd_watchdog_timeout_ms"])
     next_t = time.monotonic()
@@ -2607,7 +2999,7 @@ def main() -> None:
             )
             now_wall_s = time.time()
             pose_hist.push(now_wall_s, T_W_torso)
-            key = _poll_stdin_key_nonblocking()
+            key = key_reader.poll()
             if (
                 (not auto_entered)
                 and args.auto_enter_after_sec >= 0.0
@@ -2684,6 +3076,7 @@ def main() -> None:
             else:
                 next_t = time.monotonic()
     finally:
+        key_reader.restore()
         fsm.tx_watchdog_trips = int(bridge.watchdog_trips)
         fsm.tx_write_failures = int(bridge.write_failures)
         if args.no_exit_prompt:

@@ -63,6 +63,10 @@ class SafetyGuardConfig:
     damping_kd_leg_waist: float = 8.0
     damping_kd_arm: float = 8.0
     damping_kd_wrist: float = 8.0
+    motor_temp_hard_c: float = 95.0
+    stall_track_err_rad: float = 1.85
+    stall_vel_thresh_rad_s: float = 0.25
+    stall_max_steps: int = 25
 
 
 @dataclass
@@ -106,12 +110,16 @@ class SafetyGuard:
         self.q_virt_lo = SDK_JOINT_LOWER_RAD - float(self.cfg.virtual_pd_headroom_rad)
         self.q_virt_hi = SDK_JOINT_UPPER_RAD + float(self.cfg.virtual_pd_headroom_rad)
         self._prev_q_target: Optional[np.ndarray] = None
+        self._stall_steps: int = 0
+        self._stall_joint_idx: int = -1
         self.tripped: bool = False
         self.trip_reason: str = ""
 
     def reset(self, init_q_sdk: Optional[np.ndarray] = None) -> None:
         self.tripped = False
         self.trip_reason = ""
+        self._stall_steps = 0
+        self._stall_joint_idx = -1
         self._prev_q_target = None if init_q_sdk is None else np.asarray(init_q_sdk, dtype=np.float64).copy()
 
     def build_damping_result(self, q_meas_sdk: np.ndarray, reason: str) -> SafetyFilterResult:
@@ -135,6 +143,8 @@ class SafetyGuard:
         qd_meas_sdk: np.ndarray,
         lowstate_age_ms: float,
         q_cmd_sdk: np.ndarray,
+        motor_temp_max_c: float = 0.0,
+        motor_temp_hot_idx: int = -1,
     ) -> Optional[str]:
         """Return non-empty hard-fault reason string if motor-survival protection must trigger immediately."""
         if not (
@@ -143,6 +153,7 @@ class SafetyGuard:
             and np.all(np.isfinite(qd_meas_sdk))
             and np.all(np.isfinite(q_cmd_sdk))
             and math.isfinite(float(lowstate_age_ms))
+            and math.isfinite(float(motor_temp_max_c))
         ):
             return "nan_or_inf_detected"
 
@@ -160,6 +171,13 @@ class SafetyGuard:
             j_bad = int(np.argmax(np.abs(qd_meas_sdk)))
             return "joint_vel_exceeded(sdk=%d,%.2frad/s)" % (j_bad, max_qd)
 
+        if float(self.cfg.motor_temp_hard_c) > 0.0 and float(motor_temp_max_c) >= float(self.cfg.motor_temp_hard_c):
+            return "motor_overtemp_hard(sdk=%d,%.1fC>=%.1fC)" % (
+                int(motor_temp_hot_idx),
+                float(motor_temp_max_c),
+                float(self.cfg.motor_temp_hard_c),
+            )
+
         return None
 
     def filter_command(
@@ -172,6 +190,8 @@ class SafetyGuard:
         q_meas_sdk: np.ndarray,
         qd_meas_sdk: np.ndarray,
         lowstate_age_ms: float,
+        motor_temp_max_c: float = 0.0,
+        motor_temp_hot_idx: int = -1,
     ) -> SafetyFilterResult:
         """Check survival limits, clip to joint limits & per-step slew limit, or immediately trip to `kd=8.0` damping."""
         if self.tripped:
@@ -183,6 +203,8 @@ class SafetyGuard:
             qd_meas_sdk=qd_meas_sdk,
             lowstate_age_ms=lowstate_age_ms,
             q_cmd_sdk=q_cmd_sdk,
+            motor_temp_max_c=motor_temp_max_c,
+            motor_temp_hot_idx=motor_temp_hot_idx,
         )
         if reason is not None:
             self.tripped = True
@@ -204,6 +226,37 @@ class SafetyGuard:
 
         kp_out = np.clip(np.asarray(kp_sdk, dtype=np.float64).reshape(29), 0.0, 250.0)
         kd_out = np.clip(np.asarray(kd_sdk, dtype=np.float64).reshape(29), 0.0, 20.0)
+
+        # Sustained joint stall / mechanical snag protection (gated on active kp > 10 & low velocity so healthy
+        # virtual PD squats up to ~1.72 rad never false-trip while jammed motors trip within 0.50 s).
+        if int(self.cfg.stall_max_steps) > 0 and float(self.cfg.stall_track_err_rad) > 0.0:
+            q_meas_v = np.asarray(q_meas_sdk, dtype=np.float64).reshape(29)
+            qd_meas_v = np.asarray(qd_meas_sdk, dtype=np.float64).reshape(29)
+            track_err = np.abs(q_out - q_meas_v)
+            vel_abs = np.abs(qd_meas_v)
+            stalled_mask = (
+                (kp_out > 10.0)
+                & (track_err > float(self.cfg.stall_track_err_rad))
+                & (vel_abs < float(self.cfg.stall_vel_thresh_rad_s))
+            )
+            if bool(np.any(stalled_mask)):
+                self._stall_steps += 1
+                j_bad = int(np.argmax(np.where(stalled_mask, track_err, -1.0)))
+                self._stall_joint_idx = j_bad
+                if self._stall_steps >= int(self.cfg.stall_max_steps):
+                    stall_reason = "joint_stall(sdk=%d,err=%.2frad,qd=%.2frad/s,steps=%d)" % (
+                        j_bad,
+                        float(track_err[j_bad]),
+                        float(vel_abs[j_bad]),
+                        int(self._stall_steps),
+                    )
+                    self.tripped = True
+                    self.trip_reason = stall_reason
+                    return self.build_damping_result(q_meas_sdk, stall_reason)
+            else:
+                self._stall_steps = 0
+                self._stall_joint_idx = -1
+
         return SafetyFilterResult(
             ok=True,
             hard_fault=False,

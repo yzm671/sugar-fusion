@@ -35,6 +35,8 @@ runtime:
   box_settle_pos_tol_m: 0.06          # Tolerates +/-3-4cm Gemini 335 stereo jitter at 1.3-1.4m range
   default_move_xy: [0.90, 0.0]        # `INV-08`: default +0.90m relative carry
   min_move_dist_m: 0.55               # `INV-08`: hard guard preventing target==start stall
+  max_move_dist_m: 2.50               # Upper bound preventing typo targets (e.g. `--move_xy 9.0 0`)
+  manual_start_carry: false           # Default false for automated Sim2Sim; real-robot `run_real.sh` passes `--manual_start`
   reanchor_move_thresh_m: 0.15        # Mid-approach box relocation re-anchor threshold
   reacquire_loss_frames: 12           # Consecutive depth dropout frames (far approach only) before RGB/YOLOE reacquire
 
@@ -52,6 +54,14 @@ safety:
   joint_limit_margin_rad: 0.03
   virtual_pd_headroom_rad: 1.60       # Virtual PD setpoint headroom preserving rated waist/ankle torque
   max_q_target_step_rad: 0.60
+  takeover_max_tilt_deg: 15.0         # PRE_HANGING -> GROUND_VERIFY upright gate (|Roll|,|Pitch| < 15 deg)
+  geofence_radius_m: 3.50             # Soft-stop LIO geofence radius from GROUND_VERIFY origin (-> SAFE_STAND)
+  motor_temp_warn_c: 75.0             # Throttled operator warning threshold (deg C)
+  motor_temp_soft_c: 85.0             # Soft-stop threshold during carry (-> SAFE_STAND)
+  motor_temp_hard_c: 95.0             # Hard-fault survival threshold (-> DAMPING_FAULT)
+  stall_track_err_rad: 1.85           # Sustained joint stall error threshold (> healthy max 1.72 rad virtual PD)
+  stall_vel_thresh_rad_s: 0.25        # Joint stall low-velocity gate (rad/s)
+  stall_max_steps: 25                 # Consecutive 50 Hz stall steps (0.50 s) before DAMPING_FAULT
 
 box_spec:
   dims_xyz_m: [0.34, 0.30, 0.28]

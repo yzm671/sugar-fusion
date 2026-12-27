@@ -89,6 +89,8 @@ def _make_lowstate(
     age_ms: float = 2.0,
     remote_keys: int = 0,
     t_s: float = 1.0,
+    motor_temp_max_c: float = 25.0,
+    motor_temp_hot_idx: int = -1,
 ) -> LowStateSnapshot:
     return LowStateSnapshot(
         valid=True,
@@ -103,6 +105,8 @@ def _make_lowstate(
         ),
         imu_gyro_b=np.zeros(3, dtype=np.float64),
         remote_keys=int(remote_keys),
+        motor_temp_max_c=float(motor_temp_max_c),
+        motor_temp_hot_idx=int(motor_temp_hot_idx),
     )
 
 
@@ -1304,6 +1308,293 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertEqual(fus_ph.state, "RELEASE_HOLD")
         self.assertIsNotNone(out_ph)
         self.assertLess(float(out_ph.est_obj_z_above_floor_m), 0.18)
+
+        # 16. Round 10 PRE_HANGING takeover gate: reject early Enter (<125 steps) AND tilted Enter (|roll|>=15 deg),
+        #     accept upright Enter after 125 steps and lock LIO geofence origin!
+        from scripts.sim2real.deploy_g1_onboard import _extract_motor_temp_c
+
+        rt_r10 = _load_onnx_runtime(enable_avoidance=False)
+        fsm_r10 = OnboardSessionFSM(
+            rt_r10,
+            SafetyGuard(),
+            BoxPoseFusionFSM(),
+            G1NumpyKinematics(),
+            SessionConfig(
+                box_settle_sec=0.06,
+                manual_start_carry=True,
+                require_ramp_complete_for_takeover=True,
+                takeover_max_tilt_deg=15.0,
+                geofence_radius_m=3.50,
+                max_move_dist_m=2.50,
+            ),
+        )
+        T_org = np.eye(4, dtype=np.float64)
+        T_org[:3, 3] = [0.20, -0.10, 0.76]
+        for _ in range(50):
+            fsm_r10.step(lowstate=_make_lowstate(q0), T_W_torso=T_org, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=False)
+        # Early Enter at step 50 MUST be blocked
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            key_pressed="enter",
+        )
+        self.assertEqual(fsm_r10.state, "PRE_HANGING")
+        self.assertIn("ramp incomplete", fsm_r10.last_alert)
+        # Finish 125-step ramp
+        for _ in range(76):
+            fsm_r10.step(lowstate=_make_lowstate(q0), T_W_torso=T_org, lio_age_ms=10.0, vision_det=None, has_new_vision_frame=False)
+        self.assertGreaterEqual(fsm_r10._hang_step, 125)
+        # Tilted Enter (roll = 20 deg >= 15 deg) MUST be blocked
+        roll20 = math.radians(20.0)
+        q_tilt20 = np.array([math.cos(0.5 * roll20), math.sin(0.5 * roll20), 0.0, 0.0], dtype=np.float64)
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0, imu_quat=q_tilt20),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            key_pressed="enter",
+        )
+        self.assertEqual(fsm_r10.state, "PRE_HANGING")
+        self.assertIn("tilt too large", fsm_r10.last_alert)
+        # Upright Enter after 125 steps -> GROUND_VERIFY + geofence origin locked!
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            key_pressed="enter",
+        )
+        self.assertEqual(fsm_r10.state, "GROUND_VERIFY")
+        self.assertIsNotNone(fsm_r10._geofence_origin_xy_w)
+        self.assertTrue(np.allclose(fsm_r10._geofence_origin_xy_w, T_org[:2, 3], atol=1e-6))
+
+        # 17. Round 10 `--manual_start` two-stage keyboard flow: stand-locked until 'g', auto-locks SAFE_STAND on latch!
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            ground_check_result=(True, 0.2, 0.002),
+        )
+        self.assertEqual(fsm_r10.state, "SEARCH_AND_STAND")
+        # Pressing 'g' BEFORE box settled & ARMED MUST be ignored!
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            key_pressed="g",
+        )
+        self.assertEqual(fsm_r10.state, "SEARCH_AND_STAND")
+        self.assertIn("BLOCKED", fsm_r10.last_alert)
+
+        # Max move distance guard (> 2.50 m) MUST refuse arming!
+        det_r10 = _make_det((0.90, 0.0, -0.62))
+        fsm_r10.cfg.move_xy = (3.20, 0.0)
+        for k_s in range(6):
+            fsm_r10.step(
+                lowstate=_make_lowstate(q0, t_s=2.0 + 0.02 * k_s),
+                T_W_torso=T_org,
+                lio_age_ms=10.0,
+                vision_det=det_r10,
+                has_new_vision_frame=True,
+            )
+        self.assertEqual(fsm_r10.state, "SEARCH_AND_STAND")
+        self.assertFalse(fsm_r10._carry_armed)
+        self.assertIn("max_move_dist_m", fsm_r10.last_alert)
+
+        # Valid move_xy=(0.90, 0.0) settles -> enters [ARMED] and STAYS stand-locked across 30 steps until 'g'!
+        fsm_r10.cfg.move_xy = (0.90, 0.0)
+        for k_s in range(30):
+            fsm_r10.step(
+                lowstate=_make_lowstate(q0, t_s=3.0 + 0.02 * k_s),
+                T_W_torso=T_org,
+                lio_age_ms=10.0,
+                vision_det=det_r10,
+                has_new_vision_frame=True,
+            )
+        self.assertEqual(fsm_r10.state, "SEARCH_AND_STAND")
+        self.assertTrue(fsm_r10._carry_armed)
+        self.assertIn("[ARMED]", fsm_r10.last_alert)
+
+        # Press 'g' -> immediately transitions to CARRY_ACTIVE!
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=4.0),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=det_r10,
+            has_new_vision_frame=False,
+            key_pressed="g",
+        )
+        self.assertEqual(fsm_r10.state, "CARRY_ACTIVE")
+        self.assertFalse(fsm_r10._carry_armed)
+        self.assertIn("operator 'g'", fsm_r10.last_alert)
+
+        # LIO geofence (> 3.50 m from origin) MUST soft-stop to SAFE_STAND (never auto-damps)!
+        T_far = T_org.copy()
+        T_far[0, 3] = T_org[0, 3] + 3.80
+        res_geo = fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=4.02),
+            T_W_torso=T_far,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+        )
+        self.assertFalse(res_geo.hard_fault)
+        self.assertEqual(fsm_r10.state, "SAFE_STAND")
+        self.assertIn("geofence", fsm_r10.last_alert)
+
+        # Press 'p' from SAFE_STAND -> returns cleanly to SEARCH_AND_STAND (disarmed)
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=4.04),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            key_pressed="p",
+        )
+        self.assertEqual(fsm_r10.state, "SEARCH_AND_STAND")
+        self.assertFalse(fsm_r10._carry_armed)
+
+        # 18. Round 10 motor temperature tiered protection (75C warn, 85C soft SAFE_STAND, 95C hard DAMPING_FAULT)
+        self.assertAlmostEqual(_extract_motor_temp_c([62, 78]), 78.0, places=5)
+        self.assertAlmostEqual(_extract_motor_temp_c(54.5), 54.5, places=5)
+        fsm_r10.state = "CARRY_ACTIVE"
+        # 78C warn -> stays CARRY_ACTIVE with [WARN] alert
+        res_t78 = fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=4.06, motor_temp_max_c=78.0, motor_temp_hot_idx=3),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+        )
+        self.assertFalse(res_t78.hard_fault)
+        self.assertEqual(fsm_r10.state, "CARRY_ACTIVE")
+        self.assertIn("temperature high", fsm_r10.last_alert)
+        # 87C soft -> enters SAFE_STAND closed-loop stand (NOT damping!)
+        res_t87 = fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=4.08, motor_temp_max_c=87.0, motor_temp_hot_idx=3),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+        )
+        self.assertFalse(res_t87.hard_fault)
+        self.assertEqual(fsm_r10.state, "SAFE_STAND")
+        self.assertIn("motor overtemp", fsm_r10.last_alert)
+        # 96C hard -> immediate DAMPING_FAULT (kp=0, kd=8.0) + logged in run.npz!
+        res_t96 = fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=4.10, motor_temp_max_c=96.0, motor_temp_hot_idx=3),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+        )
+        self.assertTrue(res_t96.hard_fault)
+        self.assertEqual(fsm_r10.state, "DAMPING_FAULT")
+        self.assertIn("motor_overtemp_hard", fsm_r10.fault_reason)
+        self.assertTrue(np.allclose(res_t96.kp_sdk, 0.0) and np.allclose(res_t96.kd_sdk, 8.0))
+        with tempfile.TemporaryDirectory() as td_r10:
+            npz_r10 = fsm_r10.save_run_npz(Path(td_r10) / "run.npz")
+            with np.load(str(npz_r10)) as d_r10:
+                self.assertIn("motor_temp_max_c", d_r10)
+                self.assertAlmostEqual(float(np.max(d_r10["motor_temp_max_c"])), 96.0, delta=0.1)
+        rt_r10.close()
+
+        # 19. Round 10 sustained joint stall guard (10 transient steps OK; 25 consecutive steps -> DAMPING_FAULT)
+        sg_st = SafetyGuard(
+            SafetyGuardConfig(
+                stall_track_err_rad=1.85,
+                stall_vel_thresh_rad_s=0.25,
+                stall_max_steps=25,
+                max_q_target_step_rad=5.0,
+                virtual_pd_headroom_rad=2.5,
+            )
+        )
+        q_st_cmd = np.zeros(29, dtype=np.float64)
+        q_st_cmd[3] = 2.00  # 2.00 rad ahead of q_meas=0.0 on active knee joint
+        kp_st = np.full(29, 100.0, dtype=np.float64)
+        kd_st = np.full(29, 4.0, dtype=np.float64)
+        for _ in range(10):
+            r_tr = sg_st.filter_command(
+                q_cmd_sdk=q_st_cmd,
+                kp_sdk=kp_st,
+                kd_sdk=kd_st,
+                imu_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+                q_meas_sdk=np.zeros(29),
+                qd_meas_sdk=np.full(29, 0.05),
+                lowstate_age_ms=2.0,
+            )
+            self.assertFalse(r_tr.hard_fault)
+        # 1 step with normal motion resets stall counter!
+        r_mv = sg_st.filter_command(
+            q_cmd_sdk=q_st_cmd,
+            kp_sdk=kp_st,
+            kd_sdk=kd_st,
+            imu_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+            q_meas_sdk=np.zeros(29),
+            qd_meas_sdk=np.full(29, 0.60),
+            lowstate_age_ms=2.0,
+        )
+        self.assertFalse(r_mv.hard_fault)
+        self.assertEqual(sg_st._stall_steps, 0)
+        # 25 consecutive stalled steps MUST trip DAMPING_FAULT (`joint_stall`)!
+        r_last = None
+        for k_st in range(25):
+            r_last = sg_st.filter_command(
+                q_cmd_sdk=q_st_cmd,
+                kp_sdk=kp_st,
+                kd_sdk=kd_st,
+                imu_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+                q_meas_sdk=np.zeros(29),
+                qd_meas_sdk=np.full(29, 0.05),
+                lowstate_age_ms=2.0,
+            )
+            if k_st < 24:
+                self.assertFalse(r_last.hard_fault)
+        self.assertIsNotNone(r_last)
+        self.assertTrue(r_last.hard_fault)
+        self.assertIn("joint_stall(sdk=3", r_last.fault_reason)
+
+        # 20. Round 10 UnitreeG1LowLevelBridge.ensure_debug_mode (MotionSwitcherClient mock + Sim2Sim lo skip)
+        class _FakeMotionSwitcher:
+            def __init__(self, release_works: bool = True) -> None:
+                self.mode = "ai"
+                self.release_calls = 0
+                self.release_works = release_works
+
+            def CheckMode(self):
+                return 0, {"name": self.mode}
+
+            def ReleaseMode(self):
+                self.release_calls += 1
+                if self.release_works:
+                    self.mode = ""
+                return 0
+
+        br_dbg = UnitreeG1LowLevelBridge(transport="dds", dds_interface="eth0")
+        mc_ok = _FakeMotionSwitcher(release_works=True)
+        ok_m1, msg_m1 = br_dbg.ensure_debug_mode(auto_release=True, timeout_s=1.0, client=mc_ok)
+        self.assertTrue(ok_m1)
+        self.assertIn("released_from_ai_to_debug_mode", msg_m1)
+        self.assertEqual(mc_ok.release_calls, 1)
+
+        mc_stuck = _FakeMotionSwitcher(release_works=False)
+        ok_m2, msg_m2 = br_dbg.ensure_debug_mode(auto_release=True, timeout_s=0.35, client=mc_stuck)
+        self.assertFalse(ok_m2)
+        self.assertIn("release_mode_timeout", msg_m2)
+
+        br_lo = UnitreeG1LowLevelBridge(transport="dds", dds_interface="lo")
+        ok_lo, msg_lo = br_lo.ensure_debug_mode(auto_release=True)
+        self.assertTrue(ok_lo)
+        self.assertEqual(msg_lo, "sim2sim_loopback_skip")
         rt.close()
 
 

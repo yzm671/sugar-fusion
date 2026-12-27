@@ -85,12 +85,12 @@ case "$CMD" in
     "$PY" "$ROOT/scripts/sim2real/orin_check.py" --mode check "$@"
     ;;
   session)
-    # Stage A default: open-space R1~R6 (`--move_xy 0.90 0`, no auto-damping)
-    "$PY" "$ROOT/scripts/sim2real/deploy_g1_onboard.py" --move_xy 0.90 0 "$@"
+    # Stage A default: open-space R1~R6 (`--move_xy 0.90 0 --manual_start`, press Enter->stand-lock, g->carry, o->damp)
+    "$PY" "$ROOT/scripts/sim2real/deploy_g1_onboard.py" --move_xy 0.90 0 --manual_start "$@"
     ;;
   session-clutter)
-    # Stage B: solid-clutter world-frame A* ESDF obstacle avoidance
-    "$PY" "$ROOT/scripts/sim2real/deploy_g1_onboard.py" --move_xy 0.90 0 --enable_avoidance "$@"
+    # Stage B: solid-clutter world-frame A* ESDF obstacle avoidance (manual 'g' start enabled by default)
+    "$PY" "$ROOT/scripts/sim2real/deploy_g1_onboard.py" --move_xy 0.90 0 --enable_avoidance --manual_start "$@"
     ;;
   *)
     echo "Usage: bash run_real.sh {preflight|check|session|session-clutter} [extra args...]"

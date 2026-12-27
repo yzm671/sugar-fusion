@@ -26,25 +26,39 @@
 
 ---
 
-## 1. 实机 12 条安全铁律（上电前全员必读）
+## 1. 实机 14 条安全铁律与手动键盘操作协议（上电前全员必读）
 
-1. **严禁切回 `SelectMode("ai")` 或调用 `LocoClient.Damp()`**：主控全程停留在底层 Debug 模式，退出或故障时强制维持 **100 Hz 全 29 关节 `kp=0, kd=8.0`** 软阻尼保活，**直到人工确认龙门架吊绳已挂稳后再按 `Enter` 退出**（实机严禁加 `--no_exit_prompt`）。
-2. **绝不自动进阻尼**：搬运完成（`is_latched`）或软故障（如 LIO 短时超时）会切入 **`SAFE_STAND` 50 Hz 闭环站立**，绝不自动断力瘫软；只有人工急停或硬生存故障才锁存纯阻尼。
-3. **双通道硬急停**：
-   - 终端键盘按 **`o`**（1 帧内切 `DAMPING_HOLD`）；
-   - Unitree 遥控器按 **`L2 + B`**（从 `LowState.wireless_remote` 直接解码，1 帧内切 `DAMPING_HOLD`）；
-   - 主循环卡顿 `> 120 ms` 或 TX 看门狗 `> 120 ms` 自动永久锁存 `DAMPING_FAULT`（单向不可逆，恢复后绝不再发 `kp > 0`）。
-4. **硬生存保护阈值（`SafetyGuard`, `INV-05`）**：`|Roll| > 45°`、`Pitch < -35°` 或 `> 95°`、关节速度 `|qd| > 28 rad/s`、`LowState Age > 100 ms`、任意 `NaN/Inf` 立即锁存阻尼。
-5. **龙门架护绳规范（极其重要！）**：
-   - **`PRE_HANGING`**：机器人悬空挂在龙门架上，双脚距地 `1~3 cm`；2.5 s 柔顺插值完成后，再缓慢放绳让双脚平踩地面，确认受力平稳后按 **`Enter`**；
-   - **`GROUND_VERIFY → SEARCH_AND_STAND`**：标定/校验通过、站立稳定后，**务必先将龙门架护绳预松 `40~45 cm` 再把纸箱放到机器人前方**——既保证下蹲抱箱不被吊绳拉倒，又保证意外失稳时兜底不砸地。
-6. **先空场（Stage A），再避障（Stage B）**：必须先 100% 跑通空场 `R1 ~ R6`（`run_real.sh session`，关闭避障），再开启 `--enable_avoidance`（`run_real.sh session-clutter`），且 Stage B 障碍物必须为**空纸箱/泡沫软柱**。
-7. **最小净搬距门禁（`INV-08`）**：`--move_xy` 的净位移须 `≥ 0.55 m`（默认 `0.90 0.0`），低于 `0.55 m` 会被主控拒绝启动以防目标重合死锁。
-8. **严禁单步并发或跳过单线程环境变量**：运行主控与离线检查时统一设置 `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`，防止 ORT / OpenBLAS 抢核导致 50 Hz 控制超时。
-9. **黑匣子全量留痕**：每局退出都会自动保存 `logs/sim2real/session_<时间戳>/run.npz`，每次实测后必须先跑 `analyze_run_npz.py` 核对延迟与抖动再决定是否进入下一轮。
-10. **两机分工**：如 PC2 上运行外置相机守护进程写 SHM（`/dev/shm/fusion-gemini335-1000.v1`），主控用 `--camera_source shm`；若直接由主控独占 Gemini 335 USB，使用 `--camera_source orbbec --camera_serial <序列号>`（切勿同时有两个进程抢占同一个 Orbbec USB 句柄）。
-11. **标定文件隔离**：实机做完 `c` 键标定生成的 `sim2real/configs/gemini335_calib.yaml` 仅属于该台物理 G1 的头部支架；只要没拆装支架，后续会话自动加载无需重复标定；如重装支架，删除该 yaml 重新按 `c` 标定。
-12. **发现高频晃动立即停测换权重**：若在 `R3` 落地站立即出现肉眼可见的脚踝高频颤抖或 1 Hz 前后俯仰自激，说明真机闭环延迟超出当前零延迟训练权重的安全窗（`~24 ms`），立即按 `o` 结束、回传 `run.npz`，换用服务端 `v3.5c` 延迟 DR 微调权重后再测。
+### 1.1 键盘主控操作流程（`run_real.sh` 默认开启 `--manual_start`，无需额外手柄映射）
+
+> 实机仅保留遥控器 **`L2 + B`** 硬件急停通道，所有常规阶段切换由 PC2 终端单键即时触发（Linux TTY 自动切 `cbreak` 模式，按键 20 ms 内生效，**无需回车确认**；退出前自动恢复终端并清空缓冲，防止误跳龙门架退出确认）：
+
+| 阶段 | 机器人当前状态 | 操作员按键 | 触发条件 / 门禁 | 执行结果 |
+| :--- | :--- | :---: | :--- | :--- |
+| **1. 悬空整姿** | `PRE_HANGING` | **`Enter`** | 必须满 **2.5 s 柔顺插值（125 步）** 且机身直立（`|Roll| < 15°`、`|Pitch| < 15°`），否则拒绝并提示原因 | 锁定 LIO 电子围栏原点，进入 `GROUND_VERIFY` **50 Hz 闭环站立锁定** |
+| **2. 地面标定** | `GROUND_VERIFY` | **`c`**（按需） | 若地面倾角 `< 1.0°` 且高度残差 `< 15 mm` 会自动通过；若支架有偏差则按 `c` | 3 帧中值标定写入 `gemini335_calib.yaml`，通过后进入 `SEARCH_AND_STAND`（保持站立锁定） |
+| **3. 启动搬箱** | `SEARCH_AND_STAND` | **`g`** | 纸箱静置 1.5 s、净搬距 `∈ [0.55, 2.50] m` 后终端打印 **`[ARMED]`**；未按 `g` 前**永久保持站立锁定、绝不擅自迈步** | 确认护绳已预松 `40~45 cm` 后按 **`g`** → 启动 `CARRY_ACTIVE` 全流程自主搬运 |
+| **4. 中途暂停/续搬** | `CARRY_ACTIVE` / `PAUSED_STAND` | **`p`** 或 **`空格`** | 任意时刻 | 切入 `PAUSED_STAND`（空手回站姿；持箱时双臂 SDK `15..28` 锁死防掉箱）；再按 `p` 恢复搬运 |
+| **5. 放箱自动锁站** | `CARRY_ACTIVE` → `SAFE_STAND` | **自动**（再搬按 **`p`**） | 搬箱放稳并站直锁存（`is_latched`） | **自动锁定在 `SAFE_STAND` 50 Hz 闭环站立**（绝不自动进阻尼、绝不擅自开启下一轮）；按 **`p`** 才返回 `SEARCH_AND_STAND` 准备下一箱 |
+| **6. 全局阻尼保护** | **任意状态** | **`o`**（或遥控器 **`L2+B`**） | 无条件最高优先级 | **1 帧内永久锁存 `DAMPING_HOLD`**（100 Hz 全 29 关节 `kp=0, kd=8.0`），挂稳龙门架后按 **`Enter`** 保存 `run.npz` 退出 |
+
+### 1.2 实机 14 条硬/软安全铁律
+
+1. **强制进入底层 Debug 模式（防止与运控/手柄抢控制权）**：真机启动发送 `kp > 0` 前，主控自动调用 `MotionSwitcherClient.CheckMode() / ReleaseMode()` 释放内置 `ai` 运控直到确认空模式（Debug 模式），并在收到首帧 `LowState` 时硬校验 `mode_machine == 5`，任一不符**拒绝启动 TX 线程**；全程严禁切回 `SelectMode("ai")` 或调用 `LocoClient.Damp()`，退出或故障时强制维持 **100 Hz 全 29 关节 `kp=0, kd=8.0`** 软阻尼保活，直到人工挂稳吊绳后按 `Enter` 退出（实机严禁加 `--no_exit_prompt`）。
+2. **绝不自动进阻尼**：搬运完成（`is_latched`）或软故障（LIO 超时、电机高温软停、超出电子围栏）会切入 **`SAFE_STAND` 50 Hz 闭环站立**，绝不自动断力瘫软；只有人工急停或硬生存故障才锁存纯阻尼。
+3. **双通道硬急停 + 看门狗**：终端 **`o`**、遥控器 **`L2 + B`** 1 帧切 `DAMPING_HOLD`；主循环卡顿 `> 120 ms` 或 TX 看门狗 `> 120 ms` 永久锁存 `DAMPING_FAULT`（单向不可逆，恢复后绝不再发 `kp > 0`）。
+4. **硬生存保护阈值（`SafetyGuard`, `INV-05`）**：`|Roll| > 45°`、`Pitch < -35°` 或 `> 95°`、关节速度 `|qd| > 28 rad/s`、`LowState Age > 100 ms`、任意 `NaN/Inf`、**电机过温硬停 `≥ 95°C`**、**关节持续堵转硬停**（主动关节 `kp > 10` 且 `|q_cmd - q_meas| > 1.85 rad` 且 `|qd| < 0.25 rad/s` 连续 `25` 步 / `0.50 s`）立即锁存 `DAMPING_FAULT`。
+5. **电机温度三级分层保护**：实时读取 `LowState.motor_state[0..28].temperature` 并记入 `run.npz`（`motor_temp_max_c`）：`≥ 75°C` 终端告警、`≥ 85°C` 软停切 `SAFE_STAND`、`≥ 95°C` 硬停切 `DAMPING_FAULT`。
+6. **起立接管前倾角与整姿门禁**：`PRE_HANGING` 必须完成 2.5 s（125 步）整姿插值且 `|Roll| < 15°`、`|Pitch| < 15°` 才放行 `Enter` 切入闭环站立，防止手误提前按回车或斜挂时瞬间上力踢飞。
+7. **电子围栏与搬距双边界保护**：以 `GROUND_VERIFY` 落地位置为原点设置 LIO 半径 **`3.50 m`** 电子围栏（超界立即软停 `SAFE_STAND`）；`--move_xy` 净位移必须落在 **`[0.55, 2.50] m`**（既防目标重合死锁，也防误输 `9.0 m` 冲出场地）。
+8. **龙门架护绳规范（极其重要！）**：
+   - **`PRE_HANGING`**：悬空挂在龙门架上，双脚距地 `1~3 cm`；待终端打印 `[READY] PRE_HANGING 2.5s ramp complete!` 后缓慢放绳让双脚平踩地面，确认直立平稳后按 **`Enter`**；
+   - **`SEARCH_AND_STAND`**：看到 **`[ARMED]`** 后，**务必先将龙门架护绳预松 `40~45 cm` 再按 `g` 启动搬箱**——既保证下蹲抱箱不被吊绳拉倒，又保证意外失稳时兜底不砸地。
+9. **先空场（Stage A），再避障（Stage B）**：必须先 100% 跑通空场 `R1 ~ R6`（`run_real.sh session`，关闭避障），再开启 `--enable_avoidance`（`run_real.sh session-clutter`），且 Stage B 障碍物必须为**空纸箱/泡沫软柱**。
+10. **严禁单步并发或跳过单线程环境变量**：运行主控与离线检查时统一设置 `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`，防止 ORT / OpenBLAS 抢核导致 50 Hz 控制超时。
+11. **黑匣子全量留痕**：每局退出都会自动保存 `logs/sim2real/session_<时间戳>/run.npz`，每次实测后必须先跑 `analyze_run_npz.py` 核对延迟、抖动与最高电机温度后再决定是否进入下一轮。
+12. **两机分工**：如 PC2 上运行外置相机守护进程写 SHM（`/dev/shm/fusion-gemini335-1000.v1`），主控用 `--camera_source shm`；若直接由主控独占 Gemini 335 USB，使用 `--camera_source orbbec --camera_serial <序列号>`（切勿同时有两个进程抢占同一个 Orbbec USB 句柄）。
+13. **标定文件隔离**：实机做完 `c` 键标定生成的 `sim2real/configs/gemini335_calib.yaml` 仅属于该台物理 G1 的头部支架；只要没拆装支架，后续会话自动加载无需重复标定；如重装支架，删除该 yaml 重新按 `c` 标定。
+14. **发现高频晃动立即停测换权重**：若在 `R3` 落地站立即出现肉眼可见的脚踝高频颤抖或 1 Hz 前后俯仰自激，说明真机闭环延迟超出当前零延迟训练权重的安全窗（`~24 ms`），立即按 `o` 结束、回传 `run.npz`，换用服务端 `v3.5c` 延迟 DR 微调权重后再测。
 
 ---
 
@@ -136,6 +150,34 @@ done
 ```
 > **记录要求**：把 `orin_check.py` 指标与 3 个 `trtexec` 的 GPU Compute `median / p99` 耗时记录到 `docs/TEST_RESULTS_REPORT.md` Section 20。
 
+### 3.5 上实机前 Sim2Sim 完整人工手动启停流程演练（Round 10 必测）
+
+在上真机前，先在部署测试机（Ubuntu WSL2 原生 CycloneDDS 双进程 Sim2Sim）上用完全一致的**手动键盘流程**跑通一遍无障碍搬箱，验证「提前按 Enter 拦截 → 满 2.5 s 按 Enter 站立锁定 → `[ARMED]` 持续锁站不偷跑 → 按 `g` 搬箱 → 放箱自动 `SAFE_STAND` 锁站 → 按 `o` 阻尼保护」：
+
+```bash
+# 终端 1：启动虚拟真机 MuJoCo + 原生 CycloneDDS 桥（无障碍直行场景）
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=1
+python -u scripts/sim2real/virtual_g1_sim_bridge.py \
+  --preset straight --seed 42 --transport dds --dds_domain_id 1 --dds_interface lo \
+  --shm_path /dev/shm/fusion-gemini335-manual.v1 --no_stl --noise_scale 1.0 --action_delay_ms 12.0 \
+  --max_sec 65 --summary_json /tmp/r10_manual_truth.json
+
+# 终端 2：启动实机同款 --manual_start 主控（交互式操作，勿传 --auto_enter_after_sec）
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python -u scripts/sim2real/deploy_g1_onboard.py \
+  --lowlevel_transport dds --dds_domain_id 1 --dds_interface lo \
+  --camera_source shm --shm_path /dev/shm/fusion-gemini335-manual.v1 \
+  --move_xy 0.90 0.0 --manual_start --ddim_steps 4 --max_sim_sec 60
+```
+
+**交互核对清单**：
+1. 在 `PRE_HANGING` 启动 `1 s` 时故意按 `Enter` → 终端必须打印 `[BLOCKED] PRE_HANGING ramp incomplete ...` 且不跳态；
+2. 等 `2.5 s` 看到 `[READY] PRE_HANGING 2.5s ramp complete!` 后按 `Enter` → 切入 `GROUND_VERIFY -> SEARCH_AND_STAND` 闭环站立锁定；
+3. 约 `1.5 s` 后看到 `[ARMED] Stand-locked & box ready ... Press 'g' to start CARRY_ACTIVE` → **故意等待 3~5 秒不按 `g`**，确认机器人原地平稳站立锁定、绝不擅自迈步；
+4. 按 **`g`** 键 → 立即进入 `CARRY_ACTIVE`，自主走近、抱箱、搬运 `+0.90 m`、放下并**自动锁定在 `SAFE_STAND`**（可选在持箱中按 `p` 暂停 2 s 再按 `p` 恢复）；
+5. 在 `SAFE_STAND` 稳站 `3 s` 后按 **`o`** 键 → 1 帧进入 `DAMPING_HOLD`（100 Hz `kp=0, kd=8.0`），确认终端提示挂稳吊绳后再按 **`Enter`** 保存 `run.npz` 并退出；
+6. 跑 `analyze_run_npz.py` 核对完整状态序列 `PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND -> DAMPING_HOLD`。
+
 ---
 
 ## 4. 阶段 1（`R1`）：三大传感器与总线只读空测（电机不上力）
@@ -157,12 +199,12 @@ while time.monotonic() - t0 < 3.0:
     if ls.valid:
         n += 1
         if n in (1, 50, 100):
-            print(f"n={n} age={ls.age_ms:.1f}ms q0..3={ls.q_sdk[:4].round(3)} imu_q={ls.imu_quat_wxyz.round(3)} mode_m={ls.mode_machine} mode_pr={ls.mode_pr}")
+            print(f"n={n} age={ls.age_ms:.1f}ms q0..3={ls.q_sdk[:4].round(3)} imu_q={ls.imu_quat_wxyz.round(3)} mode_m={ls.mode_machine} temp_max={ls.motor_temp_max_c:.1f}C")
     time.sleep(0.02)
 print("Total valid reads in 3s:", n)
 EOF
 ```
-**通过标准**：3 秒内读到 `~140~150` 帧，`age_ms < 20 ms`，`mode_machine == 5`，`mode_pr == 0`，静态站立时 `imu_quat_wxyz` 接近 `[1, 0, 0, 0]`（滚转/俯仰 `< 5°`）。
+**通过标准**：3 秒内读到 `~140~150` 帧，`age_ms < 20 ms`，`mode_machine == 5`，`temp_max < 65°C`，静态站立时 `imu_quat_wxyz` 接近 `[1, 0, 0, 0]`（滚转/俯仰 `< 5°`）。
 
 ### 4.2 核对 Mid-360S + `FAST-LIO2` UDP `28510`
 确保 `FAST-LIO2` 里程计节点已启动并向 `127.0.0.1:28510` 推流，运行 5 秒只读探针（期间缓慢将机器人/支架向前推约 `0.3 m`、向左移约 `0.2 m`）：
@@ -264,16 +306,16 @@ bash run_real.sh session --camera_source shm --shm_path /dev/shm/fusion-gemini33
 
 ## 7. 阶段 4（`R4 ~ R6`）：Stage A 无障碍实机搬箱（渐进加压）
 
-> **每次搬箱前必做动作**：当终端打印 `[READY] Entered SEARCH_AND_STAND. Pre-slack gantry rope 40-45cm before placing box!` 时，**先将龙门架护绳预松 `40~45 cm`（确保弯腰抱箱不被拽住，摔倒仍能兜底）**，再将纸箱平稳放到机器人前方工作区（`x ∈ [0.35, 1.40] m`, `y ∈ [-0.50, 0.50] m`）。
+> **每次搬箱前必做动作**：当终端打印 `[ARMED] Stand-locked & box ready (gdist=0.90m). Press 'g' to start CARRY_ACTIVE (or 'o' to damp).` 时，**机器人会保持原地闭环站立锁定**；确认龙门架护绳已预松 `40~45 cm`、纸箱位置正常且周围清空后，再按 **`g`** 键正式启动搬箱。
 
 ### 7.1 `R4` — 空场直行搬运（`0.90 m`）
-- **启动**：`bash run_real.sh session --camera_source <shm|orbbec> --move_xy 0.90 0.0`；
-- **摆箱**：纸箱正对机器人（`0°`），距躯干 `0.85~0.95 m`，松手静置 `1.5 s` 自动触发 `CARRY_ACTIVE`；
+- **启动**：`bash run_real.sh session --camera_source <shm|orbbec> --move_xy 0.90 0.0`（已内置 `--manual_start`）；
+- **摆箱与手动发令**：在 `SEARCH_AND_STAND` 下将纸箱正对机器人（`0°`），距躯干 `0.85~0.95 m`，松手静置 `1.5 s` → 观察终端打印 **`[ARMED]`**（机器人继续稳稳原地站立锁定不迈步） → 确认护绳已预松后按 **`g`** 启动 `CARRY_ACTIVE`；
 - **验收**：
   - 走近停步时**不踢飞箱子**（实测蹲前位移 `≤ 4 cm`）；
   - 双掌稳健夹持起箱（黑匣子高位 `palm_span_m ≈ 0.30 m`）、行进无剧烈摇摆、送到目标 `+0.90 m` 处平稳放下；
-  - 放箱后自动切入 **`SAFE_STAND` 闭环站立**（不自动瘫软）；
-  - 站稳 `3 s` 后按 `o` → 拉稳吊绳按 `Enter` 保存 `run.npz`。
+  - 放箱后**自动切入 `SAFE_STAND` 闭环站立锁定**（不自动瘫软，也不会擅自再次搬箱）；
+  - 站稳 `3 s` 后按 **`o`** 切阻尼保护 → 拉稳吊绳按 **`Enter`** 保存 `run.npz`。
 
 ### 7.2 `R5` — 90° 横向箱与斜向目标
 - 将纸箱旋转 **`90°`** 摆放（测试 C2 对称识别 + 转向绕抱 + 放箱朝向进近跑道），先测 `--move_xy 0.90 0.0`，通过后再测斜向目标 `--move_xy 1.00 -0.40`；

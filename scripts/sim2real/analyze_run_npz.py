@@ -32,6 +32,7 @@ def analyze_run_npz(npz_path: Path, sim_truth_path: Optional[Path] = None) -> Di
         vis_ms = np.asarray(d["vision_ms"], dtype=np.float64) if "vision_ms" in d else np.zeros_like(comp_ms)
         ls_age_ms = np.asarray(d["lowstate_age_ms"], dtype=np.float64) if "lowstate_age_ms" in d else np.zeros_like(comp_ms)
         known_obs = np.asarray(d["known_obstacles"], dtype=np.int32)
+        motor_temp = np.asarray(d["motor_temp_max_c"], dtype=np.float64) if "motor_temp_max_c" in d else np.zeros_like(comp_ms)
         fault = str(d["fault_reason"].item()) if "fault_reason" in d else ""
         p_req = int(d["planner_req"].item()) if "planner_req" in d else 0
         p_del = int(d["planner_delivered"].item()) if "planner_delivered" in d else 0
@@ -87,6 +88,7 @@ def analyze_run_npz(npz_path: Path, sim_truth_path: Optional[Path] = None) -> Di
         "max_contact_intent": round(float(np.max(contact)), 2) if n > 0 else 0.0,
         "min_carry_goal_dist_cm": round(min_gdist_cm, 2),
         "max_known_obstacles": int(np.max(known_obs)) if n > 0 else 0,
+        "max_motor_temp_c": round(float(np.max(motor_temp)), 1) if n > 0 else 0.0,
     }
     if sim_truth_path is not None and sim_truth_path.exists():
         rep["sim_truth"] = json.loads(sim_truth_path.read_text(encoding="utf-8"))
@@ -112,6 +114,7 @@ def format_markdown(rep: Dict[str, Any]) -> str:
         "| Ankle High-Freq Jitter | `%.3f deg` | `< 0.50 deg` (no chatter) |",
         "| Min Carry Goal Dist / Max Contact | `%.1f cm` / `%.2f` | `< 15 cm`, `contact ~ 1.0` |",
         "| Confirmed World Obstacles | `%d` | `0` (Stage A) / `>=1` (Stage B) |",
+        "| Peak Motor Temperature | `%.1f C` | `< 75 C` warn / `< 85 C` soft / `< 95 C` hard |",
     ]
     md = "\n".join(lines) % (
         rep["steps"],
@@ -138,6 +141,7 @@ def format_markdown(rep: Dict[str, Any]) -> str:
         rep["min_carry_goal_dist_cm"],
         rep["max_contact_intent"],
         rep["max_known_obstacles"],
+        rep["max_motor_temp_c"],
     )
     if "sim_truth" in rep:
         st = rep["sim_truth"]
