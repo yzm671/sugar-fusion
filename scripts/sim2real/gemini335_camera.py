@@ -485,6 +485,7 @@ class OrbbecGemini335D2CReader:
                 continue
             if frames.get_color_frame() is None or frames.get_depth_frame() is None:
                 continue
+            cap_ts_s = time.time()
             aligned = self._align_filter.process(frames)
             if aligned is None:
                 continue
@@ -517,7 +518,7 @@ class OrbbecGemini335D2CReader:
 
             self._frame_counter += 1
             pkt = Gemini335D2CFrame(
-                timestamp_s=time.monotonic(),
+                timestamp_s=cap_ts_s,
                 frame_index=self._frame_counter,
                 depth_y16_mm=raw_u16,
                 depth_m=depth_m,

@@ -191,6 +191,8 @@ class BoxPoseFusionFSM:
         )
         self._gen_pos_b = self._last_pos_b.copy()
         self._gen_quat_b = self._last_quat_b.copy()
+        self._gen_pos_w: np.ndarray | None = None
+        self._gen_quat_w: np.ndarray | None = None
         self._world_hold_pos_w: np.ndarray | None = None
         self._world_hold_yaw_w: float = 0.0
         if T_W_torso is not None and init_pos_b is not None:
@@ -199,11 +201,14 @@ class BoxPoseFusionFSM:
             self._world_hold_pos_w = R_wt @ self._last_pos_b + p_wt
             R_wb = R_wt @ quat_to_rotmat_np(self._last_quat_b)
             self._world_hold_yaw_w = math.atan2(float(R_wb[1, 0]), float(R_wb[0, 0]))
+            self._gen_pos_w = self._world_hold_pos_w.copy()
+            self._gen_quat_w = rotmat_to_quat_np(R_wb)
         self._vision_streak = 0
         self._vision_dropout_steps = 0
         self._reloc_streak = 0
         self._fk_pos_offset_b: np.ndarray | None = None
         self._fk_quat_c4_mul = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self._fk_bad_span_steps: int = 0
         self._blend_remaining = 0
         self._blend_from_pos = self._last_pos_b.copy()
         self._blend_from_quat = self._last_quat_b.copy()
@@ -319,6 +324,7 @@ class BoxPoseFusionFSM:
         kin: OnboardKinematicsState,
         contact_intent: float,
         T_W_torso: np.ndarray | None = None,
+        T_W_torso_vision: np.ndarray | None = None,
         settled: bool = False,
     ) -> FusedBoxPoseOutput:
         """Advance 50Hz fusion FSM by one control step (`20 ms`)."""
@@ -398,6 +404,13 @@ class BoxPoseFusionFSM:
         elif self.state == "BLIND_FK_LOCK":
             palm_z_above_floor = float((kin.R_g_torso @ kin.palm_box_pos_b)[2] - kin.z_floor_in_g_torso)
             hands_lowered_or_opened = (palm_z_above_floor < 0.44) or (kin.palm_span_m > self.fk_palm_span_range_m[1])
+            # Phantom-lift / mid-lift drop guard (Section 17.3 S4-01): real 0.30m box clamp spans `0.300..0.308 m`;
+            # if palms collapse inward `< 0.235 m` or open `> 0.44 m` while raised for >= 10 steps (0.20 s), the box
+            # slipped out -> exit `BLIND_FK_LOCK` immediately so Gemini 335 wakes up and re-acquires the floor box!
+            if palm_z_above_floor > 0.34 and (kin.palm_span_m < 0.235 or kin.palm_span_m > 0.44):
+                self._fk_bad_span_steps += 1
+            else:
+                self._fk_bad_span_steps = 0
             if (contact_intent < self.fk_exit_contact_thresh) and hands_lowered_or_opened:
                 self._latch_world_ground_snapshot(
                     self._last_pos_b,
@@ -407,11 +420,24 @@ class BoxPoseFusionFSM:
                     project_to_ground=True,
                 )
                 self._fk_pos_offset_b = None
+                self._fk_bad_span_steps = 0
                 self.state = (
                     "VISION_TRACK"
                     if (vision_valid and self._vision_streak >= self.reacquire_vision_frames)
                     else "RELEASE_HOLD"
                 )
+                self._vision_dropout_steps = 0
+            elif self._fk_bad_span_steps >= 10:
+                self._latch_world_ground_snapshot(
+                    self._last_pos_b,
+                    self._last_quat_b,
+                    kin,
+                    T_W_torso,
+                    project_to_ground=True,
+                )
+                self._fk_pos_offset_b = None
+                self._fk_bad_span_steps = 0
+                self.state = "RELEASE_HOLD"
                 self._vision_dropout_steps = 0
             elif (
                 vision_valid
@@ -420,12 +446,14 @@ class BoxPoseFusionFSM:
                 and (kin.palm_span_m > self.fk_palm_span_range_m[1])
             ):
                 self._fk_pos_offset_b = None
+                self._fk_bad_span_steps = 0
                 self.state = "VISION_TRACK"
                 self._vision_dropout_steps = 0
         elif self.state == "RELEASE_HOLD":
-            # Require actual 3D proximity to the grounded box (`palm_vs_vis < 0.18 m`) so standing up empty-handed
-            # with arms passing near the chest NEVER falsely re-enters `BLIND_FK_LOCK` and blocks `SAFE_STAND`!
-            if (contact_intent > self.fk_entry_contact_thresh) and (
+            # Require actual 3D proximity to the grounded box (`palm_vs_vis < 0.18 m`) AND physically valid box
+            # clamp span (`0.24..0.44 m`) so standing up empty-handed or collapsed empty palms NEVER falsely
+            # re-enter `BLIND_FK_LOCK` and block `SAFE_STAND` or cause `S4-01` phantom-lift ping-pong!
+            if (contact_intent > self.fk_entry_contact_thresh) and valid_clamp_span and (
                 ((palm_dist < self.fk_entry_dist_m) and (palm_vs_vis < 0.18)) or valid_clamp_grasp
             ):
                 self.state = "BLIND_FK_LOCK"
@@ -440,6 +468,7 @@ class BoxPoseFusionFSM:
             self._vision_yaw_w = None
             self._yaw_reject_steps = 0
             self._yaw_reject_fresh = 0
+            self._fk_bad_span_steps = 0
             self._start_transition_blend()
 
         rising_settled = bool(settled) and (not self._prev_settled_arg)
@@ -472,7 +501,20 @@ class BoxPoseFusionFSM:
             raw_pos_b, raw_quat_b = self._read_world_snapshot_in_torso(kin, T_W_torso, force_ground_z=True)
         else:  # VISION_TRACK
             if vision_valid and vision_det is not None:
-                if vision_det.R_g_torso_at_capture is not None:
+                if T_W_torso is not None and T_W_torso_vision is not None:
+                    # Full 6-DoF SE(3) latency compensation: transform capture-time torso measurement into world W
+                    # using exact capture pose `T_W_torso_vision`, then re-project into current 50 Hz `T_W_torso`!
+                    # Eliminates the 8-15 cm forward walking lag that caused approach braking overshoot / box kicking.
+                    T_wc = np.asarray(T_W_torso_vision, dtype=np.float64)
+                    R_wc = T_wc[:3, :3]
+                    p_wc = T_wc[:3, 3]
+                    R_wn = T_W_torso[:3, :3]
+                    p_wn = T_W_torso[:3, 3]
+                    p_box_w_cap = R_wc @ vision_det.obj_pos_b + p_wc
+                    R_box_w_cap = R_wc @ quat_to_rotmat_np(vision_det.obj_quat_b)
+                    comp_pos_b = R_wn.T @ (p_box_w_cap - p_wn)
+                    comp_quat_b = rotmat_to_quat_np(R_wn.T @ R_box_w_cap)
+                elif vision_det.R_g_torso_at_capture is not None:
                     dR_now_from_cap = kin.R_g_torso.T @ vision_det.R_g_torso_at_capture
                     comp_pos_b = dR_now_from_cap @ vision_det.obj_pos_b
                     comp_quat_b = rotmat_to_quat_np(dR_now_from_cap @ quat_to_rotmat_np(vision_det.obj_quat_b))
@@ -486,7 +528,9 @@ class BoxPoseFusionFSM:
                     and box_height < self.box_rest_z_m + 0.15
                 )
                 is_partial_border = vision_det.mode != "top_rect"
-                # Stationary grounded box cannot jump >10 cm or spin >18 deg on a single border-clipped frame!
+                # Stationary grounded box cannot jump or random-walk on arm-occluded / border-clipped frames!
+                # During deep squat (`pelvis_z < 0.62 m`), arms pass directly across the 35-deg camera FOV right above
+                # the box, so clipped frames MUST hold the clean pre-squat world anchor instead of drifting Y by ±8 cm.
                 if (
                     is_partial_border
                     and T_W_torso is not None
@@ -494,13 +538,17 @@ class BoxPoseFusionFSM:
                     and contact_intent < self.fk_exit_contact_thresh
                 ):
                     cand_w = T_W_torso[:3, :3] @ raw_pos_b + T_W_torso[:3, 3]
-                    if float(np.linalg.norm(cand_w[:2] - self._world_hold_pos_w[:2])) > 0.09:
+                    if (
+                        float(kin.pelvis_height_above_floor_m) < 0.62
+                        or float(np.linalg.norm(cand_w[:2] - self._world_hold_pos_w[:2])) > 0.06
+                    ):
                         raw_pos_b, raw_quat_b = self._read_world_snapshot_in_torso(kin, T_W_torso, force_ground_z=False)
                     else:
                         raw_quat_b = self._vision_orientation(
                             comp_quat_b, kin, T_W_torso, True, has_new_vision_frame
                         )
-                        self._latch_world_ground_snapshot(raw_pos_b, raw_quat_b, kin, T_W_torso, project_to_ground=False)
+                        # Gently blend partial-border observation into world anchor (prevents multi-frame random walk)
+                        self._world_hold_pos_w = 0.80 * self._world_hold_pos_w + 0.20 * cand_w
                 else:
                     box_dist_xy = math.hypot(float(raw_pos_b[0]), float(raw_pos_b[1]))
                     raw_quat_b = self._vision_orientation(
@@ -528,8 +576,29 @@ class BoxPoseFusionFSM:
         ori_6d = sugar_rot6d_from_quat_np(raw_quat_b)
 
         a_g = self.gen_ema_alpha
-        self._gen_pos_b = (1.0 - a_g) * self._gen_pos_b + a_g * raw_pos_b
-        self._gen_quat_b = slerp_quat_np(self._gen_quat_b, raw_quat_b, a_g)
+        if self.state != "BLIND_FK_LOCK" and T_W_torso is not None:
+            # Smooth grounded/stationary box in world frame `W` then project instantaneously back into current
+            # `T_W_torso`: removes torso-frame EMA steady-state walking lag (~24 ms / ~1.5 cm) during approach!
+            R_wt = T_W_torso[:3, :3]
+            p_wt = T_W_torso[:3, 3]
+            raw_pos_w = R_wt @ raw_pos_b + p_wt
+            raw_quat_w = rotmat_to_quat_np(R_wt @ quat_to_rotmat_np(raw_quat_b))
+            if self._gen_pos_w is None or self._gen_quat_w is None or float(np.linalg.norm(raw_pos_w - self._gen_pos_w)) > 0.25:
+                self._gen_pos_w = raw_pos_w.copy()
+                self._gen_quat_w = raw_quat_w.copy()
+            else:
+                self._gen_pos_w = (1.0 - a_g) * self._gen_pos_w + a_g * raw_pos_w
+                self._gen_quat_w = slerp_quat_np(self._gen_quat_w, raw_quat_w, a_g)
+            self._gen_pos_b = R_wt.T @ (self._gen_pos_w - p_wt)
+            self._gen_quat_b = canonicalize_c2_quat_continuity(
+                rotmat_to_quat_np(R_wt.T @ quat_to_rotmat_np(self._gen_quat_w)),
+                raw_quat_b,
+            )
+        else:
+            self._gen_pos_w = None
+            self._gen_quat_w = None
+            self._gen_pos_b = (1.0 - a_g) * self._gen_pos_b + a_g * raw_pos_b
+            self._gen_quat_b = slerp_quat_np(self._gen_quat_b, raw_quat_b, a_g)
 
         pos_gt = kin.R_g_torso @ raw_pos_b
         est_z_above_floor = float(pos_gt[2] - kin.z_floor_in_g_torso)

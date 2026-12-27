@@ -3526,3 +3526,60 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 ### 17.5 保留项
 
 本版按第 16.4 节只跑离线门禁、S4 和 S1。S2 标定和 S5 双向抓包结果属于 `d011142`。实机 R1～R6、B1～B3 和 Jetson Orin NX `trtexec` FP16 编译均保持 **`PENDING_REAL`**。
+
+---
+
+## 18. Round 9 开发机审核、6-DoF 异步视觉防踢箱与空夹手护栏验收（2026-12-27）
+
+> 对应审核对象：远程 Ubuntu 22.04 WSL2 在 `commit db18f56` 提交的 Section 17（Round 8 `51e1c65` 原生 DDS 实测）以及部署仿真直行停步“正脚踢箱”现场排查。
+
+### 18.1 Round 8 远程里程碑与两类深层真凶定位
+
+- **Round 8 (`51e1c65`) 已验证收敛项**：
+  - **抬箱直立门禁（`0.68 m / 0.56 m`）全部命中**：`S4-02/03/05` 与 `S1-01/02` 均在真实直立（`est_obj_z = 0.624~0.636 m`, `pelvis_z = 0.681~0.684 m`, `rise_steps = 43~46`）后放行，起身段最大横滚仅 `3.82°~4.14°`（**0 次起身翻倒**），等待期 `265/265` 步 `nav_detouring == 0`；
+  - **S4 零碰撞由 `2/5` 升至 `4/5`**（总接触子步 `3,432 -> 577`），完成率由 `2/5` 升至 `3/5`；
+  - **S1 2/2 极高精度完成**（`3.07 cm / 3.16°` 与 `2.23 cm / 4.38°`），`2,091/2,091` 步 `LowState Age = 0.000 ms`，`SAFE_STAND` 腿/腰/臂高频抖动降至 `0.0126° / 0.0084° / 0.0086°`。
+- **本轮彻底定位并根除的 3 个真凶**：
+  1. **部署仿真直行停步正脚踢箱（无障碍 S1 也会发生）**：
+     - 异步视觉链路（仿真桥 `40~80 ms` 渲染 + SHM + 视觉子进程 `40~100 ms` 聚类）总时延达 `100~250 ms`，机器人以 `0.5~0.65 m/s` 靠近箱子期间已向前跨出 `8~15 cm`；但旧版 `deploy_g1_onboard.py` 调用 `self.fusion.update()` 时未传入拍照时刻的 `T_W_torso_vision`，`pose_fusion_fsm.py` 仅补偿倾角旋转而未扣除前进平移，且 `gen_ema_alpha = 0.45` 做在躯干系内带来额外稳态拖尾；旧日志实锤 `r8_s1_clean` 走到 `ob_x = 0.405 m` 时被滞后视觉帧倒推回 `0.453 m`，导致多跨一步在蹲前将箱子踹飞 **`16.8 cm / 17.1°`**。
+  2. **避障模式近距正对穿箱诱饵 & 深蹲手臂遮挡锚点漂移**：
+     - `policy_runtime.py` `_plan_empty_avoid_b` 在机器人已走到 `d_box = 0.43 m` 正对箱子（`cos_head = 0.989`）时，若侧方杂物距连线仅差 1~2 cm（`< 0.22 m`），拒绝切换原生下蹲并把 `[bx, by]` 放大为 `1.15 m` 远的穿箱虚拟诱饵，迫使机器人踩过箱子；
+     - 深蹲 `pelvis_z < 0.62 m` 时双臂穿过 35° 相机视野，多帧 `top_clipped` 边缘截断噪声以单帧 `< 9 cm` 连续覆写 `_world_hold_pos_w`，造成 Y 方向 `±8 cm` 游走导致抓偏脱手。
+  3. **Section 17.3 `S4-01` 空手误判持箱（`est_obj_z = 0.778 m` vs 真值 `0.169 m`）**：
+     - 真持箱实测双掌距恒在 `0.3005~0.3077 m`（1,888 帧）；旧版 `BLIND_FK_LOCK` 在箱子脱手滑落且 `contact_intent = 0.999` 时不检查掌距塌陷，导致双掌内夹至 `< 0.235 m` 仍锁死 FK 并关闭视觉。
+
+### 18.2 Round 9 修复清单（已合入代码）
+
+| 编号 | 对应问题 | Round 9 修复内容（已合入代码） |
+| :--- | :--- | :--- |
+| **F9-1** | 图像真实曝光时刻与 LIO 里程计错位（渲染 `40~80 ms` 之后才写时间戳） | 1. **`scripts/sim2real/virtual_g1_sim_bridge.py`**：在 `_AsyncSimCameraRenderer.submit_pose()` 拷贝物理位姿瞬间即记录 `cap_ts_ns = time.time_ns()`（渲染前），经 `_write_shm_frame_atomic(..., capture_ts_ns=cap_ts_ns)` 写入 SHM 帧头。<br>2. **`scripts/sim2real/gemini335_camera.py`**：实机 `OrbbecGemini335D2CReader` 在 `wait_for_frames` 返回瞬间记录 `cap_ts_s = time.time()`（D2C 对齐与 YUYV 转码前），与 SHM 统一时钟域。 |
+| **F9-2** | 异步视觉缺少前进平移补偿 + 机体系 EMA 速度拖尾（引发直行踢箱 `14~17 cm`） + 深蹲遮挡锚点漂移 | 1. **`scripts/sim2real/deploy_g1_onboard.py`**：新增 50 Hz `PoseHistoryBuffer`（近 1.0 s 位姿环形缓冲，平移线性插值 + 旋转 SLERP），按帧曝光时间戳精确查出拍照瞬间的 `T_W_torso(t_cap)` 并传入 `self.fusion.update(..., T_W_torso_vision=T_vis)`；同时 `FastLioUdpReceiver.drain()` 融合 50 Hz 支撑脚 FK 高度使 `T_W_torso` 六自由度全 50 Hz 平滑。<br>2. **`scripts/sim2real/pose_fusion_fsm.py`**：`VISION_TRACK` 启用完整 6-DoF SE(3) 延迟补偿（`T_W_now^{-1} · T_W_cap · p_box_cap`）；静止箱子 `gen_obj_pos_b` 改为在**世界系做平滑再实时投影回当前躯干系**（消除前进稳态滞后）；深蹲 `pelvis_z < 0.62 m` 期间遇到 `top_clipped` 截断帧锁死干净的下蹲前世界锚点，站立期截断帧改为 `0.80/0.20` 温和融合且收紧跳变门限至 `6 cm`。 |
+| **F9-3** | Section 17.3 `S4-01` 脱手空夹误判持箱 + 缺少 `fusion_state / palm_span_m` 审计列；避障近距正对误发 `1.15 m` 穿箱诱饵 | 1. **`scripts/sim2real/pose_fusion_fsm.py` & `policy_runtime.py`**：`BLIND_FK_LOCK` 抬手期（`palm_z > 0.34 m`）若双掌距塌陷 `< 0.235 m` 或张开 `> 0.44 m` 持续 10 步（`0.20 s`），强制退回 `RELEASE_HOLD` 唤醒视觉重新搜箱；`RELEASE_HOLD -> BLIND_FK_LOCK` 入口同样校核 `valid_clamp_span` 杜绝乒乓；若远离目标处脱手回落地面持续 10 步则自动复位 `has_lifted_box` 重抓。<br>2. **`scripts/sim2real/deploy_g1_onboard.py`**：`run.npz` 新增 `fusion_state` 与 `palm_span_m (float32)` 审计列（直接响应 Section 17.3 建议）。<br>3. **`scripts/sim2real/policy_runtime.py`**：`_plan_empty_avoid_b` 在 `d_box <= 0.56 m` 且已正对箱子（`heading_ready`）且正前方无实体遮挡（`min_chord_gap_2d >= 0.12 m`）时立即锁回原生下蹲，杜绝再发 `1.15 m` 穿箱诱饵。<br>4. **`tests/test_sim2real_deployment.py` (`TC-12` 第 14、15 项)**：新增 200 ms 行走视觉 6-DoF 平移补偿 + 世界系零拖尾 EMA 单测，以及 `S4-01` 空夹掌距塌陷退出 + 零乒乓回归单测。 |
+
+### 18.3 Round 9 本地验收数据（Windows 11, CPU ONNX, `--no_stl`, 单线程 OMP/MKL/OpenBLAS）
+
+- **6/6 自动化测试套件全过**（Suite 1~3 严格零 PyTorch）：
+  - `tests/test_sim2real_deployment.py`：**9/9 PASS**（`26.224 s`，含 `TC-12` 第 14、15 项；`TC-11` 双进程 `fsm_p99 = 7.17 ms`、`loop_p99 = 11.01 ms`、`wd = 0`）
+  - `scripts/sim2real/orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: checked=14 ok=True`，3/3 `opset=16, trt85_safe=True`，`tracker p50/p99 = 1.462 / 2.686 ms`，`generator p50/p99/max = 17.49 / 21.99 / 22.20 ms`，`astar p50 = 0.930 ms`，`loop_compute p50/p99 = 3.420 / 5.182 ms`）
+  - `scripts/sim2real/build_g1_runner_bundle.py`：**PASS**（`23 files | 53.45 MiB | SHA256=07b0fa9a...`）
+  - `test_gemini335_onboard_perception.py`、`test_v35_omni_upgrade.py`、`test_mujoco_sim2sim.py`：**3/3 PASS**
+- **本地双进程 S1 防踢箱对照实测（`straight`, UDP+LIO+SHM, `noise_scale=1.0`, `action_delay_ms=12.0`）**：
+  - **修复前**（`r7_sway_after` / `r8_s1_clean`）：停步冲至 `ob_x = 0.242 m`，下蹲前箱子被踹飞 **`14.2 cm (15.4°)` / `16.8 cm (17.1°)`**；
+  - **修复后 `seed=43`**：全程走到下蹲最低点（`pelvis_z = 0.464 m`）箱子 **`0.0 cm / 0.0°` 纹丝不动**（精准刹停 `ob_x = 0.420 m`），最终 `SAFE_STAND` 落点 **`2.00 cm / 0.30°`**，`FSM / Loop p99 = 7.67 / 12.02 ms`，`TX WD = 0/0`；
+  - **修复后 `seed=42`**：精准刹停 `ob_x = 0.417 m`（蹲前仅轻微触碰 `1.5 cm / 2.2°`），全程 `FSM / Loop p99 = 4.88 / 7.10 ms`（**0 步 ≥ 20 ms，`max = 18.18 ms`**），最终 `SAFE_STAND` 落点 **`5.88 cm / 3.23°`**，`TX WD = 0/0`。
+- **本地双进程 S4 三随机种子连过（`rot90_clutter`, `seed=42 / 43 / 45`, UDP+LIO+SHM, `noise_scale=1.0`, `action_delay_ms=12.0`, `--enable_avoidance --move_xy 1.0 -0.6`）**：
+
+| 本地 S4 种子 | 蹲前箱位移 | `obs=4` / 杂物接触 | `FSM / Full Loop / Carry Loop p99 ms` | 抬箱放行 `pz / est_oz` (步) | 持箱掌距 `fk_span` m | 终态与落点 `XY cm / C2 °` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `seed=42` | **`0.0 cm / 0.0°`** | `4` / **`0`** | `7.94 / 11.49 / 12.24`（≥20ms: 3步） | `0.682 / 0.628 m` (45) | `0.3001 ~ 0.3139` | **`SAFE_STAND`** · **`11.6 / 5.5`** |
+| `seed=43` | `1.4 cm / 7.0°` | `4` / **`0`** | `7.86 / 12.87 / 13.34`（≥20ms: 10步） | `0.681 / 0.630 m` (47) | `0.2998 ~ 0.3191` | **`SAFE_STAND`** · `15.3 / 7.0` |
+| `seed=45` | **`0.0 cm / 0.0°`** | `4` / **`0`** | `7.47 / 11.47 / 11.74`（≥20ms: **1步**） | `0.680 / 0.631 m` (45) | `0.3002 ~ 0.3178` | **`SAFE_STAND`** · `22.4 / 7.6` |
+
+### 18.4 Round 9 远程主机收口复测清单（请追加至 Section 19，勿改动 Section 1~18）
+
+| 编号 | 复测项 | 核心验收指标 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **R9-0** | 零 PyTorch 离线门禁 (`TC-01~TC-12` + `orin_check.py --mode all --ddim_steps 4`) | `9/9 PASS`（含 `TC-12` 第 14 项 6-DoF 平移补偿 + 第 15 项空夹手掌距退出防乒乓）+ 原版 `orin_check` 通过 | 必测 |
+| **R9-1** | **S1 `straight` 原生 DDS（2~3 局）** | 重点核对**下蹲前（`box_z <= 0.16 m`）箱子是否几乎无位移（不踢箱）**、`SAFE_STAND` 落点精度、`LowState Age == 0` 及搬运段 `Loop p99` | 必测（F9-1/2 防踢箱验收） |
+| **R9-2** | **S4 `rot90_clutter` 原生 DDS（5 局，固定种子 `42/42/42/45/45`）** | 核对 `obs == 4`、零杂物接触、下蹲前不踢箱、`SAFE_STAND` 完成率提升；并核对 `run.npz` 新增 `fusion_state` 与 `palm_span_m` 列（确认真持箱 `~0.30 m`、无 `S4-01` 类空手误判持箱） | 必测（F9-1/2/3 综合验收） |
+| **实机/Orin** | `R1~R6`、`B1~B3`、Jetson Orin NX `trtexec` FP16 引擎编译 | 保持 **`PENDING_REAL`** | `PENDING_REAL` |

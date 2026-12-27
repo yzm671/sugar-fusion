@@ -248,16 +248,18 @@ def _write_shm_frame_atomic(
     frame_index: int,
     depth_u16: np.ndarray,
     rgb_u8: Optional[np.ndarray],
+    capture_ts_ns: Optional[int] = None,
 ) -> None:
     shm_path.parent.mkdir(parents=True, exist_ok=True)
     h, w = int(depth_u16.shape[0]), int(depth_u16.shape[1])
     has_rgb = 1 if rgb_u8 is not None else 0
+    ts_ns = int(time.time() * 1e9) if (capture_ts_ns is None or int(capture_ts_ns) <= 0) else int(capture_ts_ns)
     hdr = struct.pack(
         ShmGemini335Reader.HEADER_FMT,
         b"FG35",
         1,
         int(frame_index),
-        int(time.time() * 1e9),
+        ts_ns,
         w,
         h,
         1.0,
@@ -288,6 +290,7 @@ def _sim_camera_worker_proc(
     nmocap: int,
     pose_buf: Any,
     pose_seq: Any,
+    pose_ts_ns: Any,
     stop_evt: Any,
     frames_pub: Any,
     last_render_ms: Any,
@@ -332,6 +335,7 @@ def _sim_camera_worker_proc(
                 continue
             last_seq = cur_seq
             tr0 = time.perf_counter()
+            cap_ts_ns = int(pose_ts_ns.value)
             raw = np.frombuffer(pose_buf.get_obj(), dtype=np.float64).copy()
             cam_data.qpos[:] = raw[:nq]
             if nmocap > 0:
@@ -354,7 +358,7 @@ def _sim_camera_worker_proc(
                 depth_u16 = meters_to_depth_y16_mm(depth_clean)
                 rgb_u8 = rgb_clean
             f_idx += 1
-            _write_shm_frame_atomic(shm_p, f_idx, depth_u16, rgb_u8)
+            _write_shm_frame_atomic(shm_p, f_idx, depth_u16, rgb_u8, capture_ts_ns=cap_ts_ns)
             frames_pub.value = f_idx
             last_render_ms.value = (time.perf_counter() - tr0) * 1000.0
     except Exception:
@@ -396,6 +400,7 @@ class _AsyncSimCameraRenderer:
         ctx = mp.get_context("spawn")
         self._pose_buf = ctx.Array("d", self.nq + 7 * self.nmocap)
         self._pose_seq = ctx.Value("i", 0)
+        self._pose_ts_ns = ctx.Value("q", 0)
         self._stop_evt = ctx.Event()
         self._frames_pub = ctx.Value("i", 0)
         self._last_render_ms = ctx.Value("d", 0.0)
@@ -414,6 +419,7 @@ class _AsyncSimCameraRenderer:
                 self.nmocap,
                 self._pose_buf,
                 self._pose_seq,
+                self._pose_ts_ns,
                 self._stop_evt,
                 self._frames_pub,
                 self._last_render_ms,
@@ -438,6 +444,8 @@ class _AsyncSimCameraRenderer:
         if self.nmocap > 0:
             buf[self.nq : self.nq + 3 * self.nmocap] = mocap_pos.ravel()
             buf[self.nq + 3 * self.nmocap : self.nq + 7 * self.nmocap] = mocap_quat.ravel()
+        # Stamp exact exposure moment BEFORE 40-80 ms offscreen RGB-D render so controller aligns with LIO history!
+        self._pose_ts_ns.value = int(time.time_ns())
         self._pose_seq.value = int(self._pose_seq.value) + 1
 
     def stop(self) -> None:

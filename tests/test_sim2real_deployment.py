@@ -1216,6 +1216,94 @@ class TestSim2RealDeployment(unittest.TestCase):
             self.assertLess((wake_times[0] - t_set) * 1000.0, 20.0)
         finally:
             br_wk.stop_tx()
+
+        # 14. Round 9 anti-box-kick: 50 Hz PoseHistoryBuffer + full 6-DoF SE(3) vision latency compensation
+        #     + world-frame EMA MUST eliminate the 8-15 cm forward walking lag when async vision lags 200 ms!
+        from scripts.sim2real.deploy_g1_onboard import PoseHistoryBuffer
+        from scripts.sim2real.depth_box_perception import BoxDetectionResult
+        from scripts.sim2real.kinematics_np import OnboardKinematicsState
+
+        ph = PoseHistoryBuffer(max_len=50, max_age_s=0.65)
+        t_base = 1700000000.0
+        for k_step in range(11):  # 0..200 ms walking forward x = 0.30 -> 0.42 m (+12 cm @ 0.60 m/s)
+            T_k = np.eye(4, dtype=np.float64)
+            T_k[:3, 3] = [0.30 + 0.012 * k_step, 0.0, 0.75]
+            ph.push(t_base + 0.02 * k_step, T_k)
+        T_now_w = np.eye(4, dtype=np.float64)
+        T_now_w[:3, 3] = [0.42, 0.0, 0.75]
+        # Query exact capture timestamp 200 ms earlier (t_base + 0.00 -> x=0.30 m)
+        T_cap_lk = ph.lookup(t_base + 0.01, t_base + 0.20, fallback=T_now_w)
+        self.assertIsNotNone(T_cap_lk)
+        self.assertAlmostEqual(float(T_cap_lk[0, 3]), 0.306, delta=1e-4)
+
+        T_cap_0 = ph.lookup(t_base, t_base + 0.20, fallback=T_now_w)
+        kin_walk = kin_cal
+        fus_lag = BoxPoseFusionFSM(box_rest_z_m=0.14)
+        T_init_w = np.eye(4, dtype=np.float64)
+        T_init_w[:3, 3] = [0.30, 0.0, 0.75]
+        fus_lag.reset(
+            init_pos_b=np.array([0.60, 0.0, -0.61]),
+            init_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            T_W_torso=T_init_w,
+        )
+        # Delayed vision frame captured at x=0.30 m (`obj_pos_b=[0.60,0,-0.61]`, true world box at x=0.90 m)
+        # arrives when robot is already at x=0.42 m -> true current distance MUST be 0.48 m (NOT 0.60 m)!
+        det_old = BoxDetectionResult(
+            valid=True,
+            obj_pos_b=np.array([0.60, 0.0, -0.61], dtype=np.float64),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+            obj_ori_6d=np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+            confidence=0.95,
+            num_cluster_points=400,
+            mode="top_rect",
+            R_g_torso_at_capture=np.eye(3, dtype=np.float64),
+        )
+        out_lag = fus_lag.update(
+            vision_det=det_old,
+            has_new_vision_frame=True,
+            kin=kin_walk,
+            contact_intent=0.0,
+            T_W_torso=T_now_w,
+            T_W_torso_vision=T_cap_0,
+        )
+        self.assertAlmostEqual(float(out_lag.tracker_obj_pos_b[0]), 0.48, delta=0.002)
+        self.assertAlmostEqual(float(out_lag.gen_obj_pos_b[0]), 0.48, delta=0.002)
+
+        # 15. Round 9 Section 17.3 S4-01 phantom-lift guard: empty palms collapsing `< 0.235 m` while raised
+        #     MUST exit `BLIND_FK_LOCK` -> `RELEASE_HOLD` within 10 steps (0.20 s) so vision re-acquires floor box!
+        from dataclasses import replace as _dc_replace
+
+        fus_ph = BoxPoseFusionFSM(box_rest_z_m=0.14)
+        fus_ph.reset(init_pos_b=np.array([0.30, 0.0, -0.10]), T_W_torso=T_init_w)
+        kin_clamp = _dc_replace(
+            kin_cal,
+            R_g_torso=np.eye(3),
+            z_floor_in_g_torso=-0.75,
+            pelvis_height_above_floor_m=0.71,
+            max_ankle_height_m=0.04,
+            palm_box_pos_b=np.array([0.30, 0.0, -0.10]),
+            palm_box_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            palm_span_m=0.304,
+        )
+        fus_ph.update(vision_det=None, has_new_vision_frame=False, kin=kin_clamp, contact_intent=0.95, T_W_torso=T_init_w)
+        self.assertEqual(fus_ph.state, "BLIND_FK_LOCK")
+        kin_empty_collapse = _dc_replace(
+            kin_clamp,
+            palm_box_pos_b=np.array([0.28, 0.0, 0.02]),  # palm_z = 0.77 m above floor (like S4-01!)
+            palm_span_m=0.18,  # collapsed empty palms (< 0.235 m)
+        )
+        out_ph = None
+        for _ in range(13):  # 10 steps to exit BLIND_FK_LOCK + 3 transition-blend steps (also proves zero ping-pong!)
+            out_ph = fus_ph.update(
+                vision_det=None,
+                has_new_vision_frame=False,
+                kin=kin_empty_collapse,
+                contact_intent=0.99,
+                T_W_torso=T_init_w,
+            )
+        self.assertEqual(fus_ph.state, "RELEASE_HOLD")
+        self.assertIsNotNone(out_ph)
+        self.assertLess(float(out_ph.est_obj_z_above_floor_m), 0.18)
         rt.close()
 
 

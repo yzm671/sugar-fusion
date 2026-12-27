@@ -454,6 +454,7 @@ class PolicyRuntime:
         self.has_lifted_box: bool = False
         self._lift_stand_complete: bool = False
         self._lift_rise_steps: int = 0
+        self._dropped_far_steps: int = 0
         self.max_obj_z_m: float = float(self.cfg.rest_obj_z_m)
         self.is_latched: bool = False
         self.settle_counter: int = 0
@@ -945,7 +946,7 @@ class PolicyRuntime:
         p_front_w = p_box_w + 0.16 * u_b2r
         if self._empty_native_latch:
             ok = (
-                min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.24
+                min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= (0.12 if d_box <= 0.56 else 0.24)
                 if d_box <= 0.58
                 else (min_chord_gap_2d(p_rob_w, p_nat_w, obs_w) >= 0.35 and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.26)
             )
@@ -971,7 +972,7 @@ class PolicyRuntime:
                 self._nav_path_w = None
                 return np.array([bx, by], dtype=np.float64)
 
-        if d_box <= 0.65 and heading_ready and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.22:
+        if d_box <= 0.65 and heading_ready and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= (0.12 if d_box <= 0.56 else 0.22):
             self._empty_native_latch = True
             self._nav_path_w = None
             return None
@@ -1057,7 +1058,7 @@ class PolicyRuntime:
         dist_g = float(np.linalg.norm(p_rob_w - self._nav_goal_w)) if self._nav_goal_w is not None else rem_arc
         in_quad = True if self._empty_grasp_face_k is None else (float(normals_w[self._empty_grasp_face_k].dot(u_b2r)) >= 0.72)
         if (rem_arc <= 0.24 or dist_g <= 0.24) or (in_quad and (rem_arc <= 0.38 or dist_g <= 0.34)):
-            if heading_ready and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.24:
+            if heading_ready and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= (0.12 if d_box <= 0.56 else 0.24):
                 self._empty_native_latch = True
                 self._nav_path_w = None
                 return None
@@ -1207,6 +1208,22 @@ class PolicyRuntime:
                 self._lift_stand_complete = True
         est_box_w = inp.T_W_torso[:3, :3] @ inp.obj_pos_b + inp.T_W_torso[:3, 3]
         goal_dist_xy = float(np.linalg.norm(est_box_w[:2] - self.target_pos_w[:2]))
+        if (
+            self.has_lifted_box
+            and (not self.is_latched)
+            and (inp.fusion_state != "BLIND_FK_LOCK")
+            and (float(inp.est_obj_z_m) < float(self.cfg.rest_obj_z_m) + 0.08)
+            and (goal_dist_xy > float(self.cfg.settle_latch_xy_thresh_m))
+        ):
+            self._dropped_far_steps += 1
+            if self._dropped_far_steps >= 10:
+                # Box slipped / phantom-lifted and is confirmed back on the floor far from target -> return to empty pickup!
+                self.has_lifted_box = False
+                self._lift_stand_complete = False
+                self._lift_rise_steps = 0
+                self._dropped_far_steps = 0
+        else:
+            self._dropped_far_steps = 0
         R_wb_est = inp.T_W_torso[:3, :3] @ quat_to_rotmat_np(inp.obj_quat_b)
         est_yaw_w = math.atan2(float(R_wb_est[1, 0]), float(R_wb_est[0, 0]))
         tq_w = self.target_quat_w

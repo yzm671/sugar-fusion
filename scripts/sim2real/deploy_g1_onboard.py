@@ -67,6 +67,7 @@ from scripts.sim2real.kinematics_np import (  # noqa: E402
     OnboardKinematicsState,
     make_se3,
     quat_to_rotmat_np,
+    rotmat_to_quat_np,
     rpy_to_rotmat_np,
 )
 from scripts.sim2real.obstacle_planner import min_chord_gap_2d  # noqa: E402
@@ -77,7 +78,7 @@ from scripts.sim2real.policy_runtime import (  # noqa: E402
     PolicyRuntime,
     RuntimeStepInput,
 )
-from scripts.sim2real.pose_fusion_fsm import BoxPoseFusionFSM  # noqa: E402
+from scripts.sim2real.pose_fusion_fsm import BoxPoseFusionFSM, slerp_quat_np  # noqa: E402
 from scripts.sim2real.safety_guard import (  # noqa: E402
     SafetyFilterResult,
     SafetyGuard,
@@ -361,7 +362,7 @@ def _shm_vision_worker_proc(
             vms = (time.perf_counter() - tv0) * 1000.0
             last_work_t = time.perf_counter()
             try:
-                conn.send(("vis_res", det_out, t_cap, gchk_out, creaq_out, vms))
+                conn.send(("vis_res", det_out, t_cap, gchk_out, creaq_out, vms, float(frame.timestamp_s)))
             except Exception:
                 break
     finally:
@@ -449,6 +450,8 @@ class GeminiLiveVisionAdapter:
         self._res_calib: Optional[Tuple[bool, float, float, Tuple[float, float, float], int]] = None
         self._res_consumed_reacquire: bool = False
         self._res_vision_ms: float = 0.0
+        self._res_frame_ts_s: float = 0.0
+        self.last_res_frame_ts_s: float = 0.0
         self._calib_lock = threading.Lock()
 
     def _pull_latest_frame(self) -> Tuple[Optional[Gemini335D2CFrame], bool]:
@@ -688,6 +691,7 @@ class GeminiLiveVisionAdapter:
                     self._res_ground = msg[3]
                     self._res_consumed_reacquire = bool(msg[4])
                     self._res_vision_ms = float(msg[5])
+                    self._res_frame_ts_s = float(msg[6]) if len(msg) >= 7 else 0.0
                     self._res_seq += 1
         except Exception:
             pass
@@ -753,6 +757,7 @@ class GeminiLiveVisionAdapter:
             gchk = self._res_ground
             creaq = self._res_consumed_reacquire
             vms = self._res_vision_ms
+            self.last_res_frame_ts_s = float(self._res_frame_ts_s)
             self._res_consumed_reacquire = False
             self._res_ground = None
             return det, (det is not None), gchk, creaq, vms, t_cap
@@ -765,6 +770,7 @@ class GeminiLiveVisionAdapter:
             gchk = self._res_ground
             creaq = self._res_consumed_reacquire
             vms = self._res_vision_ms
+            self.last_res_frame_ts_s = float(self._res_frame_ts_s)
             self._res_consumed_reacquire = False
             self._res_ground = None
             return det, (det is not None), gchk, creaq, vms, t_cap
@@ -872,6 +878,7 @@ class GeminiLiveVisionAdapter:
                 self._res_ground = gchk_out
                 self._res_consumed_reacquire = creaq_out
                 self._res_vision_ms = vms
+                self._res_frame_ts_s = float(frame.timestamp_s)
                 self._res_seq += 1
             # Explicit brief GIL release after heavy SciPy/NumPy frame so 50 Hz Tracker always gets immediate priority
             time.sleep(0.005)
@@ -1544,6 +1551,8 @@ class FastLioUdpReceiver:
         self._vel_xy_w: np.ndarray = np.zeros(2, dtype=np.float64)
         self._yaw_w_minus_imu: float = 0.0
         self._has_yaw_offset: bool = False
+        self._z_lio_minus_fk: float = 0.0
+        self._has_z_offset: bool = False
         self.rx_count: int = 0
 
     def bind(self) -> None:
@@ -1557,6 +1566,7 @@ class FastLioUdpReceiver:
         self,
         imu_quat_wxyz: Optional[np.ndarray] = None,
         R_pelvis_torso: Optional[np.ndarray] = None,
+        torso_z_fk_m: Optional[float] = None,
     ) -> Tuple[np.ndarray, float]:
         """Drain queued 10 Hz LIO UDP packets and fuse with 50 Hz torso orientation (`R_pelvis @ R_pelvis_torso`)."""
         now = time.perf_counter()
@@ -1602,6 +1612,13 @@ class FastLioUdpReceiver:
                 yaw_imu = math.atan2(float(R_torso_imu[1, 0]), float(R_torso_imu[0, 0]))
                 self._yaw_w_minus_imu = ((yaw_lio - yaw_imu + math.pi) % (2.0 * math.pi)) - math.pi
                 self._has_yaw_offset = True
+            if torso_z_fk_m is not None and math.isfinite(float(torso_z_fk_m)):
+                z_diff = float(T_lio[2, 3]) - float(torso_z_fk_m)
+                if not self._has_z_offset:
+                    self._z_lio_minus_fk = z_diff
+                    self._has_z_offset = True
+                else:
+                    self._z_lio_minus_fk = 0.85 * self._z_lio_minus_fk + 0.15 * z_diff
 
         T_W_torso = T_lio.copy()
         if self.rx_count > 0 and R_torso_imu is not None and self._has_yaw_offset:
@@ -1612,6 +1629,8 @@ class FastLioUdpReceiver:
             T_W_torso[:3, :3] = Rz_off @ R_torso_imu
             dt_extrap = min(max(0.0, age_s), 0.12)
             T_W_torso[:2, 3] = T_lio[:2, 3] + self._vel_xy_w * dt_extrap
+            if torso_z_fk_m is not None and self._has_z_offset and math.isfinite(float(torso_z_fk_m)):
+                T_W_torso[2, 3] = float(torso_z_fk_m) + self._z_lio_minus_fk
         return T_W_torso, age_ms
 
     @staticmethod
@@ -1636,6 +1655,52 @@ class FastLioUdpReceiver:
         if self._sock is not None:
             self._sock.close()
             self._sock = None
+
+
+class PoseHistoryBuffer:
+    """50 Hz short-horizon `T_W_torso(t_wall_s)` ring buffer for exact camera exposure-time pose alignment."""
+
+    def __init__(self, max_len: int = 50, max_age_s: float = 0.65) -> None:
+        self.max_len = max(4, int(max_len))
+        self.max_age_s = float(max_age_s)
+        self._buf: List[Tuple[float, np.ndarray, np.ndarray]] = []  # (t_wall_s, p_w (3,), q_wxyz (4,))
+
+    def push(self, t_wall_s: float, T_W_torso: np.ndarray) -> None:
+        T = np.asarray(T_W_torso, dtype=np.float64)
+        p = T[:3, 3].copy()
+        q = rotmat_to_quat_np(T[:3, :3])
+        self._buf.append((float(t_wall_s), p, q))
+        if len(self._buf) > self.max_len:
+            self._buf.pop(0)
+
+    def lookup(
+        self,
+        query_ts_s: float,
+        now_wall_s: float,
+        fallback: Optional[np.ndarray] = None,
+    ) -> Optional[np.ndarray]:
+        if not self._buf or query_ts_s <= 0.0:
+            return fallback
+        age_s = float(now_wall_s) - float(query_ts_s)
+        # Guard against mismatched clock domains (e.g. synthetic test frames with monotonic/zero timestamps)
+        if age_s < -0.05 or age_s > self.max_age_s:
+            return fallback
+        if query_ts_s <= self._buf[0][0]:
+            _, p0, q0 = self._buf[0]
+            return make_se3(quat_to_rotmat_np(q0), p0)
+        if query_ts_s >= self._buf[-1][0]:
+            _, p1, q1 = self._buf[-1]
+            return make_se3(quat_to_rotmat_np(q1), p1)
+        for i in range(len(self._buf) - 1, 0, -1):
+            t0, p0, q0 = self._buf[i - 1]
+            t1, p1, q1 = self._buf[i]
+            if t0 <= query_ts_s <= t1:
+                dt = t1 - t0
+                alpha = 0.0 if dt <= 1e-9 else max(0.0, min(1.0, (query_ts_s - t0) / dt))
+                p_i = (1.0 - alpha) * p0 + alpha * p1
+                q_i = slerp_quat_np(q0, q1, alpha)
+                return make_se3(quat_to_rotmat_np(q_i), p_i)
+        return fallback
 
 
 # -----------------------------------------------------------------------------
@@ -1742,6 +1807,8 @@ class OnboardSessionFSM:
             "pelvis_z_m": [],
             "nav_detouring": [],
             "nav_target_b": [],
+            "fusion_state": [],
+            "palm_span_m": [],
         }
         self._pending_loop_total_ms: float = 0.0
         self._pending_read_ms: float = 0.0
@@ -1963,15 +2030,16 @@ class OnboardSessionFSM:
         holding_now = self.is_holding_box()
         self.set_reacquire_blocked(holding_now)
         contact_intent_prev = float(self.runtime.current_cmd_36_pol[35])
+        T_vis = T_W_torso if T_W_torso_vision is None else np.asarray(T_W_torso_vision, dtype=np.float64)
         fused = self.fusion.update(
             vision_det=vision_det,
             has_new_vision_frame=has_new_vision_frame,
             kin=kin,
             contact_intent=contact_intent_prev,
             T_W_torso=T_W_torso,
+            T_W_torso_vision=T_vis,
             settled=self.runtime.is_latched,
         )
-        T_vis = T_W_torso if T_W_torso_vision is None else np.asarray(T_W_torso_vision, dtype=np.float64)
         est_box_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
         if (
             self.state in ("SEARCH_AND_STAND", "CARRY_ACTIVE")
@@ -2216,6 +2284,8 @@ class OnboardSessionFSM:
             t0,
             est_obj_z_m=float(fused.est_obj_z_above_floor_m),
             pelvis_z_m=float(kin.pelvis_height_above_floor_m),
+            fusion_state=str(fused.state),
+            palm_span_m=float(kin.palm_span_m),
         )
         return s_res
 
@@ -2230,6 +2300,8 @@ class OnboardSessionFSM:
         *,
         est_obj_z_m: float = 0.0,
         pelvis_z_m: float = 0.0,
+        fusion_state: str = "",
+        palm_span_m: float = 0.0,
     ) -> None:
         self.log_rows["t_s"].append(float(lowstate.timestamp_s))
         self.log_rows["fsm_state"].append(str(self.state))
@@ -2252,6 +2324,8 @@ class OnboardSessionFSM:
         self.log_rows["pelvis_z_m"].append(float(pelvis_z_m))
         self.log_rows["nav_detouring"].append(1 if bool(getattr(self.runtime, "last_nav_detouring", False)) else 0)
         self.log_rows["nav_target_b"].append(np.asarray(getattr(self.runtime, "last_nav_target_b", np.zeros(2)), dtype=np.float32).reshape(2))
+        self.log_rows["fusion_state"].append(str(fusion_state))
+        self.log_rows["palm_span_m"].append(float(palm_span_m))
 
     def save_run_npz(self, out_path: Path) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2278,6 +2352,8 @@ class OnboardSessionFSM:
             pelvis_z_m=np.asarray(self.log_rows["pelvis_z_m"], dtype=np.float32),
             nav_detouring=np.asarray(self.log_rows["nav_detouring"], dtype=np.int8),
             nav_target_b=np.asarray(self.log_rows["nav_target_b"], dtype=np.float32),
+            fusion_state=np.asarray(self.log_rows["fusion_state"]),
+            palm_span_m=np.asarray(self.log_rows["palm_span_m"], dtype=np.float32),
             fault_reason=np.asarray(self.fault_reason),
             planner_req=np.asarray(self.runtime.planner.req_count, dtype=np.int32),
             planner_delivered=np.asarray(self.runtime.planner.delivered_count, dtype=np.int32),
@@ -2490,6 +2566,7 @@ def main() -> None:
     next_t = time.monotonic()
     loop_t0 = next_t
     prev_iter_t: Optional[float] = None
+    pose_hist = PoseHistoryBuffer(max_len=50, max_age_s=0.65)
     auto_entered = False
     last_printed_alert = ""
     try:
@@ -2526,7 +2603,10 @@ def main() -> None:
             T_W_torso, lio_age_ms = lio_rx.drain(
                 imu_quat_wxyz=ls.imu_quat_wxyz,
                 R_pelvis_torso=kin_now.torso_rot_pelvis,
+                torso_z_fk_m=-float(kin_now.z_floor_in_g_torso),
             )
+            now_wall_s = time.time()
+            pose_hist.push(now_wall_s, T_W_torso)
             key = _poll_stdin_key_nonblocking()
             if (
                 (not auto_entered)
@@ -2567,6 +2647,8 @@ def main() -> None:
                     vision.request_async_calibration()
                 async_cal_res = vision.pop_async_calib_result()
                 vision_det, has_new_vision, ground_chk, creaq, vis_ms, t_vis_cap = vision.pop_async_result()
+                if has_new_vision and vision.last_res_frame_ts_s > 0.0:
+                    t_vis_cap = pose_hist.lookup(vision.last_res_frame_ts_s, now_wall_s, fallback=t_vis_cap)
                 if creaq:
                     fsm.reacquire_requested = False
 
