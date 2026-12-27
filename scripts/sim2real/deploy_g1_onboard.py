@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import gc
 import json
 import math
 import multiprocessing as mp
@@ -480,9 +481,11 @@ class GeminiLiveVisionAdapter:
     def calibrate_ground(
         self, kin: OnboardKinematicsState, *, frame: Optional[Gemini335D2CFrame] = None, max_iters: int = 3
     ) -> Tuple[bool, float, float, Tuple[float, float, float]]:
-        """Iterative press-`c` online ground extrinsic calibration with 3-frame transient retry (`HOST-04`)."""
+        """Iterative press-`c` online ground extrinsic calibration with 3-frame median sway suppression (`HOST-04`)."""
         max_attempts = 1 if frame is not None else 3
         best_fail: Tuple[bool, float, float, Tuple[float, float, float]] = (False, 999.0, 9.99, self.calib_rpy_deg)
+        valid_samples: List[Tuple[float, float, float, float, float, int, Gemini335D2CFrame]] = []
+        last_fidx_used = -1
         for attempt in range(max_attempts):
             cur_frame = frame
             if cur_frame is None:
@@ -491,7 +494,14 @@ class GeminiLiveVisionAdapter:
                     if attempt + 1 < max_attempts:
                         time.sleep(0.03)
                         continue
-                    return best_fail
+                    break
+                # Wait briefly for a distinct frame on subsequent samples so standing sway averages out
+                if last_fidx_used >= 0 and int(cur_frame.frame_index) == last_fidx_used:
+                    time.sleep(0.055)
+                    cur_frame, _ = self._pull_latest_frame()
+                    if cur_frame is None:
+                        continue
+                last_fidx_used = int(cur_frame.frame_index)
             intr = DepthIntrinsics.from_spec(cur_frame.intrinsics)
             roll_deg, pitch_deg, yaw_deg = self.calib_rpy_deg
             last_tilt = 999.0
@@ -503,7 +513,7 @@ class GeminiLiveVisionAdapter:
                 last_herr = float(rep.height_error_m)
                 if not rep.valid:
                     break
-                if last_tilt < self.ground_max_tilt_deg and abs(last_herr) < self.ground_max_height_err_m:
+                if last_tilt < 0.15 and abs(last_herr) < 0.004:
                     break
                 # Subtract measured normal tilt to cancel mounting roll/pitch offset (clamped to +/-15 deg physical bracket)
                 roll_deg = float(np.clip(roll_deg - math.degrees(float(rep.suggested_delta_roll_rad)), -15.0, 15.0))
@@ -512,25 +522,59 @@ class GeminiLiveVisionAdapter:
             # Final post-update verification on the calibrated transform
             T_final = compose_calibrated_gemini_extrinsic((roll_deg, pitch_deg, yaw_deg))
             rep_fin = calibrate_gemini335_from_ground_plane(cur_frame.depth_m, intr, kin, T_torso_from_opt=T_final)
-            self.last_calib_num_inliers = int(rep_fin.num_inliers)
             ok = bool(
                 rep_fin.valid
                 and float(rep_fin.tilt_error_deg) < self.ground_max_tilt_deg
                 and abs(float(rep_fin.height_error_m)) < self.ground_max_height_err_m
             )
             if ok:
-                with self._calib_lock:
-                    self.calib_rpy_deg = (roll_deg, pitch_deg, yaw_deg)
-                    self.estimator.T_torso_opt = T_final
-                return (True, float(rep_fin.tilt_error_deg), float(rep_fin.height_error_m), self.calib_rpy_deg)
-            best_fail = (
-                False,
-                float(rep_fin.tilt_error_deg if rep_fin.valid else last_tilt),
-                float(rep_fin.height_error_m if rep_fin.valid else last_herr),
-                self.calib_rpy_deg,
+                valid_samples.append(
+                    (
+                        roll_deg,
+                        pitch_deg,
+                        yaw_deg,
+                        float(rep_fin.tilt_error_deg),
+                        float(rep_fin.height_error_m),
+                        int(rep_fin.num_inliers),
+                        cur_frame,
+                    )
+                )
+            else:
+                best_fail = (
+                    False,
+                    float(rep_fin.tilt_error_deg if rep_fin.valid else last_tilt),
+                    float(rep_fin.height_error_m if rep_fin.valid else last_herr),
+                    self.calib_rpy_deg,
+                )
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.05)
+
+        if valid_samples:
+            med_r = float(np.median([s[0] for s in valid_samples]))
+            med_p = float(np.median([s[1] for s in valid_samples]))
+            med_y = float(np.median([s[2] for s in valid_samples]))
+            T_med = compose_calibrated_gemini_extrinsic((med_r, med_p, med_y))
+            last_frm = valid_samples[-1][6]
+            rep_med = calibrate_gemini335_from_ground_plane(
+                last_frm.depth_m, DepthIntrinsics.from_spec(last_frm.intrinsics), kin, T_torso_from_opt=T_med
             )
-            if attempt + 1 < max_attempts:
-                time.sleep(0.05)
+            if (
+                rep_med.valid
+                and float(rep_med.tilt_error_deg) < self.ground_max_tilt_deg
+                and abs(float(rep_med.height_error_m)) < self.ground_max_height_err_m
+            ):
+                self.last_calib_num_inliers = int(rep_med.num_inliers)
+                with self._calib_lock:
+                    self.calib_rpy_deg = (med_r, med_p, med_y)
+                    self.estimator.T_torso_opt = T_med
+                return (True, float(rep_med.tilt_error_deg), float(rep_med.height_error_m), self.calib_rpy_deg)
+            best_s = min(valid_samples, key=lambda s: s[3])
+            T_best = compose_calibrated_gemini_extrinsic((best_s[0], best_s[1], best_s[2]))
+            self.last_calib_num_inliers = int(best_s[5])
+            with self._calib_lock:
+                self.calib_rpy_deg = (best_s[0], best_s[1], best_s[2])
+                self.estimator.T_torso_opt = T_best
+            return (True, best_s[3], best_s[4], self.calib_rpy_deg)
         return best_fail
 
     def poll_detection(
@@ -1022,7 +1066,12 @@ class UnitreeG1LowLevelBridge:
         self.write_failures: int = 0
         self.watchdog_trips: int = 0
         self._udp_tx_seq: int = 0
+        self._cmd_version: int = 0
         self._dds_ser_sig: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+        self._dds_cmd_buf: Any = None
+        self._dds_damp_buf: Any = None
+        self._dds_cached_ver: int = -1
+        self._dds_cached_bytes: Optional[Any] = None
 
         self._lowstate_channel: Any = None
         self._lowstate_reader: Any = None
@@ -1165,6 +1214,7 @@ class UnitreeG1LowLevelBridge:
             self._cmd_q = np.asarray(q_sdk, dtype=np.float64).copy()
             self._cmd_kp = np.asarray(kp_sdk, dtype=np.float64).copy()
             self._cmd_kd = np.asarray(kd_sdk, dtype=np.float64).copy()
+            self._cmd_version += 1
             self._cmd_update_t = time.perf_counter()
 
     def set_pure_damping(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
@@ -1173,6 +1223,7 @@ class UnitreeG1LowLevelBridge:
             self._cmd_q = q.copy()
             self._cmd_kp = np.zeros(29, dtype=np.float64)
             self._cmd_kd = self.damping_kd_sdk.copy()
+            self._cmd_version += 1
             self._cmd_update_t = time.perf_counter()
 
     def latch_damping_fault(self, q_meas_sdk: Optional[np.ndarray] = None) -> None:
@@ -1183,25 +1234,39 @@ class UnitreeG1LowLevelBridge:
             self._cmd_q = q.copy()
             self._cmd_kp = np.zeros(29, dtype=np.float64)
             self._cmd_kd = self.damping_kd_sdk.copy()
+            self._cmd_version += 1
+            ver_out = int(self._cmd_version)
             self._cmd_update_t = time.perf_counter()
             q_out = self._cmd_q.copy()
             kp_out = self._cmd_kp.copy()
             kd_out = self._cmd_kd.copy()
-        self._publish_once(q_out, kp_out, kd_out, is_damping=True)
+        self._publish_once(q_out, kp_out, kd_out, is_damping=True, cmd_version=ver_out)
 
-    def _build_dds_lowcmd(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> Any:
-        cmd = self._lowcmd_default_fn()
+    def _fill_dds_lowcmd(self, cmd: Any, q: np.ndarray, kp: np.ndarray, kd: np.ndarray) -> Any:
         cmd.mode_pr = self.expected_mode_pr
         cmd.mode_machine = self.expected_mode_machine
+        mc = cmd.motor_cmd
         for i in range(29):
-            cmd.motor_cmd[i].mode = 1
-            cmd.motor_cmd[i].q = float(q[i])
-            cmd.motor_cmd[i].dq = 0.0
-            cmd.motor_cmd[i].tau = 0.0
-            cmd.motor_cmd[i].kp = float(kp[i])
-            cmd.motor_cmd[i].kd = float(kd[i])
+            m = mc[i]
+            m.mode = 1
+            m.q = float(q[i])
+            m.dq = 0.0
+            m.tau = 0.0
+            m.kp = float(kp[i])
+            m.kd = float(kd[i])
         cmd.crc = self._crc.Crc(cmd)
         return cmd
+
+    def _build_dds_lowcmd(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray, *, use_damp_buf: bool = False) -> Any:
+        if use_damp_buf:
+            if self._dds_damp_buf is None:
+                self._dds_damp_buf = self._lowcmd_default_fn()
+            cmd = self._dds_damp_buf
+        else:
+            if self._dds_cmd_buf is None:
+                self._dds_cmd_buf = self._lowcmd_default_fn()
+            cmd = self._dds_cmd_buf
+        return self._fill_dds_lowcmd(cmd, q, kp, kd)
 
     def _is_stale_or_latched_now(self) -> Tuple[bool, np.ndarray]:
         """Re-check command freshness & latch state immediately before wire Write (blocks mid-CRC SIGSTOP leaks!)."""
@@ -1215,7 +1280,15 @@ class UnitreeG1LowLevelBridge:
                 return True, self._last_snapshot.q_sdk.copy()
             return False, self._cmd_q
 
-    def _publish_once(self, q: np.ndarray, kp: np.ndarray, kd: np.ndarray, *, is_damping: bool = False) -> None:
+    def _publish_once(
+        self,
+        q: np.ndarray,
+        kp: np.ndarray,
+        kd: np.ndarray,
+        *,
+        is_damping: bool = False,
+        cmd_version: int = -1,
+    ) -> None:
         with self._tx_io_lock:
             if self.transport == "udp":
                 if self._udp_tx_sock is None:
@@ -1248,56 +1321,93 @@ class UnitreeG1LowLevelBridge:
 
             if self._lowcmd_pub is None:
                 return
+            cmd: Any = None
+            patched_serialize = False
             try:
-                cmd = self._build_dds_lowcmd(q, kp, kd)
-                if not is_damping:
-                    orig_ser = getattr(cmd, "serialize", None)
-                    pre_ser_bytes: Optional[Any] = None
-                    cached_sig = self._dds_ser_sig
-                    if callable(orig_ser) and cached_sig is not None:
-                        # Pre-serialize OUTSIDE `Write(cmd)` so pure-Python CDR packing (~1 ms) finishes
-                        # BEFORE the freshness gate and leaves only a ~5 us C `ddspy_write` window!
-                        try:
-                            pre_ser_bytes = orig_ser(*cached_sig[0], **cached_sig[1])
-                        except Exception:
-                            pre_ser_bytes = None
-                            self._dds_ser_sig = None
+                cached_sig = self._dds_ser_sig
+                can_reuse_bytes = (
+                    (not is_damping)
+                    and cmd_version >= 0
+                    and cmd_version == self._dds_cached_ver
+                    and self._dds_cached_bytes is not None
+                    and cached_sig is not None
+                    and self._dds_cmd_buf is not None
+                )
+                if can_reuse_bytes:
+                    # 2nd 100 Hz tick of unchanged 50 Hz command: skip 29-joint fill + CRC + CDR serialize (-50% TX GIL!)
+                    cmd = self._dds_cmd_buf
+                    pre_ser_bytes: Optional[Any] = self._dds_cached_bytes
+                else:
+                    cmd = self._build_dds_lowcmd(q, kp, kd, use_damp_buf=is_damping)
+                    pre_ser_bytes = None
+                    if not is_damping:
+                        cls_ser_pre = getattr(type(cmd), "serialize", None)
+                        if callable(cls_ser_pre) and cached_sig is not None:
+                            try:
+                                pre_ser_bytes = cls_ser_pre(cmd, *cached_sig[0], **cached_sig[1])
+                            except Exception:
+                                pre_ser_bytes = None
+                                self._dds_ser_sig = None
+                        if pre_ser_bytes is not None and cmd_version >= 0:
+                            self._dds_cached_ver = int(cmd_version)
+                            self._dds_cached_bytes = pre_ser_bytes
 
-                    # Gate 1: freshness & latch check AFTER 29-joint fill + CRC + pre-serialization!
+                if not is_damping:
+                    # Gate 1: freshness & latch check AFTER fill + CRC + pre-serialization!
                     stale, q_damp = self._is_stale_or_latched_now()
                     if stale:
-                        cmd = self._build_dds_lowcmd(q_damp, self._zero_kp_sdk, self.damping_kd_sdk)
-                    elif callable(orig_ser):
-                        # Gate 2: guard `cmd.serialize()` right inside `cyclonedds/pub.py:183` immediately
-                        # before C `ddspy_write` (closes Round 4 S5-02 mid-serialize `SIGSTOP/SIGCONT` leak!).
-                        bridge_ref = self
+                        self._dds_cached_ver = -1
+                        self._dds_cached_bytes = None
+                        cmd = self._build_dds_lowcmd(q_damp, self._zero_kp_sdk, self.damping_kd_sdk, use_damp_buf=True)
+                    else:
+                        cls_ser = getattr(type(cmd), "serialize", None)
+                        if callable(cls_ser):
+                            # Gate 2: ZERO-CYCLE guard right inside `cyclonedds/pub.py:183` immediately before
+                            # C `ddspy_write` (uses unbound `cls_ser` + `finally: delattr` -> ZERO reference cycles!).
+                            bridge_ref = self
+                            cmd_target = cmd
 
-                        def _guarded_serialize(*s_args: Any, **s_kwargs: Any) -> Any:
-                            if (
-                                pre_ser_bytes is not None
-                                and cached_sig is not None
-                                and s_args == cached_sig[0]
-                                and s_kwargs == cached_sig[1]
-                            ):
-                                raw_out = pre_ser_bytes
-                            else:
-                                bridge_ref._dds_ser_sig = (s_args, dict(s_kwargs))
-                                raw_out = orig_ser(*s_args, **s_kwargs)
-                            stale_post, q_damp_post = bridge_ref._is_stale_or_latched_now()
-                            if stale_post:
-                                damp_cmd = bridge_ref._build_dds_lowcmd(
-                                    q_damp_post, bridge_ref._zero_kp_sdk, bridge_ref.damping_kd_sdk
-                                )
-                                return damp_cmd.serialize(*s_args, **s_kwargs)
-                            return raw_out
+                            def _guarded_serialize(*s_args: Any, **s_kwargs: Any) -> Any:
+                                if (
+                                    pre_ser_bytes is not None
+                                    and cached_sig is not None
+                                    and s_args == cached_sig[0]
+                                    and s_kwargs == cached_sig[1]
+                                ):
+                                    raw_out = pre_ser_bytes
+                                else:
+                                    bridge_ref._dds_ser_sig = (s_args, dict(s_kwargs))
+                                    raw_out = cls_ser(cmd_target, *s_args, **s_kwargs)
+                                    if cmd_version >= 0:
+                                        bridge_ref._dds_cached_ver = int(cmd_version)
+                                        bridge_ref._dds_cached_bytes = raw_out
+                                stale_post, q_damp_post = bridge_ref._is_stale_or_latched_now()
+                                if stale_post:
+                                    bridge_ref._dds_cached_ver = -1
+                                    bridge_ref._dds_cached_bytes = None
+                                    damp_cmd = bridge_ref._build_dds_lowcmd(
+                                        q_damp_post,
+                                        bridge_ref._zero_kp_sdk,
+                                        bridge_ref.damping_kd_sdk,
+                                        use_damp_buf=True,
+                                    )
+                                    return cls_ser(damp_cmd, *s_args, **s_kwargs)
+                                return raw_out
 
-                        try:
-                            setattr(cmd, "serialize", _guarded_serialize)
-                        except Exception:
-                            pass
+                            try:
+                                setattr(cmd, "serialize", _guarded_serialize)
+                                patched_serialize = True
+                            except Exception:
+                                patched_serialize = False
                 self._lowcmd_pub.Write(cmd)
             except Exception:
                 self.write_failures += 1
+            finally:
+                if patched_serialize and cmd is not None:
+                    try:
+                        delattr(cmd, "serialize")
+                    except Exception:
+                        pass
 
     def close(self) -> None:
         self.stop_tx()
@@ -1332,6 +1442,7 @@ class UnitreeG1LowLevelBridge:
                         self.watchdog_trips += 1
                     self._watchdog_latched = True
                     is_damp_pkt = True
+                    cmd_ver = -1
                     q_out = self._last_snapshot.q_sdk.copy()
                     kp_out = self._zero_kp_sdk
                     kd_out = self.damping_kd_sdk.copy()
@@ -1339,8 +1450,9 @@ class UnitreeG1LowLevelBridge:
                     q_out = self._cmd_q.copy()
                     kp_out = self._cmd_kp.copy()
                     kd_out = self._cmd_kd.copy()
+                    cmd_ver = int(self._cmd_version)
                     is_damp_pkt = float(np.max(kp_out)) <= 0.0
-            self._publish_once(q_out, kp_out, kd_out, is_damping=is_damp_pkt)
+            self._publish_once(q_out, kp_out, kd_out, is_damping=is_damp_pkt, cmd_version=cmd_ver)
             next_t += dt
             rem = next_t - time.perf_counter()
             if rem > 0.0:
@@ -1594,11 +1706,15 @@ class OnboardSessionFSM:
             "contact_intent": [],
             "compute_ms": [],
             "loop_total_ms": [],
+            "read_ms": [],
+            "kin_vis_ms": [],
             "vision_ms": [],
             "lowstate_age_ms": [],
             "known_obstacles": [],
         }
         self._pending_loop_total_ms: float = 0.0
+        self._pending_read_ms: float = 0.0
+        self._pending_kin_vis_ms: float = 0.0
         self._pending_vision_ms: float = 0.0
         self.tx_watchdog_trips: int = 0
         self.tx_write_failures: int = 0
@@ -2075,6 +2191,8 @@ class OnboardSessionFSM:
         self.log_rows["contact_intent"].append(float(contact))
         self.log_rows["compute_ms"].append(float((time.perf_counter() - t0) * 1000.0))
         self.log_rows["loop_total_ms"].append(float(self._pending_loop_total_ms))
+        self.log_rows["read_ms"].append(float(self._pending_read_ms))
+        self.log_rows["kin_vis_ms"].append(float(self._pending_kin_vis_ms))
         self.log_rows["vision_ms"].append(float(self._pending_vision_ms))
         self.log_rows["lowstate_age_ms"].append(float(lowstate.age_ms))
         self.log_rows["known_obstacles"].append(len(self.get_confirmed_obstacles_w()))
@@ -2093,6 +2211,8 @@ class OnboardSessionFSM:
             contact_intent=np.asarray(self.log_rows["contact_intent"], dtype=np.float32),
             compute_ms=np.asarray(self.log_rows["compute_ms"], dtype=np.float32),
             loop_total_ms=np.asarray(self.log_rows["loop_total_ms"], dtype=np.float32),
+            read_ms=np.asarray(self.log_rows["read_ms"], dtype=np.float32),
+            kin_vis_ms=np.asarray(self.log_rows["kin_vis_ms"], dtype=np.float32),
             vision_ms=np.asarray(self.log_rows["vision_ms"], dtype=np.float32),
             lowstate_age_ms=np.asarray(self.log_rows["lowstate_age_ms"], dtype=np.float32),
             known_obstacles=np.asarray(self.log_rows["known_obstacles"], dtype=np.int32),
@@ -2296,8 +2416,10 @@ def main() -> None:
         sys.setswitchinterval(0.001)
     except Exception:
         pass
-    # Start isolated SHM vision process BEFORE 100 Hz TX watchdog so worker boot never stalls control loop!
+    # Start isolated SHM vision process & flush startup GC BEFORE 100 Hz TX watchdog so neither stalls control loop!
     vision.start_async()
+    gc.collect()
+    gc_stats_start = [int(s["collections"]) for s in gc.get_stats()]
     bridge.start_tx()
     print("[5_session] LowState synced! In PRE_HANGING (2.5s ramp). Press <Enter> when feet touch ground, `o` to damp.", flush=True)
 
@@ -2316,6 +2438,8 @@ def main() -> None:
                 fsm.fault_reason = "sim_max_sec_reached"
                 break
             ls = bridge.read_lowstate()
+            t_after_read = time.perf_counter()
+            read_ms_now = (t_after_read - iter_t0) * 1000.0
 
             # Detect post-freeze (`SIGSTOP/SIGCONT`) or TX watchdog latch BEFORE computing/sending any `kp > 0` command!
             iter_gap_ms = 0.0 if prev_iter_t is None else ((iter_t0 - prev_iter_t) * 1000.0)
@@ -2384,6 +2508,8 @@ def main() -> None:
                 if creaq:
                     fsm.reacquire_requested = False
 
+            fsm._pending_read_ms = read_ms_now
+            fsm._pending_kin_vis_ms = (time.perf_counter() - t_after_read) * 1000.0
             fsm._pending_vision_ms = vis_ms
             s_res = fsm.step(
                 lowstate=ls,
@@ -2423,7 +2549,12 @@ def main() -> None:
         ts = time.strftime("%Y%m%d-%H%M%S")
         out_npz = Path(args.log_dir) / ("session_%s" % ts) / "run.npz"
         fsm.save_run_npz(out_npz)
-        print("[5_session] Saved black-box log -> %s" % out_npz, flush=True)
+        gc_stats_end = [int(s["collections"]) for s in gc.get_stats()]
+        gc_delta = [gc_stats_end[i] - gc_stats_start[i] for i in range(min(len(gc_stats_end), len(gc_stats_start)))]
+        print(
+            "[5_session] Saved black-box log -> %s | GC collections (gen0/1/2)=%s" % (out_npz, gc_delta),
+            flush=True,
+        )
         bridge.close()
         vision.close()
         lio_rx.close()

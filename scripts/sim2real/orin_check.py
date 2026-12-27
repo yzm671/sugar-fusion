@@ -105,8 +105,9 @@ def benchmark_runtime(cfg_path: Path, *, ddim_steps: int = 4, n_tracker: int = 1
         "generator_denoiser": audit_onnx_opset_and_ops(g_den),
     }
 
-    tracker = OnnxTrackerBackend(t_onnx, t_meta, intra_threads=2)
-    generator = OnnxGeneratorBackend(g_enc, g_den, g_meta, ddim_steps=ddim_steps, intra_threads=2)
+    # Match production `deploy_g1_onboard.py` default: single-thread zero-spin ORT (`intra_threads=1`, `allow_spinning=0`)
+    tracker = OnnxTrackerBackend(t_onnx, t_meta)
+    generator = OnnxGeneratorBackend(g_enc, g_den, g_meta, ddim_steps=ddim_steps)
     runtime = PolicyRuntime(tracker, generator, OnboardRuntimeConfig(enable_avoidance=True))
     kin_solver = G1NumpyKinematics()
 
@@ -184,6 +185,7 @@ def benchmark_runtime(cfg_path: Path, *, ddim_steps: int = 4, n_tracker: int = 1
         "tracker_p50_ms": round(float(np.percentile(t_ms, 50)), 3),
         "tracker_p99_ms": round(float(np.percentile(t_ms, 99)), 3),
         "generator_p50_ms": round(float(np.percentile(g_ms, 50)), 2),
+        "generator_p99_ms": round(float(np.percentile(g_ms, 99)), 2),
         "generator_max_ms": round(float(np.max(g_ms)), 2),
         "astar_p50_ms": round(float(np.percentile(a_ms, 50)), 3),
         "loop_compute_p50_ms": round(float(np.percentile(loop_ms, 50)), 3),

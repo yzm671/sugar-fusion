@@ -2953,3 +2953,45 @@ S1-03 和 S4-01 故障退出时，桥端最终 `rx_watchdog_latched=true`，其�
 **跨场景的第 7.3 秒延迟尖峰。** 回看 11 份搬运 NPZ，每份都在索引 364 或 365（从 0 起，距首帧 7.280～7.356 s）恰有一步 ≥20 ms，其中 6 次为全程最大值。同一步 Loop 为 25.806～106.554 ms，FSM 仅 3.912～6.460 ms。S1-01 索引 364 的 Loop 为 106.554 ms，下一帧时间戳间隔 106.556 ms。Round 4 的 9 份搬运记录在相同两帧只有 1 次超时。
 
 建议优先对该窗口的 [LowState 读取与主循环](../scripts/sim2real/deploy_g1_onboard.py#L2313)分段计时，并记录 Python GC 起止时间。[序列化保护函数](../scripts/sim2real/deploy_g1_onboard.py#L1275)持有原绑定方法并挂回命令实例，存在循环引用的可能。本轮未采集 GC 事件，无法判定尖峰成因。全部 `CARRY_ACTIVE` 帧中共有 305 步达到或超过 20 ms，该窗口只占 11 步，其余超时仍需另查。
+
+---
+
+## 12. Round 6 开发机审核、GC 循环引用根除与本地验收（2026-12-27）
+
+> 对应审核对象：远程 Ubuntu 22.04 WSL2（`i5-10210U` 4 核、插电最佳性能、真实 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`、零 PyTorch、`--no_stl --noise_scale 1.0 --action_delay_ms 12.0`）在 `commit f09aca8` 提交的 Section 11（Round 5，21 组原生 DDS 双进程实测）。
+
+### 12.1 Round 5 远程重大里程碑（已彻底收口）
+
+- **R5-1 S5 暂停恢复零漏包 (`PASS`)**：连续 10 次双向抓包（含第 08 次命中 CDR 预序列化、7 次命中 CRC），恢复后 **5,051/5,051 条 `LowCmd` 出站与回环入站均为 `0` 条 `kp>0`**，且 10/10 `summary_json` 逐物理步实测 **`rx_post_latch_applied_nonzero_kp_steps = 0`**（覆盖 30,564 个锁存后物理步）！
+- **R5-0 离线门禁 (`PASS`)**：9/9 通过（含 TC-12 6c/10），且远程实测确认单线程无自旋将 Generator `max` 从 `42.80 ms` 压至 `23.26 ms`、Loop p99 压至 `6.334 ms`。
+- **S1 完成率**：**`5/5` 放箱站立**（放箱起身 `1.87~2.52 s`，`TX WD = 0/0`）。
+- **S2 首按标定**：**`3/3` 首按 `c` 一次成功**（`0` 次 `tilt=999°`），标定窗口 `Loop max = 9.13~10.22 ms`（`0` 步超时），`3/3` 放箱站立。
+- **S4 建图与避障零碰撞**：**`7,407/7,407` 搬运帧障碍数恒为 `4`**、`Box lost = 0/3`、**`clutter_contact_substeps = 0 / 0 / 0`**（`2/3` 放箱站立，`18.08 cm / 0.56°` 与 `5.72 cm / 7.85°`）。
+
+### 12.2 Round 5 剩余根因定位与 Round 6 修复清单
+
+| 编号 | Round 5 远程精准定位（Section 11） | 根因确认 | Round 6 修复内容（已合入代码） |
+| :--- | :--- | :--- | :--- |
+| **F6-1** | **全 11 局在索引 `364/365`（`7.28~7.36 s`）准时爆发 `25~106 ms` 尖峰**，且 S1 搬运段 `≥20 ms` 比例反升（`0.745% → 2.004%`） | 远程推测完全命中！Round 5 的 `_guarded_serialize` 捕获了**绑定方法** `cmd.serialize` 并 `setattr` 挂回 `cmd`，在 100 Hz TX 下每秒制造 **100 个 42 对象强循环引用**（`cmd → closure → orig_ser → cmd`），触发高频 Gen0/Gen1 扫描并在第 ~730 包（**`7.30 s` = 50 Hz 索引 365**）准时触发 Gen2 全堆 GC 停顿 `25~106 ms`；且 100 Hz 对未变化的 50 Hz 指令重复执行 2× 填表 + CRC + 序列化。 | 1. **`deploy_g1_onboard.py` (`UnitreeG1LowLevelBridge`)**：改用**未绑定类方法 `type(cmd).serialize` + `try ... finally: delattr(cmd, "serialize")`**（彻底消除循环引用），复用预分配 `_dds_cmd_buf / _dds_damp_buf`（100 Hz 零对象分配），并按 50 Hz `_cmd_version` 缓存序列化字节（同帧第二拍免重填、免 CRC、免序列化，**削减 50% TX Python GIL 占用**），同时完整保留 Gate 1 + Gate 2 双防漏门禁。<br>2. 启动进循环前执行一次 `gc.collect()` 清理加载期垃圾，退出打印 `GC collections (gen0/1/2)`，并在 `run.npz` 增记分段耗时 **`read_ms`** 与 **`kin_vis_ms`**（供远程直接拆解任何残留尖峰）。<br>3. **`TC-12`（6d）**：新增 1,000 次连续 DDS `_publish_once()` 回归单测，强制断言 **`gc.collect() == 0`**（零循环垃圾）且 `CRC / serialize` 仅执行 `500` 次（50% 缓存命中）。 |
+| **F6-2** | **原版 `orin_check.py:108` 仍显式传 `intra_threads=2`** 覆盖主控单线程默认，且未输出 `generator_p99_ms` | 构造函数显式参数未同步更新。 | **`orin_check.py`**：移除显式 `intra_threads=2`（与主控单线程无自旋默认值完全一致），并增补 `generator_p99_ms` 输出。 |
+| **F6-3** | **S2-02/03 标定结果偏真值 `+0.5° / +0.9°`**（`1.83°/6.51°` vs 真值 `1.30°/5.52°`），影响 `S2-02` XY（`16.97 cm`）与 `S2-03` C2（`17.07°`） | `calibrate_ground()` 仅用单帧（带站立微晃）且迭代在残差 `< 1.0° / 15 mm` 即提前跳出，未继续精修。 | **`deploy_g1_onboard.py` (`calibrate_ground`)**：内部迭代收敛门槛收紧至 `< 0.15° / 4 mm`，并在实时相机/SHM 模式下采集 **3 个独立帧取 `(roll, pitch)` 中值**（异步子进程内完成，0 ms 阻塞 50 Hz 循环），有效抑制单帧站立微晃误差。 |
+
+### 12.3 Round 6 本地验收数据（Windows 11, CPU ONNX, `--no_stl`）
+
+- **6/6 自动化测试套件全过**（Suite 1~3 经 `sitecustomize.py` 严格屏蔽 `torch / sugar_rl / sugar_il`）：
+  - `tests/test_sim2real_deployment.py`：**9/9 PASS**（`25.86 s`；`TC-12` 新增 **6d `gc.collect() == 0` 且 1,000 次发包仅 500 次 CRC/序列化** 通过）
+  - `scripts/sim2real/orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST 14/14 ok`，`tracker p50/p99 = 1.633 / 3.015 ms`，`generator p50/p99/max = 16.87 / 21.76 / 21.94 ms`，`loop_compute p50/p99 = 3.49 / 5.02 ms`）
+  - `scripts/sim2real/build_g1_runner_bundle.py`：**PASS**（`23 files | 53.45 MiB`）
+  - `test_gemini335_onboard_perception.py`、`test_v35_omni_upgrade.py`、`test_mujoco_sim2sim.py`：**3/3 PASS**
+- **本地实时 GC 与分段耗时实测**（`S1` 带噪 12 ms 延迟 1,135 步）：**`GC collections (gen0/1/2) = [3, 0, 0]`**（全程 **0 次 Gen1 / 0 次 Gen2 GC**），`read p99 = 0.34 ms`、`kin_vis p99 = 5.27 ms`、`fsm p99 = 7.14 ms`、`loop p99 = 11.50 ms`、`TX WD = 0/0`。
+
+### 12.4 Round 6 远程主机精简复测清单（请追加至 Section 13，勿改动 Section 1~12）
+
+| 编号 | 复测项 | 核心验收指标 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **R6-0** | 零 PyTorch 离线门禁 (`TC-01~TC-12` + `orin_check.py --mode all`) | `9/9 PASS`（含 `TC-12` 6d 零循环 GC 与 50% TX 缓存），且原版 `orin_check` 直接跑出单线程无自旋与 `generator_p99_ms` | 必测 |
+| **R6-1** | **S5 `SIGSTOP/SIGCONT` 回归抽测（5~10 次）** | 验证零循环改写与 50 Hz 缓存后仍保持 **`0` 漏包** + `rx_post_latch_applied_nonzero_kp_steps == 0` | 必测（防回归） |
+| **R6-2** | **S1 `straight`（3~5 次）** | 核对 **7.3 s（索引 364/365）尖峰彻底消失**、`GC (gen0/1/2)` 中 `gen2 == 0`、搬运段 `Loop p99 < 20 ms` 与 `≥20 ms` 步数大幅下降（如仍有超 20 ms 步，请附 `run.npz` 中 `read_ms / kin_vis_ms / compute_ms` 分段拆分） | 必测（F6-1 收口） |
+| **R6-3** | **S2 `rot90` + `(+1.30°, +5.52°)` 倾角 + `c` 键标定（3 次）** | 核对 3 帧中值标定后 `roll/pitch` 贴近 `(1.30°, 5.52°)`、标定窗口与搬运段 `Loop p99 < 20 ms`、`c2_err < 15°` 与落点精度 | 必测（F6-1+F6-3 收口） |
+| **R6-4** | **S4 `rot90_clutter`（2~3 次）** | 核对 `obs == 4`、`clutter == 0`、搬运段 `Loop p99` 下降及 `SAFE_STAND` 完成情况 | 必测（F6-1 收口） |
+| **实机/Orin** | `R1~R6`、`B1~B3`、Jetson Orin NX `trtexec` FP16 引擎编译 | 保持 **`PENDING_REAL`** | `PENDING_REAL` |

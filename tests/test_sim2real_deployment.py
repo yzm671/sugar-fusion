@@ -919,6 +919,47 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertTrue(all(abs(kd - 8.0) < 1e-6 for kd in unpacked2[29:]))
         self.assertTrue(br_ser2.watchdog_latched)
 
+        # 6d. Round 5 GC-spike regression: 1,000 consecutive DDS `_publish_once()` calls MUST produce ZERO reference
+        # cycles (`gc.collect() == 0`) AND reuse cached serialized bytes on repeated 100 Hz ticks of the same 50 Hz cmd!
+        import gc
+
+        crc_counter = {"n": 0}
+
+        class _CountingCrc:
+            def Crc(self, cmd: _FakeLowCmd) -> int:
+                crc_counter["n"] += 1
+                return 777777
+
+        ser_counter = {"n": 0}
+
+        class _CountingSerLowCmd(_FakeLowCmd):
+            def serialize(self, use_version_2: bool = True) -> bytes:
+                ser_counter["n"] += 1
+                return struct.pack("<29d29d", *(m.kp for m in self.motor_cmd), *(m.kd for m in self.motor_cmd))
+
+        class _NoopCdsPub:
+            def Write(self, cmd: _CountingSerLowCmd) -> None:
+                _ = cmd.serialize(use_version_2=True)
+
+        br_gc = UnitreeG1LowLevelBridge(transport="dds", lowcmd_watchdog_timeout_ms=500.0)
+        br_gc._lowcmd_pub = _NoopCdsPub()
+        br_gc._lowcmd_default_fn = _CountingSerLowCmd
+        br_gc._crc = _CountingCrc()
+        br_gc._last_snapshot.q_sdk = q0.copy()
+        gc.collect()
+        for step_k in range(500):
+            br_gc.set_command(q0 + 0.001 * float(step_k % 5), np.full(29, 99.1), np.full(29, 4.0))
+            ver_k = int(br_gc._cmd_version)
+            # 2 TX ticks at 100 Hz per 1 control update at 50 Hz:
+            br_gc._publish_once(q0, np.full(29, 99.1), np.full(29, 4.0), is_damping=False, cmd_version=ver_k)
+            br_gc._publish_once(q0, np.full(29, 99.1), np.full(29, 4.0), is_damping=False, cmd_version=ver_k)
+        # Every cycle MUST be broken immediately in `finally: delattr(cmd, 'serialize')` -> 0 cyclic garbage!
+        self.assertEqual(gc.collect(), 0)
+        # 500 50Hz updates x 2 100Hz ticks = 1000 packets, but CRC & serialize MUST run ONLY 500 times (-50% TX GIL!)
+        self.assertEqual(crc_counter["n"], 500)
+        self.assertEqual(ser_counter["n"], 500)
+        self.assertFalse(hasattr(br_gc._dds_cmd_buf, "__dict__") and "serialize" in br_gc._dds_cmd_buf.__dict__)
+
         # 7. `FastLioUdpReceiver.drain()` MUST compose `R_pelvis @ R_pelvis_torso` so 30-deg waist bend is exact!
         from scripts.sim2real.deploy_g1_onboard import FastLioUdpReceiver
         from scripts.sim2real.kinematics_np import rpy_to_rotmat_np, rotmat_to_quat_np
