@@ -83,10 +83,10 @@ trtexec --onnx=sim2real/models/v35b_onnx/generator_denoiser.onnx \
     └── CycloneDDS rt/lowcmd   (100Hz) ◄──────── SafetyGuard -> 100Hz TX + 120ms 看门狗
 ```
 
-> **提示（Round 2 ~ Round 4 原生修复）**：
+> **提示（Round 2 ~ Round 5 原生修复）**：
 > - 若主机装有 `unitree_sdk2py` + `cyclonedds`（推荐）：两侧直接使用 **`--transport dds` / `--lowlevel_transport dds` + `--dds_domain_id 1 --dds_interface lo`**。代码已内置解析 **`unitree_sdk2py 1.0.1` `channel._Channel__reader._Reader__reader`**（并附公有 `cyclonedds.sub.DataReader` 兜底，彻底移除在 `cyclonedds 0.10.2` 会无限阻塞的 `Channel.Read(0)`）、虚拟桥先发 `LowState` 再轮询 `LowCmd`，以及 **`lo` 网卡自动注入 CycloneDDS 单播 XML**（`<AllowMulticast>false</AllowMulticast>` + `Peer 127.0.0.1`），**无需任何外部测试适配脚本**！
-> - 仿真侧相机渲染与主控侧 SHM 视觉检测均已隔离为独立 **`multiprocessing` 子进程**（单线程 `llvmpipe`/`OMP=1`，零 Python GIL 抢占；Stage A `BLIND_FK_LOCK` 自动休眠视觉进程，主控 `c` 键 RANSAC 标定全异步零阻塞）；10 Hz LIO 与 **50 Hz 骨盆 IMU + 腰部 3-DoF FK (`R_pel @ R_pelvis_torso`)** 精确合成躯干 `T_W_torso`，消除下蹲弯腰时的目标高度漂移；内置 `rot90` 放箱前朝向进近跑道引导与 50 Hz 空手避障实时刷新。
-> - 主控 120 ms 看门狗与主循环 `>120 ms` 进程卡顿（`SIGSTOP/SIGCONT`）均会永久锁存 `kp=0, kd=8.0` 软阻尼；`UnitreeG1LowLevelBridge` 在 `CRC().Crc(cmd)` 之后、`Write(cmd)` 之前执行紧邻新鲜度复检，且虚拟仿真桥内置接收侧 `rx_watchdog_latched` 纵深联锁，恢复后杜绝漏发陈旧非零 `kp`。
+> - 仿真侧相机渲染与主控侧 SHM 视觉检测均已隔离为独立 **`multiprocessing` 子进程**（单线程 `llvmpipe`/`OMP=1`，零 Python GIL 抢占；`GROUND_VERIFY` 5 Hz、`BLIND_FK_LOCK` 自动休眠释放核心，主控 ONNX Runtime 默认 `intra_threads=1` + 关闭 `allow_spinning` 彻底消除 4 核 CPU 自旋抢核，A* 路径规划带硬墙钟时间上限）；10 Hz LIO 与 **50 Hz 骨盆 IMU + 腰部 3-DoF FK (`R_pel @ R_pelvis_torso`)** 精确合成躯干 `T_W_torso`，内置大倾角宽带首按 `c` 标定、`rot90` 放箱前朝向进近跑道引导与 50 Hz 空手避障实时刷新。
+> - 主控 120 ms 看门狗与主循环 `>120 ms` 进程卡顿（`SIGSTOP/SIGCONT`）均会永久锁存 `kp=0, kd=8.0` 软阻尼；`UnitreeG1LowLevelBridge` 在 `Write(cmd)` 外预序列化并在 `cmd.serialize()` 内紧邻 C 层 `ddspy_write` 执行二次新鲜度复检，虚拟仿真桥同步排空全部样本并逐 500 Hz 物理步记录 `rx_post_latch_applied_nonzero_kp_steps` 与 `rx_watchdog_latch_sim_t`。
 > - 若未装 CycloneDDS 仅想测跨进程链路：把 `dds` 替换为 `udp` 即可。
 
 ### 2.1 用例 S1 — 空场直行搬运（Stage A 基线，`straight`）

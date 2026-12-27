@@ -89,17 +89,30 @@ def _linear_interp_action_np(action_na: np.ndarray, downsample_rate: int = 5) ->
     return out
 
 
-class OnnxTrackerBackend:
-    """50 Hz ONNXRuntime CPU Tracker (`~2.8 ms` on Orin NX, `< 1.0 ms` on x86)."""
+def _make_ort_session_options(intra_threads: int) -> Any:
+    """Create low-jitter ORT SessionOptions with spin-waiting disabled (prevents 4-core CPU thrashing!)."""
+    import onnxruntime as ort
 
-    def __init__(self, onnx_path: Path, meta_path: Path, intra_threads: int = 2) -> None:
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = max(1, int(intra_threads))
+    so.inter_op_num_threads = 1
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    for k in ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning"):
+        try:
+            so.add_session_config_entry(k, "0")
+        except Exception:
+            pass
+    return so
+
+
+class OnnxTrackerBackend:
+    """50 Hz ONNXRuntime CPU Tracker (`~2.5 ms` on Orin NX, `~1.5 ms` single-thread zero-spin on x86)."""
+
+    def __init__(self, onnx_path: Path, meta_path: Path, intra_threads: int = 1) -> None:
         import onnxruntime as ort
 
         self.meta: Dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = max(1, int(intra_threads))
-        so.inter_op_num_threads = 1
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so = _make_ort_session_options(intra_threads)
         self.sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
 
     def infer(self, obs_510: np.ndarray) -> np.ndarray:
@@ -117,16 +130,13 @@ class OnnxGeneratorBackend:
         meta_path: Path,
         *,
         ddim_steps: Optional[int] = None,
-        intra_threads: int = 2,
+        intra_threads: int = 1,
         providers: Optional[List[str]] = None,
     ) -> None:
         import onnxruntime as ort
 
         self.meta: Dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = max(1, int(intra_threads))
-        so.inter_op_num_threads = 1
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so = _make_ort_session_options(intra_threads)
         prov = ["CPUExecutionProvider"] if providers is None else list(providers)
         self.enc_sess = ort.InferenceSession(str(enc_path), sess_options=so, providers=prov)
         self.den_sess = ort.InferenceSession(str(den_path), sess_options=so, providers=prov)
@@ -684,11 +694,14 @@ class PolicyRuntime:
                 d43 = math.hypot(float(sp43[0] - ox), float(sp43[1] - oy))
                 d70 = math.hypot(float(sp70[0] - ox), float(sp70[1] - oy))
                 d_s = seg_point_dist_2d(float(sp70[0]), float(sp70[1]), float(sp43[0]), float(sp43[1]), ox, oy)
-                if d43 < rad + 0.34:
-                    pen += 8.0 + 4.0 * ((rad + 0.34) - d43)
+                d_ch = seg_point_dist_2d(float(p_rob_w[0]), float(p_rob_w[1]), float(sp43[0]), float(sp43[1]), ox, oy)
+                if d43 < rad + 0.36:
+                    pen += 8.0 + 4.0 * ((rad + 0.36) - d43)
                 else:
-                    pen += max(0.0, (rad + 0.46) - d43) * 2.0
-                pen += max(0.0, (rad + 0.44) - d_s) * 2.0 + max(0.0, (rad + 0.44) - d70) * 1.2
+                    pen += max(0.0, (rad + 0.48) - d43) * 2.5
+                pen += max(0.0, (rad + 0.46) - d_s) * 2.0 + max(0.0, (rad + 0.44) - d70) * 1.2
+                if d_ch < rad + 0.35:
+                    pen += 2.5 * ((rad + 0.35) - d_ch)
             return pen
 
         if not self.has_lifted_box:
@@ -836,8 +849,12 @@ class PolicyRuntime:
                     w_tan = min(1.0, max(0.0, (rem_arc - 0.16) / 0.50))
                     u_bl = w_tan * u_av + (1.0 - w_tan) * u_tgt_b
                     u_bl /= max(float(np.linalg.norm(u_bl)), 1e-4)
+                    t6_cur = _quat_to_6d_col_np(t_ori_b)
+                    yaw_cur = math.atan2(float(t6_cur[2]), float(t6_cur[0]))
                     yaw_bl = math.atan2(float(u_bl[1]), float(u_bl[0]))
-                    t_ori_b = np.array([math.cos(0.5 * yaw_bl), 0.0, 0.0, math.sin(0.5 * yaw_bl)], dtype=np.float64)
+                    dy_av = ((yaw_bl - yaw_cur + math.pi) % (2.0 * math.pi)) - math.pi
+                    dq_av = np.array([math.cos(0.5 * dy_av), 0.0, 0.0, math.sin(0.5 * dy_av)], dtype=np.float64)
+                    t_ori_b = quat_normalize_np(quat_mul_np(dq_av, t_ori_b))
 
         o6_out = _quat_to_6d_col_np(obj_q_b)
         if self.generator.c2_canonicalize_obj and float(o6_out[0]) < 0.0:
@@ -934,21 +951,23 @@ class PolicyRuntime:
                 self._nav_path_w = None
                 return np.array([bx, by], dtype=np.float64)
 
-        need_replan = (self._nav_phase != "empty") or (self._nav_path_w is None) or (self._nav_goal_w is None)
+        if d_box <= 0.65 and heading_ready and min_chord_gap_2d(p_rob_w, p_front_w, obs_w) >= 0.22:
+            self._empty_native_latch = True
+            self._nav_path_w = None
+            return None
+
+        cooldown_ok = (self.step_count - self._nav_last_replan_step) >= 25
+        need_replan = (self._nav_phase != "empty") or (
+            (self._nav_path_w is None or self._nav_goal_w is None) and (self._nav_last_replan_step < 0 or cooldown_ok)
+        )
         p_look_w = p_box_w
         rem_arc = d_box
         if not need_replan and self._nav_path_w is not None and self._nav_goal_w is not None:
             p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
-            goal_shifted = False
-            if self._empty_grasp_face_k is not None:
-                cur_pk_w = p_box_w + 0.48 * normals_w[self._empty_grasp_face_k]
-                goal_shifted = float(np.linalg.norm(cur_pk_w - self._nav_goal_w)) > 0.12
-            obs_changed = (
-                goal_shifted
-                or (len(obs_w) != self._nav_obs_count)
-                or (not self._path_remaining_clear_w(p_rob_w, self._nav_path_w, obs_w, min_req=0.35))
+            obs_changed = (len(obs_w) != self._nav_obs_count) or (
+                not self._path_remaining_clear_w(p_rob_w, self._nav_path_w, obs_w, min_req=0.32)
             )
-            if cte > 0.34 or (obs_changed and (self.step_count - self._nav_last_replan_step) >= 12):
+            if cooldown_ok and (cte > 0.38 or obs_changed):
                 need_replan = True
 
         if need_replan:
@@ -956,8 +975,8 @@ class PolicyRuntime:
             best_path: Optional[np.ndarray] = None
             best_goal: Optional[np.ndarray] = None
             best_k: Optional[int] = None
-            for pass_idx, (r_box_try, res_try, sw_try, psq_min_try) in enumerate(
-                ((0.40, 0.08, 0.85, 0.21), (0.36, 0.06, 0.90, 0.18))
+            for pass_idx, (r_box_try, res_try, sw_try, psq_min_try, max_faces) in enumerate(
+                ((0.40, 0.10, 0.85, 0.21, 3), (0.36, 0.08, 0.90, 0.18, 1))
             ):
                 cand_faces = []
                 for k, nk in enumerate(normals_w):
@@ -968,38 +987,48 @@ class PolicyRuntime:
                     g_ch = min_chord_gap_2d(pk_w, p_box_w + 0.16 * nk, obs_w)
                     if g_pk < 0.23 or g_psq < psq_min_try or g_ch < 0.23:
                         continue
-                    cand_faces.append((min(g_pk, g_psq), k, nk, pk_w, psq_w))
-                if pass_idx > 0 and len(cand_faces) > 2:
-                    cand_faces.sort(key=lambda item: item[0], reverse=True)
-                    cand_faces = cand_faces[:2]
-                for _, k, nk, pk_w, psq_w in cand_faces:
+                    prox = sum(
+                        max(0.0, (ro + 0.55) - math.hypot(float(psq_w[0] - ox), float(psq_w[1] - oy))) * 2.4
+                        for ox, oy, ro in obs_w
+                    )
+                    hyst = -0.45 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
+                    v_pk = pk_w - p_rob_w
+                    d_pk = max(float(np.linalg.norm(v_pk)), 1e-4)
+                    turn_pen = 0.65 * (1.0 - (float(v_pk[0]) * c_yaw + float(v_pk[1]) * s_yaw) / d_pk)
+                    heur = d_pk + turn_pen + prox + hyst
+                    cand_faces.append((heur, prox, hyst, k, nk, pk_w, psq_w))
+                cand_faces.sort(key=lambda item: item[0])
+                cand_faces = cand_faces[:max_faces]
+                for _, prox, hyst, k, nk, pk_w, psq_w in cand_faces:
                     cost_k, path_k = plan_world_path_astar_esdf(
                         p_rob_w, pk_w, obs_w, r_hard=0.43, r_soft=0.61, soft_weight=sw_try, res=res_try,
                         box_obstacle=(float(p_box_w[0]), float(p_box_w[1]), r_box_try),
                         box_keyhole_dir=(float(nk[0]), float(nk[1])), init_heading_xy=(c_yaw, s_yaw),
+                        max_expansions=1200, max_time_ms=3.5,
                     )
                     if path_k is None or cost_k >= 1e8:
                         continue
-                    prox = sum(max(0.0, (ro + 0.55) - math.hypot(float(psq_w[0] - ox), float(psq_w[1] - oy))) * 2.4 for ox, oy, ro in obs_w)
-                    hyst = -0.45 if (self._empty_grasp_face_k is not None and k == self._empty_grasp_face_k) else 0.0
                     if cost_k + prox + hyst < best_score:
                         best_score, best_path, best_goal, best_k = cost_k + prox + hyst, path_k, pk_w, k
                 if best_path is not None:
                     break
             if best_path is None:
                 _, best_path = plan_world_path_astar_esdf(
-                    p_rob_w, p_box_w, obs_w, r_hard=0.41, r_soft=0.59, soft_weight=0.85, init_heading_xy=(c_yaw, s_yaw)
+                    p_rob_w, p_box_w, obs_w, r_hard=0.41, r_soft=0.59, soft_weight=0.85, res=0.10,
+                    init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=3.5,
                 )
                 best_goal = p_box_w.copy()
+            self._nav_phase = "empty"
             self._nav_obs_count = len(obs_w)
             self._nav_last_replan_step = self.step_count
             if best_path is None:
                 return None if heading_ready else np.array([bx, by], dtype=np.float64)
-            self._nav_phase = "empty"
             self._nav_path_w = best_path
             self._nav_goal_w = best_goal
             self._empty_grasp_face_k = best_k
             p_look_w, rem_arc, _ = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.62)
+        elif self._nav_path_w is None:
+            return None if heading_ready else np.array([bx, by], dtype=np.float64)
 
         dist_g = float(np.linalg.norm(p_rob_w - self._nav_goal_w)) if self._nav_goal_w is not None else rem_arc
         in_quad = True if self._empty_grasp_face_k is None else (float(normals_w[self._empty_grasp_face_k].dot(u_b2r)) >= 0.72)
@@ -1065,34 +1094,45 @@ class PolicyRuntime:
             self._nav_path_w = None
             return None
 
+        cooldown_c = (self.step_count - self._nav_last_replan_step) >= 25
         need_replan = (
             (self._nav_phase != "carry")
-            or (self._nav_path_w is None)
-            or (self._nav_goal_w is None)
-            or (float(np.linalg.norm(p_goal_w - self._nav_goal_w)) > 0.14)
+            or (
+                (self._nav_path_w is None or self._nav_goal_w is None)
+                and (self._nav_last_replan_step < 0 or cooldown_c)
+            )
+            or (
+                self._nav_goal_w is not None
+                and cooldown_c
+                and float(np.linalg.norm(p_goal_w - self._nav_goal_w)) > 0.14
+            )
         )
         p_look_w = p_goal_w
         rem_arc = float(np.linalg.norm(p_goal_w - p_rob_w))
         if not need_replan and self._nav_path_w is not None:
             p_look_w, rem_arc, cte = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.68)
-            if (self.step_count - self._nav_last_replan_step) >= 25 and (cte > 0.36 or (len(obs_w) != self._nav_obs_count)):
+            if cooldown_c and (cte > 0.36 or (len(obs_w) != self._nav_obs_count)):
                 need_replan = True
         if need_replan:
             _, path_c = plan_world_path_astar_esdf(
-                p_rob_w, p_goal_w, obs_w, r_hard=0.435, r_soft=0.64, soft_weight=1.15, res=0.06, init_heading_xy=(c_yaw, s_yaw)
+                p_rob_w, p_goal_w, obs_w, r_hard=0.435, r_soft=0.64, soft_weight=1.15, res=0.10,
+                init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=4.0,
             )
             if path_c is None:
                 _, path_c = plan_world_path_astar_esdf(
-                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.06, init_heading_xy=(c_yaw, s_yaw)
+                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.10,
+                    init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=4.0,
                 )
+            self._nav_phase = "carry"
             self._nav_obs_count = len(obs_w)
             self._nav_last_replan_step = self.step_count
             if path_c is None:
                 return None
-            self._nav_phase = "carry"
             self._nav_path_w = path_c
             self._nav_goal_w = p_goal_w.copy()
             p_look_w, rem_arc, _ = sample_pure_pursuit_target(p_rob_w, self._nav_path_w, lookahead_m=0.68)
+        elif self._nav_path_w is None:
+            return None
 
         dist_g = float(np.linalg.norm(p_rob_w - p_goal_w))
         if (rem_arc <= 0.24 or dist_g <= 0.24) and min_chord_gap_2d(p_rob_w, p_stand_w, obs_w) >= 0.34:
@@ -1170,17 +1210,16 @@ class PolicyRuntime:
             self.current_cmd_36_pol = self._bfs_cmd_to_pol(self.current_cmd_36_bfs)
         else:
             # Check placement completion latch (`INV-05`: latches into 50Hz closed-loop standing, NEVER auto-damps!)
-            # Aligned with `policy_runner.py` L2729-2751 (onboard stereo speed tol `0.15 m/s`, `pelvis_z >= 0.58`,
-            # `contact < 0.25`, `effective_lift`, C2 orientation sanity `< 28 deg`, and leaky counter decay).
+            # Exact parity with `policy_runner.py` L2729-2751 (onboard stereo speed tol `0.15 m/s`, `pelvis_z >= 0.58`,
+            # `contact < 0.25`, `effective_lift`, and leaky counter decay; no raw C2 gate that can deadlock on 90-deg C4 box).
             effective_lift = self.max_obj_z_m > (float(self.cfg.rest_obj_z_m) + 0.15)
             cond_box = (
                 (not self.is_latched)
                 and self.has_lifted_box
                 and effective_lift
-                and (inp.est_obj_z_m < self.cfg.rest_obj_z_m + 0.04)
+                and (inp.est_obj_z_m < self.cfg.rest_obj_z_m + 0.06)
                 and (inp.est_obj_speed_mps < 0.15)
                 and (goal_dist_xy < self.cfg.settle_latch_xy_thresh_m)
-                and ((not self.generator.use_target_ori) or (goal_c2_err_deg < 28.0))
             )
             cond_rel = float(self.current_cmd_36_pol[35]) < 0.25
             cond_rob = (inp.pelvis_z_m >= 0.58) and (inp.max_ankle_z_m < 0.09)

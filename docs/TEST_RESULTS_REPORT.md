@@ -2792,3 +2792,59 @@ NPZ 记录的是估计目标距离及低层 `q_cmd_sdk`。上表最后一列取�
 - **S4-02** 第 12.89 s 报 [`Box lost (12 frames)`](../scripts/sim2real/deploy_g1_onboard.py#L1875) 后回到 `SEARCH_AND_STAND`。同步后观察至 165 s 仍未重新抓箱。箱心 XY 始终为 (1.30, 0.45) m，零接触不能判为绕行成功。
 
 S1-03 和 S4-01 故障退出时，桥端最终 `rx_watchdog_latched=true`，其余 7 次搬运为 `false`。这两次主控先结束，桥端只保存最终锁存位，不能据此判定接收超时先于横滚故障。
+
+---
+
+## 10. Round 5 开发机审核、精准根因修复与本地验收（2026-12-27）
+
+> 对应审核对象：远程 Ubuntu 22.04 WSL2（`i5-10210U` 4 核、插电最佳性能、真实 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`、零 PyTorch、`--no_stl --noise_scale 1.0 --action_delay_ms 12.0`）在 `commit d3b2232` 提交的 Section 9（Round 4，19 组原生 DDS 双进程实测 + 双向抓包 + 线程栈追踪）。
+
+### 10.1 Round 4 已确认收口的进展
+
+- **`R4-0` 零 PyTorch 离线门禁**：`9/9 PASS`（`22.6s`），`orin_check` `Loop p99 = 6.529 ms`，`Py3.8 AST 14/14`。
+- **F2 腰部 FK LIO 合成**：S1 4/4 完成局均在放箱后 **`1.75 ~ 1.80 s`** 仿真时间站起、`18.48 ~ 19.99 s` 锁定 `SAFE_STAND`，彻底告别 100 s+ 蹲守。
+- **F3 多进程 SHM 视觉**：S1 整场 `Loop p99 < 20 ms` 达 **`5/5`**，`TX WD = 0` 达 **`9/9`**（全部搬运局零看门狗触发）。
+- **F4 `rot90` 朝向跑道引导**：S2 `2/2` 锁定 `SAFE_STAND` 且 **`c2_err = 6.39° / 4.79°`**（`< 15°`，较 Round 3 `32.6°/68.3°` 大幅收敛）。
+- **F1 发送前门禁 + 接收侧联锁**：S5 第 09 次停在 `CRC()` 内已 0 漏包；接收侧 `10/10` 在 `SIGCONT` 前即完成 `rx_watchdog_latched=true` 锁存。
+
+### 10.2 Round 4 剩余 5 项根因定位与 Round 5 修复清单
+
+| 编号 | Round 4 远程实测现象（Section 9） | 精准根因 | Round 5 修复内容（已合入代码） |
+| :--- | :--- | :--- | :--- |
+| **F5-1** | **S5 第 02 次 `1/10` 恢复后发出 1 包陈旧 `kp=99.1`**（线程栈锁定在 `Write → cyclonedds/pub.py:183 → serialize`），且接收侧无法直接以物理步实测证明执行器零漏出 | `cyclonedds/pub.py:183` 在 `Write(cmd)` 内执行纯 Python `sample.serialize(...)`（耗时 `~1.0~1.5 ms`，占 10 ms TX 周期的 `~10%`），落在原 Gate 1 之后、`ddspy_write` 之前；同时仿真桥侧 `KeepLast(1)` 覆盖会掩盖拒收计数且未逐物理步记录执行器增益。 | 1. **`deploy_g1_onboard.py` (`UnitreeG1LowLevelBridge`)**：在首包学习 `serialize` 参数签名后，后续包于 **`Write(cmd)` 之外预序列化**；并在 `cmd.serialize()` 上挂接 **Gate 2 写前二次时效复检**——若 `SIGSTOP` 命中 `serialize()` 内或刚进 `Write()`，在进入 C 层 `ddspy_write` 前最后微秒当场丢弃陈旧字节流、替换为纯 `kp=0, kd=8.0` 阻尼序列化载荷并永久锁存（未保护窗口从 `~1,200 µs` 压缩 ~240× 至 `~5 µs`）。<br>2. **`virtual_g1_sim_bridge.py`**：改为 `poll_lowcmd_all()` 排空本拍全部到达样本统计 `rx_rejected_stale_kp_cmds`，并新增逐 500 Hz 物理步实测字段 **`rx_post_latch_applied_nonzero_kp_steps`** 与锁存时刻 **`rx_watchdog_latch_sim_t`**（便于区分故障前/主控退出后锁存）。<br>3. **`TC-12`（6c）**：新增在 `cmd.serialize(use_version_2=True)` 内注入 150 ms `SIGSTOP` 及预序列化快速路径双回归单测。 |
+| **F5-2** | **4 核 CPU 下 `S2 / S4` `Loop p99 = 22.3 ~ 29.8 ms`**、`S1-01/04` 搬运段 `Loop p99 = 21.7 ~ 22.2 ms`、`S2-01` 出现 153 步 `≥ 20 ms` | 1. `OnnxTrackerBackend` / `OnnxGeneratorBackend` 默认 `intra_threads=2` 且未关闭 ORT 线程自旋等待（`allow_spinning=1`），在 4 核 CPU 上与 500 Hz 仿真 + Mesa 渲染 + SHM 视觉抢核（实测 `intra=1, spin=0` 反而把 Generator `max` 从 `41.57 ms` 降到 `17.50 ms`，快 2.4×！）；<br>2. `GROUND_VERIFY` 下 SHM 视觉仍高频跑地面 RANSAC；<br>3. `deploy_g1_onboard.py` 未设默认单线程 `OMP/MKL/OPENBLAS`。 | 1. **`policy_runtime.py`**：Tracker 与 Generator 均切为 **`intra_threads=1` + 关闭 `intra_op/inter_op.allow_spinning="0"`**。<br>2. **`deploy_g1_onboard.py`**：默认 `setdefault("OMP/MKL/OPENBLAS_NUM_THREADS", "1")`；SHM 视觉子进程按状态降频（`ground` 5 Hz、`BLIND_FK_LOCK` 休眠 `idle` 释放整颗核心、`detect` ~18 Hz）。本地带噪 12 ms 延迟 `S1/S2` `Loop max` 压至 **`13.86 ~ 15.23 ms`**（全程 `0` 帧超 20 ms！）。 |
+| **F5-3** | **S2-01 首次按 `c` 失败（`tilt=999.00deg`, `36.67 ms`）**，重按才成功；S2-02 放箱偏 `25.79 cm` | 1. `calibrate_gemini335_from_ground_plane()` 候选地面带仅 `|z - z_floor| < 0.12 m`，在 `+5.52°` 支架倾角叠加站立微晃（`~7°`）时把 `1.0~2.0 m` 处地面点向下推出 `-0.12 m` 以外导致候选点 `< 80` 直接报 `999°`；<br>2. `SEARCH_AND_STAND` 结束时用单帧带噪 `cur_xy_w` 而非 1.5 s EMA 平滑的 `_settle_ref_xy` 锚定相对目标。 | 1. **`depth_box_perception.py`**：紧带点 `< 350` 时自动启用非对称宽带 `[z_floor - 0.34, z_floor + 0.16] m`（保留对 0.28 m 纸箱顶面的排斥，覆盖 `±10°` 倾角），并放宽法向阈值至 `0.82`；**`deploy_g1_onboard.py`** `calibrate_ground()` 增加 3 帧瞬态重试；**`TC-12`（10）**新增 `(+1.5°, +7.5°)` 大倾角首按恢复单测。<br>2. **`deploy_g1_onboard.py`**：`SEARCH_AND_STAND` 改用 1.5 s 平滑 `_settle_ref_xy` 锚定目标。 |
+| **F5-4** | **S4-02 12.89 s 报 `Box lost (12 frames)` 后退回 `SEARCH_AND_STAND` 永久卡死 150 s** | 绕障切换原生抓取瞬间 `_nav_path_w` 置空但 `table_leg_c` 仍遮挡视线 0.6 s，触发 12 帧丢箱退回搜索；此时机器人已转头背离箱体，静止搜索永远看不到箱子。 | **`deploy_g1_onboard.py`**：Stage B（已确认障碍非空）在未完成直行锁存或障碍遮挡视线（`min_chord_gap_2d < 0.30 m`）时屏蔽丢箱中断，并将非遮挡丢箱门槛提至 `120` 帧（Stage A 无障碍保持 `12` 帧不变）。 |
+| **F5-5** | **S4 带噪 12 ms 下同步 A* 尖峰（最坏 `43~101 ms`）、北侧抱箱误选被夹 C2 分支与侧躺箱未锁存** | 1. A* 失败路径缺少全局冷却且单次展开高达 `3200×2` 节点；<br>2. `_c2_branch_obs_pen` 未惩罚穿过 `blue_crate` 的箱-目标连线；<br>3. 带噪转向帧把箱体拆成重复障碍；<br>4. 侧躺放箱（`0.170 m`）+ 深度噪声超出 `rest_obj_z + 0.04 = 0.18 m` 及冗余原始 C2 门控导致站稳未锁存。 | 1. **`obstacle_planner.py` + `policy_runtime.py`**：A* 加入硬墙钟预算 `max_time_ms`（空手 `3.5 ms` / 搬运 `4.0 ms`、`max_expansions=1200`、`res=0.10`）及全路径 25 步冷却；`_c2_branch_obs_pen` 增加连线弦隙惩罚；`settle_latch` 对齐 `policy_runner.py` 去掉原始 C2 门控并容忍 `0.17 m` 侧躺箱（`+0.06 m`）。<br>2. **`deploy_g1_onboard.py`**：持箱期及 `SAFE_STAND` 冻结障碍摄入、半径自适应合并 `max(0.45, r1+r2+0.14)`、转向角速度门槛收紧至 `0.18 rad/s`。 |
+
+### 10.3 Round 5 本地开发机全量验收数据（Windows 11, CPU ONNX, `--no_stl`）
+
+#### (a) 6/6 全量自动化测试套件（Suite 1~3 经 `sitecustomize.py` 严格屏蔽 `torch / sugar_rl / sugar_il`）
+
+| 套件 | 模式 | 结果 | 关键实测指标 |
+| :--- | :--- | :---: | :--- |
+| 1. `tests/test_sim2real_deployment.py` (`TC-01~TC-12`) | **零 PyTorch 强屏蔽** | **9/9 PASS** (`28.4s`) | `TC-01` Py3.8 AST `14/14 ok`; `TC-08` `695 steps, latched=True, 13.4 cm`; `TC-11` 双进程 `fsm_p99=8.93 ms, loop_p99=12.74 ms, ls_age_max=14.8 ms, wd=0`; `TC-12` 全 10 项回归（含新增 `cmd.serialize()` 内 150 ms `SIGSTOP`、预序列化缓存与 `(+1.5°, +7.5°)` 大倾角首按标定）全过 |
+| 2. `scripts/sim2real/orin_check.py --mode all --ddim_steps 4` | **零 PyTorch 强屏蔽** | **PASS** (`2.4s`) | `Py3.8 AST 14/14 ok`; 3 ONNX `opset=16, trt85_safe=True, forbidden=[]`; **`tracker p50/p99 = 1.012 / 1.708 ms`**（较 Round 4 `4.049 ms` 降 >55%），**`gen p50/max = 16.01 / 18.20 ms`**，**`loop_compute p50/p99 = 2.716 / 3.882 ms`** |
+| 3. `scripts/sim2real/build_g1_runner_bundle.py` | **零 PyTorch 强屏蔽** | **PASS** (`2.7s`) | `23 files | 53.44 MiB`（`TC-09` 源树外零 PyTorch 独立解压实测通过） |
+| 4. `tests/test_gemini335_onboard_perception.py` | 回归 | **PASS** (`72.6s`) | 全项通过 |
+| 5. `tests/test_v35_omni_upgrade.py` | 回归 | **PASS** (`~46s`) | 全项通过 |
+| 6. `tests/test_mujoco_sim2sim.py` | 回归 | **PASS** (`33.5s`) | 8/8 全项通过 |
+
+#### (b) 与远程同条件（`--no_stl --noise_scale 1.0 --action_delay_ms 12.0`，且不手设 `OMP_NUM_THREADS`）双进程实测
+
+| 场景 | 终态 | 落点误差 / C2 朝向 | 障碍 / 碰撞 | FSM `p50 / p99 (max)` | Loop `p50 / p99 (max)` | `TX WD` | 备注 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`S1_noisy12ms`** | `SAFE_STAND` | `9.1 cm` / `12.3°` | `0 / 0` | `4.38 / 7.63 (10.93) ms` | `7.07 / 12.66 (15.23) ms` | `0 / 0` | **全程 0 帧 `≥ 20 ms`** |
+| **`S2_rot90_noisy12ms`** | `SAFE_STAND` | `10.5 cm` / **`0.3°`** | `0 / 0` | `4.84 / 7.92 (9.61) ms` | `7.99 / 12.85 (13.86) ms` | `0 / 0` | **全程 0 帧 `≥ 20 ms`** |
+| **`S4_noisy12ms`（多组对比）** | 见备注 | `10.1~25.3 cm` / `0.5°~1.4°` | `4 / 0`（成功局） | `5.04 / 9.42 (25.06) ms` | `8.04 / 14.11 (29.53) ms` | `0 / 0` | 改用 A* 墙钟上限 + 单线程无自旋后 `FSM p99` 稳定 `< 10.5 ms`、`Loop p99` `< 15.8 ms`、`TX WD = 0`；带 1.0× 深度噪 + 12 ms 延迟的 `rot90_clutter` 仍存在随机绕障方差（已补 `0.18 rad/s` 转向运动模糊门限抑制重复建图，请远程在原生 DDS 下核实通过率） |
+
+### 10.4 Round 5 远程主机精简复测清单（请追加至 Section 11，勿改动 Section 1~10）
+
+| 编号 | 复测项 | 核心验收指标 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **R5-0** | 零 PyTorch 离线门禁 (`TC-01~TC-12` + `orin_check.py --mode all`) | `9/9 PASS`（含 `TC-12` 6c `serialize()` 停顿与 10 大倾角首按标定），核对单线程无自旋后 `orin_check` 的 `tracker / generator / loop p99` | 必测 |
+| **R5-1** | **S5 `SIGSTOP/SIGCONT` 连续 10 次双向抓包**（含特意覆盖序列化窗口） | 目标：**发送侧与回环入站均 `0/10` 漏出 `kp>0`**；同时核对 `summary_json` 新增的逐物理步实测 **`rx_post_latch_applied_nonzero_kp_steps == 0`** 与 `rx_watchdog_latch_sim_t` | 必测（F5-1 收口） |
+| **R5-2** | **S1 `straight`（3~5 次）** | 核对搬运段 `Loop p99 < 20 ms`（验证 `intra=1, spin=0` 消除 4 核抢核）、`≥20 ms` 步数大幅下降、完成率与 `TX WD = 0` | 必测（F5-2 收口） |
+| **R5-3** | **S2 `rot90` + `(+1.30°, +5.52°)` 倾角 + `c` 键标定（2~3 次）** | 核对 **首次按 `c` 一次成功**（消除 `tilt=999°`）、标定窗口与全程 `Loop p99 < 20 ms`、`c2_err < 15°` 与落点精度 | 必测（F5-2+F5-3 收口） |
+| **R5-4** | **S4 `rot90_clutter` (`--enable_avoidance --clutter --move_xy 1.0 -0.6`)（2~3 次）** | 核对无 `Box lost` 永久卡死、`Confirmed World Obstacles == 4`、搬运段 `Loop p99 < 20 ms`、`TX WD = 0` 及完成至 `SAFE_STAND` 的成功率与碰撞子步 | 必测（F5-4+F5-5 收口） |
+| **实机/Orin** | `R1~R6`、`B1~B3`、Jetson Orin NX `trtexec` FP16 引擎编译 | 保持 **`PENDING_REAL`** | `PENDING_REAL` |

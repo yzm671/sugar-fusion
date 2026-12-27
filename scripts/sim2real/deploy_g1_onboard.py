@@ -23,6 +23,10 @@ import json
 import math
 import multiprocessing as mp
 import os
+# Default to single-threaded BLAS/OMP unless caller explicitly configured threads (prevents 4-core CPU oversubscription!)
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 from pathlib import Path
 import select
 import socket
@@ -64,6 +68,7 @@ from scripts.sim2real.kinematics_np import (  # noqa: E402
     quat_to_rotmat_np,
     rpy_to_rotmat_np,
 )
+from scripts.sim2real.obstacle_planner import min_chord_gap_2d  # noqa: E402
 from scripts.sim2real.policy_runtime import (  # noqa: E402
     OnboardRuntimeConfig,
     OnnxGeneratorBackend,
@@ -309,10 +314,18 @@ def _shm_vision_worker_proc(
             mode, R_gt, z_fl, arm_sp, t_cap, reaq, reaq_blk, h_pos, h_quat = latest_state
             if mode == "idle":
                 continue
-            if min_worker_interval_s > 0.0 and last_work_t > 0.0:
+            # Mode-aware pacing to keep 4-core CPU headroom for 50 Hz Tracker + 500 Hz simulator:
+            #   ground / detect_slow (holding box in Stage B): 4-5 Hz; active approach detect: ~16 Hz
+            if mode == "ground":
+                eff_iv = max(float(min_worker_interval_s), 0.20)
+            elif mode == "detect_slow":
+                eff_iv = max(float(min_worker_interval_s), 0.25)
+            else:
+                eff_iv = max(float(min_worker_interval_s), 0.055)
+            if eff_iv > 0.0 and last_work_t > 0.0:
                 since = time.perf_counter() - last_work_t
-                if since < min_worker_interval_s:
-                    time.sleep(min(0.01, min_worker_interval_s - since))
+                if since < eff_iv:
+                    time.sleep(min(0.012, eff_iv - since))
                     continue
 
             frame, is_new = adapter._pull_latest_frame()
@@ -467,45 +480,58 @@ class GeminiLiveVisionAdapter:
     def calibrate_ground(
         self, kin: OnboardKinematicsState, *, frame: Optional[Gemini335D2CFrame] = None, max_iters: int = 3
     ) -> Tuple[bool, float, float, Tuple[float, float, float]]:
-        """Iterative press-`c` online ground extrinsic calibration with verification rollback (`HOST-04`)."""
-        if frame is None:
-            frame, _ = self._pull_latest_frame()
-        if frame is None:
-            return (False, 999.0, 9.99, self.calib_rpy_deg)
-        intr = DepthIntrinsics.from_spec(frame.intrinsics)
-        roll_deg, pitch_deg, yaw_deg = self.calib_rpy_deg
-        last_tilt = 999.0
-        last_herr = 9.99
-        last_valid = False
-        for _ in range(max(1, int(max_iters))):
-            T_try = compose_calibrated_gemini_extrinsic((roll_deg, pitch_deg, yaw_deg))
-            rep = calibrate_gemini335_from_ground_plane(frame.depth_m, intr, kin, T_torso_from_opt=T_try)
-            last_valid = bool(rep.valid)
-            last_tilt = float(rep.tilt_error_deg)
-            last_herr = float(rep.height_error_m)
-            if not rep.valid:
-                break
-            if last_tilt < self.ground_max_tilt_deg and abs(last_herr) < self.ground_max_height_err_m:
-                break
-            # Subtract measured normal tilt to cancel mounting roll/pitch offset (clamped to +/-15 deg physical bracket)
-            roll_deg = float(np.clip(roll_deg - math.degrees(float(rep.suggested_delta_roll_rad)), -15.0, 15.0))
-            pitch_deg = float(np.clip(pitch_deg - math.degrees(float(rep.suggested_delta_pitch_rad)), -15.0, 15.0))
+        """Iterative press-`c` online ground extrinsic calibration with 3-frame transient retry (`HOST-04`)."""
+        max_attempts = 1 if frame is not None else 3
+        best_fail: Tuple[bool, float, float, Tuple[float, float, float]] = (False, 999.0, 9.99, self.calib_rpy_deg)
+        for attempt in range(max_attempts):
+            cur_frame = frame
+            if cur_frame is None:
+                cur_frame, _ = self._pull_latest_frame()
+                if cur_frame is None:
+                    if attempt + 1 < max_attempts:
+                        time.sleep(0.03)
+                        continue
+                    return best_fail
+            intr = DepthIntrinsics.from_spec(cur_frame.intrinsics)
+            roll_deg, pitch_deg, yaw_deg = self.calib_rpy_deg
+            last_tilt = 999.0
+            last_herr = 9.99
+            for _ in range(max(1, int(max_iters))):
+                T_try = compose_calibrated_gemini_extrinsic((roll_deg, pitch_deg, yaw_deg))
+                rep = calibrate_gemini335_from_ground_plane(cur_frame.depth_m, intr, kin, T_torso_from_opt=T_try)
+                last_tilt = float(rep.tilt_error_deg)
+                last_herr = float(rep.height_error_m)
+                if not rep.valid:
+                    break
+                if last_tilt < self.ground_max_tilt_deg and abs(last_herr) < self.ground_max_height_err_m:
+                    break
+                # Subtract measured normal tilt to cancel mounting roll/pitch offset (clamped to +/-15 deg physical bracket)
+                roll_deg = float(np.clip(roll_deg - math.degrees(float(rep.suggested_delta_roll_rad)), -15.0, 15.0))
+                pitch_deg = float(np.clip(pitch_deg - math.degrees(float(rep.suggested_delta_pitch_rad)), -15.0, 15.0))
 
-        # Final post-update verification on the calibrated transform
-        T_final = compose_calibrated_gemini_extrinsic((roll_deg, pitch_deg, yaw_deg))
-        rep_fin = calibrate_gemini335_from_ground_plane(frame.depth_m, intr, kin, T_torso_from_opt=T_final)
-        self.last_calib_num_inliers = int(rep_fin.num_inliers)
-        ok = bool(
-            rep_fin.valid
-            and float(rep_fin.tilt_error_deg) < self.ground_max_tilt_deg
-            and abs(float(rep_fin.height_error_m)) < self.ground_max_height_err_m
-        )
-        if ok:
-            with self._calib_lock:
-                self.calib_rpy_deg = (roll_deg, pitch_deg, yaw_deg)
-                self.estimator.T_torso_opt = T_final
-            return (True, float(rep_fin.tilt_error_deg), float(rep_fin.height_error_m), self.calib_rpy_deg)
-        return (False, float(rep_fin.tilt_error_deg if rep_fin.valid else last_tilt), float(rep_fin.height_error_m if rep_fin.valid else last_herr), self.calib_rpy_deg)
+            # Final post-update verification on the calibrated transform
+            T_final = compose_calibrated_gemini_extrinsic((roll_deg, pitch_deg, yaw_deg))
+            rep_fin = calibrate_gemini335_from_ground_plane(cur_frame.depth_m, intr, kin, T_torso_from_opt=T_final)
+            self.last_calib_num_inliers = int(rep_fin.num_inliers)
+            ok = bool(
+                rep_fin.valid
+                and float(rep_fin.tilt_error_deg) < self.ground_max_tilt_deg
+                and abs(float(rep_fin.height_error_m)) < self.ground_max_height_err_m
+            )
+            if ok:
+                with self._calib_lock:
+                    self.calib_rpy_deg = (roll_deg, pitch_deg, yaw_deg)
+                    self.estimator.T_torso_opt = T_final
+                return (True, float(rep_fin.tilt_error_deg), float(rep_fin.height_error_m), self.calib_rpy_deg)
+            best_fail = (
+                False,
+                float(rep_fin.tilt_error_deg if rep_fin.valid else last_tilt),
+                float(rep_fin.height_error_m if rep_fin.valid else last_herr),
+                self.calib_rpy_deg,
+            )
+            if attempt + 1 < max_attempts:
+                time.sleep(0.05)
+        return best_fail
 
     def poll_detection(
         self,
@@ -921,23 +947,26 @@ def resolve_sdk_channel_reader(
     return channel, None
 
 
+def drain_sdk_channel_all(channel: Any, reader: Any, max_samples: int = 16) -> List[Any]:
+    """Strictly non-blocking drain returning ALL newly arrived valid DDS samples in FIFO order."""
+    _ = channel
+    if reader is not None and hasattr(reader, "take"):
+        try:
+            samples = reader.take(int(max_samples))
+        except Exception:
+            return []
+        if samples:
+            return [item for item in samples if item is not None and type(item).__name__ != "InvalidSample"]
+    return []
+
+
 def drain_sdk_channel_latest(channel: Any, reader: Any) -> Any:
     """Strictly non-blocking drain returning the newest valid DDS message sample (or `None`).
 
     NEVER calls `channel.Read(0)` because `cyclonedds 0.10.2` treats `timeout=0` as `duration(weeks=99999)`!
     """
-    _ = channel
-    if reader is not None and hasattr(reader, "take"):
-        try:
-            samples = reader.take(8)
-        except Exception:
-            return None
-        if samples:
-            for item in reversed(samples):
-                if item is not None and type(item).__name__ != "InvalidSample":
-                    return item
-        return None
-    return None
+    valid = drain_sdk_channel_all(channel, reader, max_samples=8)
+    return valid[-1] if valid else None
 
 
 def is_remote_estop(remote_keys: int) -> bool:
@@ -993,6 +1022,7 @@ class UnitreeG1LowLevelBridge:
         self.write_failures: int = 0
         self.watchdog_trips: int = 0
         self._udp_tx_seq: int = 0
+        self._dds_ser_sig: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
 
         self._lowstate_channel: Any = None
         self._lowstate_reader: Any = None
@@ -1221,11 +1251,50 @@ class UnitreeG1LowLevelBridge:
             try:
                 cmd = self._build_dds_lowcmd(q, kp, kd)
                 if not is_damping:
-                    # Final freshness & latch gate AFTER 29-joint fill + CRC and IMMEDIATELY BEFORE `Write(cmd)`!
-                    # Eliminates the Round 3 mid-CRC `SIGSTOP/SIGCONT` 1-packet `kp>0` leak!
+                    orig_ser = getattr(cmd, "serialize", None)
+                    pre_ser_bytes: Optional[Any] = None
+                    cached_sig = self._dds_ser_sig
+                    if callable(orig_ser) and cached_sig is not None:
+                        # Pre-serialize OUTSIDE `Write(cmd)` so pure-Python CDR packing (~1 ms) finishes
+                        # BEFORE the freshness gate and leaves only a ~5 us C `ddspy_write` window!
+                        try:
+                            pre_ser_bytes = orig_ser(*cached_sig[0], **cached_sig[1])
+                        except Exception:
+                            pre_ser_bytes = None
+                            self._dds_ser_sig = None
+
+                    # Gate 1: freshness & latch check AFTER 29-joint fill + CRC + pre-serialization!
                     stale, q_damp = self._is_stale_or_latched_now()
                     if stale:
                         cmd = self._build_dds_lowcmd(q_damp, self._zero_kp_sdk, self.damping_kd_sdk)
+                    elif callable(orig_ser):
+                        # Gate 2: guard `cmd.serialize()` right inside `cyclonedds/pub.py:183` immediately
+                        # before C `ddspy_write` (closes Round 4 S5-02 mid-serialize `SIGSTOP/SIGCONT` leak!).
+                        bridge_ref = self
+
+                        def _guarded_serialize(*s_args: Any, **s_kwargs: Any) -> Any:
+                            if (
+                                pre_ser_bytes is not None
+                                and cached_sig is not None
+                                and s_args == cached_sig[0]
+                                and s_kwargs == cached_sig[1]
+                            ):
+                                raw_out = pre_ser_bytes
+                            else:
+                                bridge_ref._dds_ser_sig = (s_args, dict(s_kwargs))
+                                raw_out = orig_ser(*s_args, **s_kwargs)
+                            stale_post, q_damp_post = bridge_ref._is_stale_or_latched_now()
+                            if stale_post:
+                                damp_cmd = bridge_ref._build_dds_lowcmd(
+                                    q_damp_post, bridge_ref._zero_kp_sdk, bridge_ref.damping_kd_sdk
+                                )
+                                return damp_cmd.serialize(*s_args, **s_kwargs)
+                            return raw_out
+
+                        try:
+                            setattr(cmd, "serialize", _guarded_serialize)
+                        except Exception:
+                            pass
                 self._lowcmd_pub.Write(cmd)
             except Exception:
                 self.write_failures += 1
@@ -1560,16 +1629,16 @@ class OnboardSessionFSM:
             return
         if (
             pelvis_z_m < 0.69
-            or abs(torso_pitch_rate) >= 0.35
-            or abs(torso_roll_rate) >= 0.35
-            or abs(torso_yaw_rate) >= 0.35
+            or abs(torso_pitch_rate) >= 0.22
+            or abs(torso_roll_rate) >= 0.22
+            or abs(torso_yaw_rate) >= 0.18
         ):
             return
         R2 = T_W_torso[:2, :2]
         p2 = T_W_torso[:2, 3]
         holding_now = self.is_holding_box()
-        min_rob_d = 0.72 if holding_now else 0.36
-        min_box_d = 0.55 if holding_now else 0.36
+        min_rob_d = 0.72 if holding_now else 0.40
+        min_box_d = 0.55 if holding_now else 0.50
         for xb, yb, rad in obstacles_b:
             if math.hypot(float(xb), float(yb)) < min_rob_d:
                 continue
@@ -1577,10 +1646,11 @@ class OnboardSessionFSM:
             if float(np.linalg.norm(obs_w - est_box_xy_w)) < min_box_d:
                 continue
             matched = None
-            best_d = 0.38
+            best_d = 1e9
             for e in self._world_obstacles:
                 d = float(np.linalg.norm(obs_w - e["xy"]))
-                if d < best_d:
+                merge_thr = max(0.45, float(e["r"]) + float(rad) + 0.14)
+                if d < merge_thr and d < best_d:
                     best_d = d
                     matched = e
             if matched is not None:
@@ -1749,7 +1819,14 @@ class OnboardSessionFSM:
         )
         T_vis = T_W_torso if T_W_torso_vision is None else np.asarray(T_W_torso_vision, dtype=np.float64)
         est_box_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
-        if has_new_vision_frame and vision_det is not None and vision_det.obstacles_b:
+        if (
+            self.state in ("SEARCH_AND_STAND", "CARRY_ACTIVE")
+            and has_new_vision_frame
+            and vision_det is not None
+            and vision_det.obstacles_b
+            and vision_det.valid
+            and (not holding_now)
+        ):
             self._ingest_obstacles_w(
                 vision_det.obstacles_b,
                 T_vis,
@@ -1791,11 +1868,12 @@ class OnboardSessionFSM:
                     wall_elapsed >= float(self.cfg.box_settle_sec) and self._settle_steps >= 5
                 )
                 if settled_ok:
+                    anchor_xy_w = self._settle_ref_xy.copy() if self._settle_ref_xy is not None else cur_xy_w.copy()
                     tp_w, tq_w = self._compute_target_from_box_w(
-                        np.array([cur_xy_w[0], cur_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64), T_W_torso
+                        np.array([anchor_xy_w[0], anchor_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64), T_W_torso
                     )
                     ok_dist, gdist = self.runtime.set_target_world(
-                        tp_w, tq_w, box_pos_w=np.array([cur_xy_w[0], cur_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64)
+                        tp_w, tq_w, box_pos_w=np.array([anchor_xy_w[0], anchor_xy_w[1], self.cfg.rest_center_z_m], dtype=np.float64)
                     )
                     if ok_dist:
                         self.fusion.reset(
@@ -1803,7 +1881,7 @@ class OnboardSessionFSM:
                             init_quat_b=vision_det.obj_quat_b,
                             T_W_torso=T_W_torso,
                         )
-                        self._start_box_xy_w = cur_xy_w.copy()
+                        self._start_box_xy_w = anchor_xy_w.copy()
                         self._start_T_W_torso = T_W_torso.copy()
                         self._reanchor_streak = 0
                         self._vision_loss_frames = 0
@@ -1843,8 +1921,18 @@ class OnboardSessionFSM:
                 if has_new_vision_frame:
                     dist_box_xy = float(np.linalg.norm(fused.tracker_obj_pos_b[:2]))
                     in_near_pickup_zone = (dist_box_xy < 0.72) or (float(kin.pelvis_height_above_floor_m) < 0.68)
-                    in_detour_blind = (self.runtime._nav_path_w is not None) or (
-                        self.runtime._active_empty_avoid_pose_b is not None
+                    obs_confirmed = self.get_confirmed_obstacles_w() if self.cfg.enable_avoidance else []
+                    obs_occluding_los = bool(
+                        obs_confirmed
+                        and (
+                            (not self.runtime._empty_native_latch)
+                            or (min_chord_gap_2d(T_W_torso[:2, 3], est_box_w[:2], obs_confirmed) < 0.30)
+                        )
+                    )
+                    in_detour_blind = (
+                        (self.runtime._nav_path_w is not None)
+                        or (self.runtime._active_empty_avoid_pose_b is not None)
+                        or obs_occluding_los
                     )
                     if vision_det is not None and vision_det.valid and vision_det.confidence >= self.cfg.min_box_conf:
                         self._vision_loss_frames = 0
@@ -1874,7 +1962,12 @@ class OnboardSessionFSM:
                             self._reanchor_streak = 0
                     elif (not in_near_pickup_zone) and (not in_detour_blind):
                         self._vision_loss_frames += 1
-                        if self._vision_loss_frames >= int(self.cfg.reacquire_loss_frames):
+                        req_loss_frames = (
+                            max(int(self.cfg.reacquire_loss_frames), 120)
+                            if obs_confirmed
+                            else int(self.cfg.reacquire_loss_frames)
+                        )
+                        if self._vision_loss_frames >= req_loss_frames:
                             self.reacquire_requested = True
                             self.runtime.pause_to_stand(holding_box=False)
                             self._settle_steps = 0
@@ -2268,8 +2361,9 @@ def main() -> None:
             if fsm.state != "PRE_HANGING":
                 if fsm.state == "GROUND_VERIFY":
                     v_mode = "ground"
-                elif (not rt_cfg.enable_avoidance) and fsm.state == "CARRY_ACTIVE" and fsm.fusion.state == "BLIND_FK_LOCK":
-                    # Stage A blind chest-carry does not need depth perception -> free CPU core for 50 Hz Tracker!
+                elif fsm.state == "CARRY_ACTIVE" and fsm.fusion.state == "BLIND_FK_LOCK":
+                    # Blind chest-carry (`BLIND_FK_LOCK`): box blocks lower camera FOV and static obstacles are
+                    # already mapped -> sleep vision worker to free an entire CPU core for 50 Hz Tracker!
                     v_mode = "idle"
                 else:
                     v_mode = "detect"

@@ -852,6 +852,73 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertTrue(br_dds.watchdog_latched)
         self.assertGreaterEqual(br_dds.watchdog_trips, 1)
 
+        # 6c. Round 4 S5-02 regression: `SIGSTOP` pausing TX thread INSIDE `cyclonedds/pub.py:183 -> cmd.serialize()`!
+        # Even after `CRC()` and Gate 1 pass, Gate 2 inside `cmd.serialize()` MUST detect >100 ms stall and return
+        # serialized pure damping (`kp=0, kd=8.0`) bytes to C `ddspy_write` (ZERO `kp>0` wire leak!).
+        ser_stall_flag = {"hit": False}
+
+        class _FakeSerLowCmd(_FakeLowCmd):
+            def serialize(self, use_version_2: bool = True) -> bytes:
+                if (not ser_stall_flag["hit"]) and any(m.kp > 0.0 for m in self.motor_cmd):
+                    ser_stall_flag["hit"] = True
+                    time.sleep(0.15)  # Simulate SIGSTOP inside `cyclonedds/pub.py:183 -> serialize()`
+                return struct.pack("<29d29d", *(m.kp for m in self.motor_cmd), *(m.kd for m in self.motor_cmd))
+
+        class _FastCrc:
+            def Crc(self, cmd: _FakeLowCmd) -> int:
+                return 654321
+
+        wire_payloads: list = []
+
+        class _FakeCdsPub:
+            def Write(self, cmd: _FakeSerLowCmd) -> None:
+                # Replicates exact `cyclonedds/pub.py:183`: calls `sample.serialize(use_version_2=True)` -> `ddspy_write`
+                ser = cmd.serialize(use_version_2=True)
+                wire_payloads.append(ser)
+
+        br_ser = UnitreeG1LowLevelBridge(transport="dds", lowcmd_watchdog_timeout_ms=100.0)
+        br_ser._lowcmd_pub = _FakeCdsPub()
+        br_ser._lowcmd_default_fn = _FakeSerLowCmd
+        br_ser._crc = _FastCrc()
+        br_ser._last_snapshot.q_sdk = q0.copy()
+        br_ser.set_command(q0, np.full(29, 99.1), np.full(29, 4.0))
+        br_ser._publish_once(q0, np.full(29, 99.1), np.full(29, 4.0), is_damping=False)
+        self.assertEqual(len(wire_payloads), 1)
+        unpacked = struct.unpack("<29d29d", wire_payloads[0])
+        self.assertTrue(all(kp == 0.0 for kp in unpacked[:29]))
+        self.assertTrue(all(abs(kd - 8.0) < 1e-6 for kd in unpacked[29:]))
+        self.assertTrue(br_ser.watchdog_latched)
+        self.assertEqual(br_ser._dds_ser_sig, ((), {"use_version_2": True}))
+
+        # Verify pre-serialization fast path on packet #2 also blocks late stall right inside `Write()`!
+        wire_payloads2: list = []
+
+        class _FakeCdsPubDelayOnSecond:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def Write(self, cmd: _FakeSerLowCmd) -> None:
+                self.n += 1
+                if self.n == 2:
+                    # Simulate SIGSTOP right before `sample.serialize()` after Gate 1 already pre-serialized!
+                    time.sleep(0.15)
+                wire_payloads2.append(cmd.serialize(use_version_2=True))
+
+        br_ser2 = UnitreeG1LowLevelBridge(transport="dds", lowcmd_watchdog_timeout_ms=100.0)
+        br_ser2._lowcmd_pub = _FakeCdsPubDelayOnSecond()
+        br_ser2._lowcmd_default_fn = _FakeSerLowCmd
+        br_ser2._crc = _FastCrc()
+        br_ser2._last_snapshot.q_sdk = q0.copy()
+        br_ser2.set_command(q0, np.full(29, 99.1), np.full(29, 4.0))
+        br_ser2._publish_once(q0, np.full(29, 99.1), np.full(29, 4.0), is_damping=False)
+        self.assertEqual(br_ser2._dds_ser_sig, ((), {"use_version_2": True}))
+        br_ser2.set_command(q0, np.full(29, 99.1), np.full(29, 4.0))
+        br_ser2._publish_once(q0, np.full(29, 99.1), np.full(29, 4.0), is_damping=False)
+        unpacked2 = struct.unpack("<29d29d", wire_payloads2[1])
+        self.assertTrue(all(kp == 0.0 for kp in unpacked2[:29]))
+        self.assertTrue(all(abs(kd - 8.0) < 1e-6 for kd in unpacked2[29:]))
+        self.assertTrue(br_ser2.watchdog_latched)
+
         # 7. `FastLioUdpReceiver.drain()` MUST compose `R_pelvis @ R_pelvis_torso` so 30-deg waist bend is exact!
         from scripts.sim2real.deploy_g1_onboard import FastLioUdpReceiver
         from scripts.sim2real.kinematics_np import rpy_to_rotmat_np, rotmat_to_quat_np
@@ -940,6 +1007,35 @@ class TestSim2RealDeployment(unittest.TestCase):
         )
         rt.step(inp_lift, active_carry=False)
         self.assertTrue(rt.has_lifted_box)
+
+        # 10. Round 4 S2-01 regression: large uncalibrated bracket tilt (+1.5 deg roll, +7.5 deg pitch+sway)
+        # pushes floor points below `z_floor - 0.12 m`; first-shot `calibrate_ground` MUST recover cleanly!
+        kin_cal = G1NumpyKinematics().compute_state(q0, pelvis_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]))
+        spec_cal = GEMINI335_D2C_848X480
+        T_big_tilt = compose_calibrated_gemini_extrinsic((1.50, 7.50, 0.0))
+        uu_c, vv_c = np.meshgrid(np.arange(spec_cal.width, dtype=np.float64), np.arange(spec_cal.height, dtype=np.float64))
+        rays_c = np.stack([(uu_c - spec_cal.cx) / spec_cal.fx, (vv_c - spec_cal.cy) / spec_cal.fy, np.ones_like(uu_c)], axis=-1)
+        R_big = kin_cal.R_g_torso @ T_big_tilt[:3, :3]
+        cam_big = kin_cal.R_g_torso @ T_big_tilt[:3, 3]
+        rz_big = rays_c[..., 0] * R_big[2, 0] + rays_c[..., 1] * R_big[2, 1] + rays_c[..., 2] * R_big[2, 2]
+        z_big = (float(kin_cal.z_floor_in_g_torso) - float(cam_big[2])) / np.where(rz_big < -1e-4, rz_big, -1.0)
+        dm_big = np.where((rz_big < -1e-4) & (z_big >= 0.45) & (z_big <= 3.00), z_big, 0.0).astype(np.float32)
+        frm_big = Gemini335D2CFrame(
+            timestamp_s=1.0,
+            frame_index=1,
+            depth_y16_mm=meters_to_depth_y16_mm(dm_big),
+            depth_m=dm_big,
+            color_bgr=None,
+            intrinsics=spec_cal,
+            color_rgb=None,
+        )
+        ad_big = GeminiLiveVisionAdapter(calib_rpy_deg=(0.0, 0.0, 0.0))
+        ok_big, tilt_big, herr_big, rpy_big = ad_big.calibrate_ground(kin_cal, frame=frm_big)
+        self.assertTrue(ok_big)
+        self.assertLess(tilt_big, 0.25)
+        self.assertLess(abs(herr_big), 0.005)
+        self.assertAlmostEqual(rpy_big[0], 1.50, delta=0.25)
+        self.assertAlmostEqual(rpy_big[1], 7.50, delta=0.25)
         rt.close()
 
 

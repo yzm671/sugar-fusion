@@ -354,6 +354,13 @@ def calibrate_gemini335_from_ground_plane(
 
     cand_mask = np.abs(pts_gt[:, 2] - kin.z_floor_in_g_torso) < 0.12
     cand = pts_gt[cand_mask]
+    if cand.shape[0] < 350:
+        # Large uncalibrated bracket pitch/roll error (e.g. +5.5 deg + standing sway -> -0.15..-0.28 m at 1.5..2.5 m)
+        # pushes true floor points below `z_floor - 0.12 m`; widen asymmetrically while still excluding the 0.28 m box top!
+        wide_mask = (pts_gt[:, 2] >= (kin.z_floor_in_g_torso - 0.34)) & (pts_gt[:, 2] <= (kin.z_floor_in_g_torso + 0.16))
+        cand_wide = pts_gt[wide_mask]
+        if cand_wide.shape[0] > cand.shape[0]:
+            cand = cand_wide
     if cand.shape[0] < 80:
         return GroundCalibrationReport(False, int(cand.shape[0]), 0.0, kin.z_floor_in_g_torso, 0.0, 999.0, 0.0, 0.0)
 
@@ -371,7 +378,7 @@ def calibrate_gemini335_from_ground_plane(
         n_vec /= nn
         if n_vec[2] < 0.0:
             n_vec = -n_vec
-        if n_vec[2] < 0.85:
+        if n_vec[2] < 0.82:
             continue
         dists = np.abs((cand - p0) @ n_vec)
         inl = np.flatnonzero(dists < inlier_thresh_m)

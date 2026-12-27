@@ -40,7 +40,7 @@ from scripts.sim2real.deploy_g1_onboard import (  # noqa: E402
     UDP_LOWCMD_SIZE,
     UDP_LOWSTATE_FMT,
     configure_cyclonedds_loopback_if_needed,
-    drain_sdk_channel_latest,
+    drain_sdk_channel_all,
     resolve_sdk_channel_reader,
 )
 from scripts.sim2real.gemini335_camera import (  # noqa: E402
@@ -199,35 +199,38 @@ class _LowLevelSimTransport:
             msg.crc = self._dds_crc.Crc(msg)
             self._dds_pub.Write(msg)
 
-    def poll_lowcmd(self) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    def poll_lowcmd_all(self) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        out: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         if self.transport == "udp" and self._udp_rx is not None:
-            latest: Optional[bytes] = None
             while True:
                 try:
                     data, _ = self._udp_rx.recvfrom(2048)
                     if len(data) >= UDP_LOWCMD_SIZE and data[:4] == b"GCMD":
-                        latest = data
+                        vals = struct.unpack(UDP_LOWCMD_FMT, data[:UDP_LOWCMD_SIZE])
+                        out.append(
+                            (
+                                np.array(vals[2:31], dtype=np.float64),
+                                np.array(vals[31:60], dtype=np.float64),
+                                np.array(vals[60:89], dtype=np.float64),
+                            )
+                        )
                 except BlockingIOError:
                     break
                 except OSError:
                     break
-            if latest is None:
-                return None
-            vals = struct.unpack(UDP_LOWCMD_FMT, latest[:UDP_LOWCMD_SIZE])
-            return (
-                np.array(vals[2:31], dtype=np.float64),
-                np.array(vals[31:60], dtype=np.float64),
-                np.array(vals[60:89], dtype=np.float64),
-            )
+            return out
         if self.transport == "dds" and (self._dds_reader is not None or self._dds_channel is not None):
-            cmd = drain_sdk_channel_latest(self._dds_channel, self._dds_reader)
-            if cmd is None:
-                return None
-            q = np.array([float(cmd.motor_cmd[i].q) for i in range(29)], dtype=np.float64)
-            kp = np.array([float(cmd.motor_cmd[i].kp) for i in range(29)], dtype=np.float64)
-            kd = np.array([float(cmd.motor_cmd[i].kd) for i in range(29)], dtype=np.float64)
-            return q, kp, kd
-        return None
+            for cmd in drain_sdk_channel_all(self._dds_channel, self._dds_reader, max_samples=16):
+                q = np.array([float(cmd.motor_cmd[i].q) for i in range(29)], dtype=np.float64)
+                kp = np.array([float(cmd.motor_cmd[i].kp) for i in range(29)], dtype=np.float64)
+                kd = np.array([float(cmd.motor_cmd[i].kd) for i in range(29)], dtype=np.float64)
+                out.append((q, kp, kd))
+            return out
+        return out
+
+    def poll_lowcmd(self) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        items = self.poll_lowcmd_all()
+        return items[-1] if items else None
 
     def close(self) -> None:
         for attr in ("_udp_tx", "_udp_rx"):
@@ -635,7 +638,9 @@ def main() -> None:
     clutter_contacts = 0
     max_lowstate_dt_ms = 0.0
     rx_watchdog_latched = False
+    rx_watchdog_latch_sim_t: Optional[float] = None
     rx_rejected_stale_kp_cmds = 0
+    rx_post_latch_applied_nonzero_kp_steps = 0
     t_wall0 = time.perf_counter()
     last_ls_pub_t = t_wall0
     next_tick = t_wall0
@@ -670,15 +675,18 @@ def main() -> None:
             max_lowstate_dt_ms = max(max_lowstate_dt_ms, (t_pub - last_ls_pub_t) * 1000.0)
             last_ls_pub_t = t_pub
 
-            rx_cmd = transport.poll_lowcmd()
+            rx_cmds = transport.poll_lowcmd_all()
             now_m = time.monotonic()
-            if rx_cmd is not None:
+            if rx_cmds:
                 got_any_cmd = True
-                if rx_watchdog_latched and float(np.max(rx_cmd[1])) > 0.0:
-                    # Defense-in-depth receiver interlock: after `>150 ms` comm dropout, refuse stale `kp > 0` packets!
-                    rx_rejected_stale_kp_cmds += 1
+                if rx_watchdog_latched:
+                    # Inspect EVERY arrived sample (prevents `KeepLast(1)` overwrite hiding stale `kp > 0` packets!)
+                    for sample_cmd in rx_cmds:
+                        if float(np.max(sample_cmd[1])) > 0.0:
+                            rx_rejected_stale_kp_cmds += 1
                     cmd_queue.append((mj_data.qpos[sdk_qpos_adrs].copy(), np.zeros(29), damp_kd_sdk.copy()))
                 else:
+                    rx_cmd = rx_cmds[-1]
                     last_cmd_rx_t = now_m
                     cmd_queue.append(rx_cmd)
                     if hoist_active and float(np.max(rx_cmd[1])) > 10.0 and float(np.max(np.abs(rx_cmd[0] - default_q_sdk))) > 0.025:
@@ -687,6 +695,7 @@ def main() -> None:
             elif got_any_cmd and (now_m - last_cmd_rx_t) > 0.150:
                 if (not hoist_active) and (not rx_watchdog_latched):
                     rx_watchdog_latched = True
+                    rx_watchdog_latch_sim_t = float(sim_t)
                     damp_tuple = (mj_data.qpos[sdk_qpos_adrs].copy(), np.zeros(29), damp_kd_sdk.copy())
                     for _ in range(len(cmd_queue)):
                         cmd_queue.append(damp_tuple)
@@ -696,6 +705,8 @@ def main() -> None:
                 cmd_queue.append(cmd_queue[-1])
 
             q_cmd, kp_cmd, kd_cmd = cmd_queue[0]
+            if rx_watchdog_latched and float(np.max(kp_cmd)) > 0.0:
+                rx_post_latch_applied_nonzero_kp_steps += 1
             mj_model.actuator_gainprm[sdk_ctrl_ids, 0] = kp_cmd
             mj_model.actuator_biasprm[sdk_ctrl_ids, 1] = -kp_cmd
             mj_model.actuator_biasprm[sdk_ctrl_ids, 2] = -kd_cmd
@@ -785,7 +796,9 @@ def main() -> None:
             "cam_last_render_ms": round(float(cam_ms), 2),
             "max_lowstate_dt_ms": round(float(max_lowstate_dt_ms), 2),
             "rx_watchdog_latched": bool(rx_watchdog_latched),
+            "rx_watchdog_latch_sim_t": (None if rx_watchdog_latch_sim_t is None else round(float(rx_watchdog_latch_sim_t), 3)),
             "rx_rejected_stale_kp_cmds": int(rx_rejected_stale_kp_cmds),
+            "rx_post_latch_applied_nonzero_kp_steps": int(rx_post_latch_applied_nonzero_kp_steps),
         }
         print("[VirtualG1] Summary:", json.dumps(summary), flush=True)
         if args.summary_json:

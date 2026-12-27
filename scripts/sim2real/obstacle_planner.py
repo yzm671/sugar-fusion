@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import time
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -95,7 +96,8 @@ def plan_world_path_astar_esdf(
     box_obstacle: Optional[Tuple[float, float, float]] = None,
     box_keyhole_dir: Optional[Tuple[float, float]] = None,
     init_heading_xy: Optional[Tuple[float, float]] = None,
-    max_expansions: int = 3200,
+    max_expansions: int = 1600,
+    max_time_ms: float = 0.0,
 ) -> Tuple[float, Optional[np.ndarray]]:
     """Plan a smooth, corridor-centered 2D world path using 8-connected A* + ESDF clearance potential."""
     sx, sy = float(start_xy[0]), float(start_xy[1])
@@ -216,6 +218,7 @@ def plan_world_path_astar_esdf(
 
     found = False
     expansions = 0
+    deadline = (time.perf_counter() + float(max_time_ms) * 1e-3) if float(max_time_ms) > 0.0 else 0.0
     while pq:
         _, u = heapq.heappop(pq)
         if closed[u]:
@@ -226,6 +229,8 @@ def plan_world_path_astar_esdf(
         closed[u] = 1
         expansions += 1
         if max_expansions > 0 and expansions >= max_expansions:
+            break
+        if deadline > 0.0 and (expansions & 63) == 0 and time.perf_counter() >= deadline:
             break
         ui, uj = divmod(u, ny)
         gu = g_score[u]
