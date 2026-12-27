@@ -299,9 +299,11 @@ def _shm_vision_worker_proc(
                         float(cal_tuple[2]),
                         tuple(float(v) for v in cal_tuple[3]),
                         int(adapter.last_calib_num_inliers),
+                        int(adapter.last_calib_frames_used),
+                        bool(adapter.last_calib_fallback),
                     )
                 except Exception:
-                    cal_res = (False, 999.0, 9.99, adapter.calib_rpy_deg, 0)
+                    cal_res = (False, 999.0, 9.99, adapter.calib_rpy_deg, 0, 0, False)
                 vms = (time.perf_counter() - tv0) * 1000.0
                 last_work_t = time.perf_counter()
                 try:
@@ -316,13 +318,13 @@ def _shm_vision_worker_proc(
             if mode == "idle":
                 continue
             # Mode-aware pacing to keep 4-core CPU headroom for 50 Hz Tracker + 500 Hz simulator:
-            #   ground / detect_slow (holding box in Stage B): 4-5 Hz; active approach detect: ~16 Hz
+            #   ground / detect_slow: 4-5 Hz; active approach detect: ~12.5 Hz (50 Hz IMU+LIO fills inter-frame motion)
             if mode == "ground":
                 eff_iv = max(float(min_worker_interval_s), 0.20)
             elif mode == "detect_slow":
                 eff_iv = max(float(min_worker_interval_s), 0.25)
             else:
-                eff_iv = max(float(min_worker_interval_s), 0.055)
+                eff_iv = max(float(min_worker_interval_s), 0.080)
             if eff_iv > 0.0 and last_work_t > 0.0:
                 since = time.perf_counter() - last_work_t
                 if since < eff_iv:
@@ -419,6 +421,8 @@ class GeminiLiveVisionAdapter:
         self._last_valid_quat_b: Optional[np.ndarray] = None
         self.consumed_reacquire: bool = False
         self.last_calib_num_inliers: int = 0
+        self.last_calib_frames_used: int = 0
+        self.last_calib_fallback: bool = False
 
         # Dedicated background vision worker (`multiprocessing` for SHM -> zero GIL; thread fallback for Orbbec/tests)
         self._async_lock = threading.Lock()
@@ -483,6 +487,8 @@ class GeminiLiveVisionAdapter:
     ) -> Tuple[bool, float, float, Tuple[float, float, float]]:
         """Iterative press-`c` online ground extrinsic calibration with 3-frame median sway suppression (`HOST-04`)."""
         max_attempts = 1 if frame is not None else 3
+        self.last_calib_frames_used = 0
+        self.last_calib_fallback = False
         best_fail: Tuple[bool, float, float, Tuple[float, float, float]] = (False, 999.0, 9.99, self.calib_rpy_deg)
         valid_samples: List[Tuple[float, float, float, float, float, int, Gemini335D2CFrame]] = []
         last_fidx_used = -1
@@ -564,6 +570,8 @@ class GeminiLiveVisionAdapter:
                 and abs(float(rep_med.height_error_m)) < self.ground_max_height_err_m
             ):
                 self.last_calib_num_inliers = int(rep_med.num_inliers)
+                self.last_calib_frames_used = int(len(valid_samples))
+                self.last_calib_fallback = False
                 with self._calib_lock:
                     self.calib_rpy_deg = (med_r, med_p, med_y)
                     self.estimator.T_torso_opt = T_med
@@ -571,6 +579,8 @@ class GeminiLiveVisionAdapter:
             best_s = min(valid_samples, key=lambda s: s[3])
             T_best = compose_calibrated_gemini_extrinsic((best_s[0], best_s[1], best_s[2]))
             self.last_calib_num_inliers = int(best_s[5])
+            self.last_calib_frames_used = int(len(valid_samples))
+            self.last_calib_fallback = True
             with self._calib_lock:
                 self.calib_rpy_deg = (best_s[0], best_s[1], best_s[2])
                 self.estimator.T_torso_opt = T_best
@@ -666,6 +676,9 @@ class GeminiLiveVisionAdapter:
                     if cal_res[0]:
                         self.calib_rpy_deg = cal_res[3]
                         self.last_calib_num_inliers = int(cal_res[4])
+                        if len(cal_res) >= 7:
+                            self.last_calib_frames_used = int(cal_res[5])
+                            self.last_calib_fallback = bool(cal_res[6])
                         self.estimator.T_torso_opt = compose_calibrated_gemini_extrinsic(self.calib_rpy_deg)
                     self._res_calib = cal_res
                     self._res_vision_ms = vms
@@ -695,7 +708,7 @@ class GeminiLiveVisionAdapter:
             self._req_kin = kin
             now = time.perf_counter()
             mode_s = str(mode)
-            if mode_s != self._proc_last_mode or (mode_s != "idle" and (now - self._proc_last_send_t) >= 0.035):
+            if mode_s != self._proc_last_mode or (mode_s != "idle" and (now - self._proc_last_send_t) >= 0.065):
                 self._proc_last_mode = mode_s
                 self._proc_last_send_t = now
                 try:
@@ -805,9 +818,17 @@ class GeminiLiveVisionAdapter:
                 tv0 = time.perf_counter()
                 try:
                     cal_tuple = self.calibrate_ground(kin)
-                    cal_res = (cal_tuple[0], cal_tuple[1], cal_tuple[2], cal_tuple[3], int(self.last_calib_num_inliers))
+                    cal_res = (
+                        cal_tuple[0],
+                        cal_tuple[1],
+                        cal_tuple[2],
+                        cal_tuple[3],
+                        int(self.last_calib_num_inliers),
+                        int(self.last_calib_frames_used),
+                        bool(self.last_calib_fallback),
+                    )
                 except Exception:
-                    cal_res = (False, 999.0, 9.99, self.calib_rpy_deg, 0)
+                    cal_res = (False, 999.0, 9.99, self.calib_rpy_deg, 0, 0, False)
                 vms = (time.perf_counter() - tv0) * 1000.0
                 with self._async_lock:
                     self._res_calib = cal_res
@@ -1879,6 +1900,8 @@ class OnboardSessionFSM:
             if cal_ret is not None:
                 ok_c, tilt_c, h_err_c, new_rpy = cal_ret[0], cal_ret[1], cal_ret[2], cal_ret[3]
                 n_inl_c = int(cal_ret[4]) if len(cal_ret) >= 5 else 0
+                n_frm_c = int(cal_ret[5]) if len(cal_ret) >= 6 else 1
+                fb_c = bool(cal_ret[6]) if len(cal_ret) >= 7 else False
                 self._ground_last_err = (tilt_c, h_err_c)
                 if ok_c:
                     self._calib_rpy_deg = new_rpy
@@ -1891,13 +1914,18 @@ class OnboardSessionFSM:
                             residual_height_mm=h_err_c * 1000.0,
                             num_inliers=n_inl_c,
                         )
-                    calib_msg = "Calibrated gemini335_calib.yaml (rpy=(%.2f,%.2f,%.2f)deg, tilt=%.3fdeg, h=%.1fmm, inliers=%d). " % (
+                    calib_msg = (
+                        "Calibrated gemini335_calib.yaml (rpy=(%.2f,%.2f,%.2f)deg, tilt=%.3fdeg, h=%.1fmm, "
+                        "inliers=%d, frames=%d, fallback=%s). "
+                    ) % (
                         new_rpy[0],
                         new_rpy[1],
                         new_rpy[2],
                         tilt_c,
                         h_err_c * 1000.0,
                         n_inl_c,
+                        n_frm_c,
+                        fb_c,
                     )
                     self.last_alert = calib_msg.strip()
                 else:

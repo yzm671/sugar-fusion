@@ -452,6 +452,8 @@ class PolicyRuntime:
         self.gen_plan_step: int = 0
 
         self.has_lifted_box: bool = False
+        self._lift_stand_complete: bool = False
+        self._lift_rise_steps: int = 0
         self.max_obj_z_m: float = float(self.cfg.rest_obj_z_m)
         self.is_latched: bool = False
         self.settle_counter: int = 0
@@ -554,6 +556,8 @@ class PolicyRuntime:
         self._stage_done = False
         self._carry_nav_done = False
         self._nav_path_w = None
+        self._lift_stand_complete = False
+        self._lift_rise_steps = 0
         return True, gdist
 
     def pause_to_stand(self, holding_box: bool, q_hold_pol: Optional[np.ndarray] = None) -> None:
@@ -584,6 +588,8 @@ class PolicyRuntime:
         self.is_latched = False
         self.settle_counter = 0
         self.has_lifted_box = bool(eff_hold or self.has_lifted_box)
+        self._lift_stand_complete = bool(eff_hold)
+        self._lift_rise_steps = 0
         self._nav_path_w = None
         self._carry_nav_done = False
         self._empty_native_latch = False
@@ -704,7 +710,16 @@ class PolicyRuntime:
                     pen += 2.5 * ((rad + 0.35) - d_ch)
             return pen
 
-        if not self.has_lifted_box:
+        carry_ready = bool(
+            self.has_lifted_box
+            and (
+                self._lift_stand_complete
+                or (float(inp.pelvis_z_m) >= 0.62 and float(inp.est_obj_z_m) >= float(self.cfg.rest_obj_z_m) + 0.30)
+            )
+        )
+        if carry_ready:
+            self._lift_stand_complete = True
+        if not carry_ready:
             self._carry_c2_latched = False
             self._stage_done = False
             self._carry_nav_done = False
@@ -764,7 +779,7 @@ class PolicyRuntime:
                 if d_bt0 < 0.52 and (dpsi0_deg > 18.0 or d_bt0 > 0.16):
                     t_pos_b = t_pos_b.copy()
                     t_pos_b[:2] = obj_p_b[:2] + 0.58 * u_tgt_xy
-            elif not self._stage_done:
+            elif carry_ready and (not self._stage_done):
                 torso_to_tgt = t_pos_b[:2].astype(np.float64)
                 dist_torso_tgt = float(np.linalg.norm(torso_to_tgt))
                 t_along = float(np.dot(torso_to_tgt, u_tgt_xy))
@@ -835,7 +850,7 @@ class PolicyRuntime:
                     dy_t = ((yaw_av - yaw_t + math.pi) % (2.0 * math.pi)) - math.pi
                     dq_t = np.array([math.cos(0.5 * dy_t), 0.0, 0.0, math.sin(0.5 * dy_t)], dtype=np.float64)
                     t_ori_b = quat_normalize_np(quat_mul_np(dq_t, t_ori_b))
-            else:
+            elif carry_ready:
                 u_tgt_w = u_tgt_w_pos * float(self._c2_tgt_sign)
                 wp_carry = self._plan_carry_avoid_b(p_rob_w, c_yaw, s_yaw, u_tgt_w, obs_w)
                 if wp_carry is not None:
@@ -996,15 +1011,19 @@ class PolicyRuntime:
                     d_pk = max(float(np.linalg.norm(v_pk)), 1e-4)
                     turn_pen = 0.65 * (1.0 - (float(v_pk[0]) * c_yaw + float(v_pk[1]) * s_yaw) / d_pk)
                     heur = d_pk + turn_pen + prox + hyst
-                    cand_faces.append((heur, prox, hyst, k, nk, pk_w, psq_w))
+                    lb_score = d_pk + prox + hyst
+                    cand_faces.append((heur, lb_score, prox, hyst, k, nk, pk_w, psq_w))
                 cand_faces.sort(key=lambda item: item[0])
                 cand_faces = cand_faces[:max_faces]
-                for _, prox, hyst, k, nk, pk_w, psq_w in cand_faces:
+                for _, lb_score, prox, hyst, k, nk, pk_w, psq_w in cand_faces:
+                    # Exact branch-and-bound pruning: A* cost >= Euclidean `d_pk`, so skip strictly dominated faces!
+                    if best_path is not None and lb_score >= best_score:
+                        continue
                     cost_k, path_k = plan_world_path_astar_esdf(
-                        p_rob_w, pk_w, obs_w, r_hard=0.43, r_soft=0.61, soft_weight=sw_try, res=res_try,
+                        p_rob_w, pk_w, obs_w, r_hard=0.43, r_soft=0.61, soft_weight=sw_try, res=res_try, pad_m=1.25,
                         box_obstacle=(float(p_box_w[0]), float(p_box_w[1]), r_box_try),
                         box_keyhole_dir=(float(nk[0]), float(nk[1])), init_heading_xy=(c_yaw, s_yaw),
-                        max_expansions=1200, max_time_ms=3.5,
+                        max_expansions=1200, max_time_ms=3.0,
                     )
                     if path_k is None or cost_k >= 1e8:
                         continue
@@ -1014,8 +1033,8 @@ class PolicyRuntime:
                     break
             if best_path is None:
                 _, best_path = plan_world_path_astar_esdf(
-                    p_rob_w, p_box_w, obs_w, r_hard=0.41, r_soft=0.59, soft_weight=0.85, res=0.10,
-                    init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=3.5,
+                    p_rob_w, p_box_w, obs_w, r_hard=0.41, r_soft=0.59, soft_weight=0.85, res=0.10, pad_m=1.25,
+                    init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=3.0,
                 )
                 best_goal = p_box_w.copy()
             self._nav_phase = "empty"
@@ -1115,13 +1134,13 @@ class PolicyRuntime:
                 need_replan = True
         if need_replan:
             _, path_c = plan_world_path_astar_esdf(
-                p_rob_w, p_goal_w, obs_w, r_hard=0.435, r_soft=0.64, soft_weight=1.15, res=0.10,
-                init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=4.0,
+                p_rob_w, p_goal_w, obs_w, r_hard=0.435, r_soft=0.64, soft_weight=1.15, res=0.10, pad_m=1.25,
+                init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=3.0,
             )
             if path_c is None:
                 _, path_c = plan_world_path_astar_esdf(
-                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.10,
-                    init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=4.0,
+                    p_rob_w, p_stand_w, obs_w, r_hard=0.39, r_soft=0.60, soft_weight=1.15, res=0.10, pad_m=1.25,
+                    init_heading_xy=(c_yaw, s_yaw), max_expansions=1200, max_time_ms=3.0,
                 )
             self._nav_phase = "carry"
             self._nav_obs_count = len(obs_w)
@@ -1171,6 +1190,16 @@ class PolicyRuntime:
             inp.est_obj_z_m > float(self.cfg.rest_obj_z_m) + 0.16
         ):
             self.has_lifted_box = True
+        if not self.has_lifted_box:
+            self._lift_stand_complete = False
+            self._lift_rise_steps = 0
+        elif not self._lift_stand_complete:
+            self._lift_rise_steps += 1
+            if (
+                (float(inp.pelvis_z_m) >= 0.62 and float(inp.est_obj_z_m) >= float(self.cfg.rest_obj_z_m) + 0.30)
+                or self._lift_rise_steps >= 55
+            ):
+                self._lift_stand_complete = True
         est_box_w = inp.T_W_torso[:3, :3] @ inp.obj_pos_b + inp.T_W_torso[:3, 3]
         goal_dist_xy = float(np.linalg.norm(est_box_w[:2] - self.target_pos_w[:2]))
         R_wb_est = inp.T_W_torso[:3, :3] @ quat_to_rotmat_np(inp.obj_quat_b)
@@ -1260,7 +1289,10 @@ class PolicyRuntime:
                 # Refresh navigation & `_active_empty_avoid_pose_b` at 50 Hz (`policy_runner.py` parity)
                 # so Tracker's detour mask & native-grasp handoff never suffer 240 ms lag during turns!
                 gen_kwargs_now, is_detour_now = self._build_generator_inputs(inp, inp.gen_obj_pos_b, gen_q_b)
-                nav_active = bool(is_detour_now) or (self._nav_path_w is not None) or (self._active_empty_avoid_pose_b is not None)
+                in_lift_rise = bool(self.has_lifted_box and (not self._lift_stand_complete))
+                nav_active = (not in_lift_rise) and (
+                    bool(is_detour_now) or (self._nav_path_w is not None) or (self._active_empty_avoid_pose_b is not None)
+                )
                 eff_interval = (
                     int(self.cfg.detour_generator_call_interval)
                     if nav_active

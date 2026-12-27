@@ -146,14 +146,15 @@ def plan_world_path_astar_esdf(
     d_goal_obs = min_point_gap_2d((gx, gy), all_obs)
 
     blocked = d_obs < r_hard
-    dist_from_start = np.hypot(xs[:, None] - sx, ys[None, :] - sy)
-    dist_from_goal = np.hypot(xs[:, None] - gx, ys[None, :] - gy)
+    dist_from_goal: Optional[np.ndarray] = None
 
     if d_start_obs < r_hard:
+        dist_from_start = np.hypot(xs[:, None] - sx, ys[None, :] - sy)
         esc_rad = max(0.28, (r_hard - d_start_obs) + 0.32)
         esc_mask = (dist_from_start <= esc_rad) & (d_obs >= d_start_obs - 0.03)
         blocked &= ~esc_mask
     if d_goal_obs < r_hard:
+        dist_from_goal = np.hypot(xs[:, None] - gx, ys[None, :] - gy)
         arr_rad = max(0.32, (r_hard - d_goal_obs) + 0.36)
         arr_mask = (dist_from_goal <= arr_rad) & (d_obs >= min(r_hard, d_goal_obs) - 0.03)
         blocked &= ~arr_mask
@@ -163,6 +164,8 @@ def plan_world_path_astar_esdf(
         d_box = np.hypot(xs[:, None] - bx, ys[None, :] - by)
         box_block = d_box < rb
         if box_keyhole_dir is not None:
+            if dist_from_goal is None:
+                dist_from_goal = np.hypot(xs[:, None] - gx, ys[None, :] - gy)
             knx, kny = float(box_keyhole_dir[0]), float(box_keyhole_dir[1])
             dx_b = xs[:, None] - bx
             dy_b = ys[None, :] - by
@@ -230,7 +233,7 @@ def plan_world_path_astar_esdf(
         expansions += 1
         if max_expansions > 0 and expansions >= max_expansions:
             break
-        if deadline > 0.0 and (expansions & 63) == 0 and time.perf_counter() >= deadline:
+        if deadline > 0.0 and (expansions & 15) == 0 and time.perf_counter() >= deadline:
             break
         ui, uj = divmod(u, ny)
         gu = g_score[u]

@@ -1077,6 +1077,96 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertLess(abs(herr_big), 0.005)
         self.assertAlmostEqual(rpy_big[0], 1.50, delta=0.25)
         self.assertAlmostEqual(rpy_big[1], 7.50, delta=0.25)
+        self.assertEqual(ad_big.last_calib_frames_used, 1)
+        self.assertFalse(ad_big.last_calib_fallback)
+
+        # 11. Round 6 S4 post-lift mid-squat roll-over regression: carry avoidance MUST NOT yank `t_pos_b` sideways
+        # while the robot is still deeply crouched (`pelvis_z=0.46, est_obj_z=0.22`), and MUST engage once upright!
+        rt_s4 = PolicyRuntime(
+            rt.tracker,
+            rt.generator,
+            OnboardRuntimeConfig(enable_avoidance=True, canonicalize_box_c4=True, rest_obj_z_m=0.14),
+        )
+        rt_s4.set_target_world([2.30, -0.15, 0.14], [1.0, 0.0, 0.0, 0.0])
+        rt_s4.init_history_from_measurement(q0, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+        T_north = np.eye(4, dtype=np.float64)
+        T_north[:3, :3] = rpy_to_rotmat_np(0.0, 0.0, -0.5 * math.pi)  # Facing -Y from North grasp face
+        T_north[:3, 3] = np.array([1.30, 0.98, 0.46])
+        obs_s4 = [(2.02, -0.78, 0.07), (1.85, 0.40, 0.22), (0.71, 0.23, 0.07), (1.28, -0.95, 0.23)]
+        inp_squat = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=T_north,
+            obj_pos_b=np.array([0.38, 0.0, -0.24]),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.array([0.38, 0.0, -0.24]),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.23,
+            est_obj_speed_mps=0.05,
+            pelvis_z_m=0.46,
+            max_ankle_z_m=0.04,
+            fusion_state="BLIND_FK_LOCK",
+            obstacles_w=obs_s4,
+        )
+        rt_s4.step(inp_squat, active_carry=False)
+        self.assertTrue(rt_s4.has_lifted_box)
+        self.assertFalse(rt_s4._lift_stand_complete)
+        _, det_squat = rt_s4._build_generator_inputs(inp_squat, inp_squat.gen_obj_pos_b, inp_squat.gen_obj_quat_b)
+        self.assertFalse(det_squat)
+        self.assertNotEqual(rt_s4._nav_phase, "carry")
+
+        T_north_up = T_north.copy()
+        T_north_up[2, 3] = 0.72
+        inp_upright = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=T_north_up,
+            obj_pos_b=np.array([0.36, 0.0, -0.10]),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.array([0.36, 0.0, -0.10]),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.60,
+            est_obj_speed_mps=0.05,
+            pelvis_z_m=0.68,
+            max_ankle_z_m=0.04,
+            fusion_state="BLIND_FK_LOCK",
+            obstacles_w=obs_s4,
+        )
+        rt_s4.step(inp_upright, active_carry=False)
+        self.assertTrue(rt_s4._lift_stand_complete)
+        _, det_up = rt_s4._build_generator_inputs(inp_upright, inp_upright.gen_obj_pos_b, inp_upright.gen_obj_quat_b)
+        self.assertTrue(det_up)
+        self.assertEqual(rt_s4._nav_phase, "carry")
+        rt_s4.close()
+
+        # 12. Round 6 S2 3-frame median calibration reports `frames=3, fallback=False` on distinct frames!
+        class _Fake3FrameReader:
+            def __init__(self) -> None:
+                self.k = 0
+
+            def get_latest_frame(self):
+                self.k += 1
+                return Gemini335D2CFrame(
+                    timestamp_s=1.0 + 0.05 * self.k,
+                    frame_index=self.k,
+                    depth_y16_mm=frm_big.depth_y16_mm,
+                    depth_m=frm_big.depth_m,
+                    color_bgr=None,
+                    intrinsics=spec_cal,
+                    color_rgb=None,
+                )
+
+        ad_med = GeminiLiveVisionAdapter(calib_rpy_deg=(0.0, 0.0, 0.0), reader=_Fake3FrameReader())
+        ok_m, tilt_m, herr_m, rpy_m = ad_med.calibrate_ground(kin_cal)
+        self.assertTrue(ok_m)
+        self.assertEqual(ad_med.last_calib_frames_used, 3)
+        self.assertFalse(ad_med.last_calib_fallback)
+        self.assertAlmostEqual(rpy_m[0], 1.50, delta=0.25)
+        self.assertAlmostEqual(rpy_m[1], 7.50, delta=0.25)
         rt.close()
 
 

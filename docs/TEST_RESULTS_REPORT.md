@@ -3135,3 +3135,47 @@ S1-03 和 S4-01 故障退出时，桥端最终 `rx_watchdog_latched=true`，其�
 - **03 举箱后横滚超限。** 只读 SHM 采样显示仿真 26.352 s 箱心高 0.508 m，27.002 s 骨盆已降至 0.170 m。主控记录 `roll_exceeded(51.6deg)` 并进入 `DAMPING_FAULT`，表中 XY / C2 为故障终值。桥端随后在仿真 27.608 s 锁存，锁存后非零增益步数为 0。以 NPZ 首帧计，18 个超时步中 14 个集中在 21.53～22.40 s，最慢步在 22.230 s，故障帧在 26.904 s，耗时 9.939 ms。现有记录无法确定跌倒原因。
 
 **延迟变化。** S4 搬运段 Loop p99 从 Round 5 的 20.420～27.608 ms 降至 16.796～23.323 ms。低于 20 ms 的次数由 0/3 提高至 2/3，≥20 ms 步数占比由 149/7,407（2.012%）降至 66/8,208（0.804%）。11 次搬运在 7.1～7.5 s 均未超时。全部 16,244 个搬运步仍有 80 步 ≥20 ms，其中 66 步来自 S4。以每步中最耗时的分段归类，80 步中 FSM 占 65 步，运动学及视觉占 14 步，读取状态占 1 步。
+
+---
+
+## 14. Round 7 开发机审核、S4 抬箱护栏与 A\* 无损加速验收（2026-12-27）
+
+> 对应审核对象：远程 Ubuntu 22.04 WSL2（`i5-10210U` 4 核、插电最佳性能、真实 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`、零 PyTorch、`--no_stl --noise_scale 1.0 --action_delay_ms 12.0`）在 `commit 7a736d8` 提交的 Section 13（Round 6，21 组原生 DDS 双进程实测）。
+
+### 14.1 Round 6 远程收口里程碑（4/5 PASS，仅 S4 待收口）
+
+- **R6-0 离线门禁 (`PASS`)**：`9/9` 通过（`TC-12` 6d 零循环垃圾 `gc.collect() == 0`、CRC/序列化各省 50%），原版 `orin_check.py` 直接采用单线程无自旋并输出 `generator_p99_ms=32.09`。
+- **R6-1 S5 暂停恢复 (`PASS`, 10/10)**：4 次命中 CDR 预序列化、3 次命中底层写入、3 次命中 TX 循环，恢复后双向 **5,049/5,049 条 `LowCmd` 零 `kp>0` 漏包**，锁存后 **30,963 个物理步 0 步施加非零增益**，相邻载荷 50.07% 逐字节一致，全程 `GC = [1, 0, 0]`。
+- **R6-2 S1 直行 (`PASS`, 5/5)**：**5/5 `SAFE_STAND`**，7.3 s（索引 364/365）尖峰彻底清零（全 11 局 7.1~7.5 s 无任何超时、`GC` Gen1/Gen2 全部为 `0`），搬运段 `Loop p99 = 9.99~15.10 ms`，`≥20 ms` 占比由 `2.004%` 骤降 **12×** 至 **`0.168%`**（6/3,578）。
+- **R6-3 S2 标定 (`PASS`, 3/3)**：**3/3 首按 `c` 成功**、`roll/pitch` 绝对误差均值由 `0.391°/0.663°` 压降至 **`0.087°/0.251°`**，标定窗口 `0` 步 ≥20 ms（`Loop max = 7.01~10.88 ms`），**3/3 `SAFE_STAND` 且全部 `XY < 15 cm`、`C2 < 15°`**，搬运段 `≥20 ms` 占比由 `1.639%` 骤降 **9×** 至 **`0.179%`**。
+
+### 14.2 Round 6 唯一未通过项（`R6-4 S4`）根因定位与 Round 7 修复清单
+
+| 编号 | Round 6 远程现象（Section 13） | 根因定位（本地复现实证） | Round 7 修复内容（已合入代码） |
+| :--- | :--- | :--- | :--- |
+| **F7-1** | **连续两轮 S4 在刚抬箱至 `0.50 m` 时横滚翻倒**：Round 5 `S4-02`（`max_oz=0.503 m`, `roll=-48.8°`）与 Round 6 `S4-03`（`oz=0.508 m`, `roll=+51.6°`）；本地带 35 ms 规划延迟复现 `seed=45` 同点位 `roll=-47.6°` 翻倒（`t=27.24 s`, `max_oz=0.373 m`） | `has_lifted_box` 在深蹲箱底刚离地（`pelvis_z=0.42~0.46 m`, `pitch=34°`, `oz=0.18~0.22 m`）即翻转为 `True`，`_plan_carry_avoid_b` 在 `0.10 s` 内瞬间将 `t_pos_b` 从 `[+0.86, +0.97]` 拉偏至 `[+0.29, +0.99] -> [0.0, +0.94]`（**90° 侧向绕障突变**）并把重规划间隔砍半（`24 -> 12` 步），引发深蹲持重失衡侧翻。 | **`scripts/sim2real/policy_runtime.py`**：新增抬箱直立完成门禁 `_lift_stand_complete`（`pelvis_z_m >= 0.62 m` 且 `est_obj_z_m >= rest_z + 0.30 m`，保底 55 步 / 1.1 s）。深蹲起身约 0.8 s 内暂不切入 `_plan_carry_avoid_b`、暂不锁 C2/staging 侧拉、保持正常 `24` 步规划周期；站稳后再无缝切入携箱绕障。对照实测：此前翻倒的 `seed=45`（35 ms 延迟）直接转为 **`0` 碰撞 `SAFE_STAND`（`6.98 cm / 5.93°`）**。 |
+| **F7-2** | **S4 独占全量 `≥20 ms` 帧的 `66/80`（82.5%）**，`S4-02 idx 308` 刚入搬运即爆 `compute=25.80 ms`，`S4-03` 搬运段 `Loop p99=23.32 ms` | `_plan_empty_avoid_b` 每次重规划在 50 Hz 同步线程里连续执行最多 3 次独立 A\*，哪怕第 1 个抓取面已找到更优路径，仍对被严格支配的远端/被挡面跑满 `3.5 ms` 超时（单次微基准中 1 个不可达面烧掉 60% 耗时）；且 `obstacle_planner.py` 对全图无条件分配 `dist_from_start/goal`、`pad_m=1.60` 偏大、每 64 步才查一次 deadline。 | **`scripts/sim2real/policy_runtime.py` + `scripts/sim2real/obstacle_planner.py`**：1. `_plan_empty_avoid_b` 加入**严格数学等价的分支定界剪枝**（`lb_score = d_pk + prox + hyst >= best_score` 直接跳过，路径完全等价零退化）；2. `obstacle_planner.py` 按需计算 `dist_from_start/goal`、deadline 检查粒度由 64 缩至 16，调用 `pad_m` 调至 `1.25 m`（`max_time_ms=3.0`）。保留原有零碰撞接近阈值与 `detour_generator_call_interval=12` 不变。 |
+| **F7-3** | **S4 `kin_vis_ms` 在 4 核 CPU 下偶发 `21~35 ms` 调度抢占**；另 Section 13.3 S2 备注原生日志未打印 3 帧中值实际采用的帧数与回退标志 | S4 接近段 `gemini_vision_proc` 以 `18 Hz (0.055 s)` 跑障碍聚类且主循环以 `28.6 Hz (0.035 s)` 管道发包，与 500 Hz 物理、20 Hz 渲染、50 Hz Tracker、Generator 线程争抢 4 核；`calibrate_ground()` 未透出 `frames/fallback`。 | **`scripts/sim2real/deploy_g1_onboard.py`**：1. `_shm_vision_worker_proc` `detect` 节拍调至 `0.080 s (12.5 Hz)`（50 Hz IMU+LIO 帧间补偿），`submit_async_state` 管道发包调至 `0.065 s (15 Hz)`，显著降低 4 核争用；2. `calibrate_ground()` 透出 `last_calib_frames_used` 与 `last_calib_fallback`，并在 `Calibrated ...` 日志打印 `frames=%d, fallback=%s`。 |
+
+### 14.3 Round 7 本地验收数据（Windows 11, CPU ONNX, `--no_stl`）
+
+- **6/6 自动化测试套件全过**（Suite 1~3 经 `sitecustomize.py` 严格屏蔽 `torch / sugar_rl / sugar_il`）：
+  - `tests/test_sim2real_deployment.py`：**9/9 PASS**（`23.51 s`；`TC-11` 双进程闭环 `fsm_p99 = 4.56 ms, loop_p99 = 6.43 ms, ls_age_max = 0.0 ms, wd = 0`；`TC-12` 新增 **第 11 项**半蹲抬箱绕障护栏单测与 **第 12 项** 3 帧中值 `frames=3, fallback=False` 单测全过）
+  - `scripts/sim2real/orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: checked=14 ok=True`，`tracker p50/p99 = 1.490 / 2.651 ms`，`generator p50/p99/max = 17.84 / 18.98 / 19.03 ms`，`astar p50 = 1.184 ms`，`loop_compute p50/p99 = 3.368 / 5.357 ms`）
+  - `scripts/sim2real/build_g1_runner_bundle.py`：**PASS**（`23 files | 53.45 MiB`）
+  - `test_gemini335_onboard_perception.py`、`test_v35_omni_upgrade.py`、`test_mujoco_sim2sim.py`：**3/3 PASS**
+- **本地双进程 S4 (`rot90_clutter`, UDP + LIO + SHM, `noise_scale=1.0`, `action_delay_ms=12.0`, `--enable_avoidance --move_xy 1.0 -0.6`) 完整闭环实测**：
+  - 状态机：`PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND`（`3,577` 步 / `71.99 s`）
+  - 实时性 & GC：`FSM p50/p99/max = 4.50 / 9.19 / 16.04 ms`（**全程 0 步 ≥ 20 ms**）、`Loop p50/p99 = 7.35 / 14.11 ms`、`TX WD = 0/0`、`GC collections (gen0/1/2) = [3, 0, 0]`
+  - 避障与落点：`Confirmed World Obstacles = 4`、**`clutter_contact_substeps = 0`**、`max_obj_z = 0.741 m`、`final_c2_yaw_err_deg = 0.38°`
+
+### 14.4 Round 7 远程主机极简收口复测清单（请追加至 Section 15，勿改动 Section 1~14）
+
+> `R6-1 (S5)` 与 `R6-2 (S1)` 已在 Round 6 全量收口，本轮仅需验证离线门禁 + `S4` 收口 + `S2` 标定日志抽验（共 4~6 局即可）：
+
+| 编号 | 复测项 | 核心验收指标 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **R7-0** | 零 PyTorch 离线门禁 (`TC-01~TC-12` + `orin_check.py --mode all`) | `9/9 PASS`（含 `TC-12` 第 11 项半蹲抬箱护栏与第 12 项 3 帧标定元数据）+ `orin_check` 通过 | 必测 |
+| **R7-1** | **S4 `rot90_clutter` 原生 DDS（3~5 次）** | 核对 `obs == 4`、`clutter_contact_substeps == 0`、**抬箱起身无横滚翻倒**、搬运段 `Loop p99 < 20 ms` 且 `≥20 ms` 步数进一步下降、进入 `SAFE_STAND` | 必测（F7-1/2/3 收口） |
+| **R7-2** | **S2 `rot90` + `(+1.30°, +5.52°)` 倾角 + `c` 键标定（1 次抽验）** | 核对原生日志清晰打印 `frames=3, fallback=False`（或实际帧数/回退标志），且首按标定 + `SAFE_STAND` 无回归 | 抽验（F7-3） |
+| **实机/Orin** | `R1~R6`、`B1~B3`、Jetson Orin NX `trtexec` FP16 引擎编译 | 保持 **`PENDING_REAL`** | `PENDING_REAL` |
