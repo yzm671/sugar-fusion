@@ -3685,3 +3685,122 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 - 每个成功局均按 `VISION_TRACK → BLIND_FK_LOCK → RELEASE_HOLD → VISION_TRACK` 转换，只进入锁定一次。7 次放行时估计骨盆和箱心均达 0.68 / 0.56 m，前后仿真箱心也均 ≥0.56 m。S4-02 全部 1,521 个搬运步都在 `VISION_TRACK`，无 FK 锁定或起身放行。
 - S4 共 6,898 个锁定步，其中 6,196 步为高位真持箱，掌距 0.2998～0.3053 m。全部 8 局共 8,177 个锁定步，掌距 <0.235 m 或 >0.44 m 的步数为 0。全部搬运步中，估计高、真值低的异常为 **0/14,989**。
 - **本轮未复现空手误判持箱。** 原生 DDS 仿真没有自然触发连续 10 步异常掌距退出条件。异常退出和防止立即重新锁定由 TC-12 第 15 项覆盖，在线触发后的恢复行为仍需另行验证。
+
+---
+
+## 20. Round 10 原生 CycloneDDS 双进程手动启停验收
+
+> 2026-12-27 22:26～22:39（北京时间），测试提交 [`a6b7513`](https://github.com/yzm671/sugar-fusion/commit/a6b751332b8cf3fa896eb0842b25f2219283560a)。按[部署指南](REAL_ROBOT_SIM2REAL_DEPLOY_GUIDE.md)第 1、3.5 节执行。**手动启停及搬运 3/3 完成，持箱暂停后成功续搬。** 仍需关注蹲前触箱、暂停时的前移和独立包首测性能超限。
+
+| 项目 | 结果 | 证据 |
+| :--- | :--- | :--- |
+| R10-0 离线回归 | **9/9 PASS**，源码 `orin_check` **3/3 PASS** | TC-12 第 16～20 项全部通过。打包与校验通过，额外的解压包 `check` 为 **2/3 PASS**。 |
+| R10-1 搬距上限 | **PASS** | 9.00 m 请求在建立连接前被拒绝，退出码 1，网络系统调用 0 次。 |
+| R10-2 手动启停 | **3/3** | 早按 Enter 被拦截，等 `g` 期间无偷跑，放箱后自动锁站，按 `o` 后首个控制帧即进入阻尼。全部 3,747 步 Age 为 0，TX 看门狗 / 写失败合计 0 / 0。 |
+| 持箱暂停 | 抓握保持，**电机目标角仍变化** | 100 个暂停步都保持持箱，40 个仿真姿态均有双手接触。从暂停段首帧到末帧，箱心仍前移 15.05 cm。 |
+| 实机与 Orin NX | **`PENDING_REAL`** | R1～R6、B1～B3、Jetson Orin NX `trtexec` FP16 均未执行。 |
+
+**环境和运行方式**
+
+- i5-10210U（4 核 8 线程），WSL2 Ubuntu 22.04.5，Python 3.10.12，MuJoCo 3.5.0，ONNX Runtime 1.22.0 CPU，真实 `unitree_sdk2py 1.0.1`、`cyclonedds 0.10.2`。独立检出原提交，`torch / torchvision / torchaudio / sugar_rl / sugar_il` 均不可导入。使用内置 `box_spec.json`，未改源码，未加 DDS 适配。
+- 46 次电源采样均为插电最佳性能，测试后恢复原模式。`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 LP_NUM_THREADS=1`，渲染器实测为 llvmpipe。逐局核对主控、仿真桥和子进程环境。原版 TC-09 只在临时解压包的两个子进程（`preflight` 和 `--help`）内重设 OMP / MKL 为 2，外层保留 `OMP_THREAD_LIMIT=1` 和 `MKL_DOMAIN_NUM_THREADS=MKL_ALL=1`。另在四个变量均为 1 时独立复查了解压包。
+- 每局单独使用只含 `lo` 的网络命名空间。桥和主控均为原版 CLI，双方使用 `--dds_domain_id 1 --dds_interface lo`，共用 `/dev/shm/fusion-gemini335-r10.v1`。桥端 `--preset straight --seed 42 --transport dds --no_stl --noise_scale 1.0 --action_delay_ms 12.0 --max_sec 75 --summary_json /tmp/r10_truth.json`。主控 `--lowlevel_transport dds --camera_source shm --move_xy 0.90 0.0 --manual_start --ddim_steps 4 --max_sim_sec 70`。PTY 发送按键，未传 `--auto_enter_after_sec` 或 `--no_exit_prompt`。每局分别保存真值，退出后清理临时 SHM。
+
+### 20.1 R10-0 离线回归与独立包
+
+`python tests/test_sim2real_deployment.py` 首次执行 9/9 通过，24.007 s，无跳过。TC-08 闭环 723 步，落点误差 7.9 cm。TC-11 内部 UDP 双进程 325 步，FSM / Loop p99 为 7.80 / 12.16 ms，Age 最大 0 ms，TX WD=0，主动控制期间最低骨盆 0.451 m。
+
+| TC-12 | 通过的断言 |
+| :--- | :--- |
+| 16 整姿门禁 | 50 步提前接管及 20° 横滚接管均被拒，完成 125 步且直立后放行并记录围栏原点。 |
+| 17 手动启动和围栏 | 提前 `g` 和 3.20 m 搬距被拒。合法目标连续观察 30 步仍锁站，按 `g` 才启动。距原点 3.80 m 超过 3.50 m 围栏时软停，按 `p` 返回未就绪的搜索状态。 |
+| 18 三档温保 | 75 / 85 / 95 °C 阈值，用 78 / 87 / 96 °C 分别验证告警、软停和硬停，96 °C 写入 NPZ。 |
+| 19 堵转 | 瞬态 10 步不触发，正常运动清零。连续 25 步堵转后硬停，定位 SDK 3。 |
+| 20 Debug Mode | 模拟 MotionSwitcher 验证释放成功和超时拒绝。`lo` 走 `sim2sim_loopback_skip`，三局实际收到 `mode_machine=5`。真机运控释放待实测。 |
+
+原版 `python scripts/sim2real/orin_check.py --mode all --ddim_steps 4` 首测通过，输出 `Py3.8 AST: checked=14 ok=True`。三个 ONNX 均为 opset 16、`trt85_safe=True`。原版 `scripts/sim2real/build_g1_runner_bundle.py` 生成 23 项、53.46 MiB 的包，归档 SHA256 为 `9de5f691604e05eb4362cea200a58a89d3bcc3c9e4256816f2298c3d1f3316b5`。
+
+在源树外解压后，`SHA256SUMS` 22/22 通过，20 个打包输入与源码逐字节相同。`run_real.sh preflight` 的 AST 为 13/13，差异只有未分发的 `virtual_g1_sim_bridge.py`。通过 `bash -x` 配合 `--help` 核对 `session`、`session-clutter` 均默认携带 `--manual_start`，后者另带 `--enable_avoidance`。
+
+额外执行 `bash run_real.sh check --ddim_steps 4` 时首测超出 Loop Compute 14 ms 预算，随后交替复跑两组。以下为实测顺序，单位 ms。
+
+| 运行 | Tracker p50 / p99 | Generator p50 / p99 / max | A* p50 | Loop Compute p50 / p99 | 结果 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 源码首测 | 1.572 / 2.998 | 19.23 / 20.70 / 20.80 | 1.247 | 4.162 / 6.952 | PASS |
+| 解压包首测 | 1.600 / 3.260 | 18.55 / 20.53 / 20.57 | 1.252 | 4.261 / 18.355 | **FAIL** |
+| 源码复跑 1 | 1.670 / 2.874 | 19.75 / 21.18 / 21.22 | 1.656 | 4.683 / 6.868 | PASS |
+| 解压包复跑 1 | 1.528 / 2.879 | 18.20 / 19.44 / 19.46 | 1.250 | 4.217 / 5.897 | PASS |
+| 源码复跑 2 | 1.549 / 3.361 | 21.29 / 28.70 / 29.04 | 1.262 | 4.258 / 7.627 | PASS |
+| 解压包复跑 2 | 1.555 / 2.996 | 18.81 / 20.68 / 20.69 | 1.267 | 4.151 / 6.633 | PASS |
+
+解压包首次超限未在后两次复现，原因未定。以上为本机 CPU 检查，未测 Orin NX 推理性能。
+
+### 20.2 R10-1 搬距越界拒绝
+
+在隔离回环环境中执行 `python -u scripts/sim2real/deploy_g1_onboard.py --lowlevel_transport dds --dds_domain_id 1 --dds_interface lo --move_xy 9.0 0.0 --manual_start --no_exit_prompt`。原版 CLI 在第 2794 行抛出 `ValueError: Refusing --move_xy (9.0, 0.0): norm 9.00m exceeds max_move_dist_m=2.50m!`，退出码 1。未进入 `Connecting...`，`strace -f -e trace=network` 记录为空，确认在尝试连接前拦截。
+
+### 20.3 R10-2 手动门禁与放箱锁站
+
+从 `LowState synced` 计时。三局提前按 Enter 均打印 `[BLOCKED] PRE_HANGING ramp incomplete (40/125 steps, 1.7s left)`，继续保持 `PRE_HANGING`。第 125 个控制步均打印 `[READY] PRE_HANGING 2.5s ramp complete!`。首步从 t≈0 开始，因此提示实测约 2.48 s。第二次 Enter 均在 2.5 s 后，进入 `GROUND_VERIFY` 并自动通过地面校验。
+
+| 会话 | 提前 Enter s | READY s | 再次 Enter s | ARMED 等待 s / 步 | g 至首个搬运帧 ms | 自动 SAFE_STAND 至 o s / 步 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1-01 | 0.8018 | 2.4852 | 2.6261 | 4.0003 / 200 | 13.980 | 2.5014 / 125 |
+| S1-02 | 0.8011 | 2.4829 | 2.6234 | 4.0004 / 200 | 13.440 | 2.5020 / 126 |
+| S1-03 | 0.8006 | 2.4858 | 2.6273 | 4.0017 / 200 | 6.278 | 2.5002 / 126 |
+
+三局均打印 `[ARMED] Stand-locked & box ready`。等待的 600 步全部为 `SEARCH_AND_STAND`。以桥端渲染位姿在同版 MuJoCo 场景回放，等待的 240/240 个 20 Hz 样本均为双脚着地，脚底中心相对各局等待起点最大水平位移 0.92 mm，箱子未移动。按 `g` 后首个控制帧均转入 `CARRY_ACTIVE`。放箱后三局均打印 `Placement latched -> SAFE_STAND`，没有自动阻尼或再次起步。
+
+`analyze_run_npz.py` 的状态序列如下，括号内是按 NPZ 连续段复算的步数。
+
+- S1-01　`PRE_HANGING(132) → GROUND_VERIFY(2) → SEARCH_AND_STAND(282) → CARRY_ACTIVE(670) → SAFE_STAND(125) → DAMPING_HOLD(1)`
+- S1-02　`PRE_HANGING(132) → GROUND_VERIFY(2) → SEARCH_AND_STAND(285) → CARRY_ACTIVE(666) → SAFE_STAND(126) → DAMPING_HOLD(1)`
+- S1-03　`PRE_HANGING(132) → GROUND_VERIFY(2) → SEARCH_AND_STAND(290) → CARRY_ACTIVE(400) → PAUSED_STAND(100) → CARRY_ACTIVE(272) → SAFE_STAND(126) → DAMPING_HOLD(1)`
+
+**S1-03 持箱暂停。** 箱心 x=1.255 m、高 0.702 m 时按 `p`。两次 `p` 相隔 2.00045 s，idx 824～923 暂停，924 恢复。进入与恢复日志均为 `holding_box=True`，暂停期间 `BLIND_FK_LOCK` 和 `contact_intent=1` 均为 100/100，掌距 0.30084～0.30414 m。40/40 个姿态样本中双手均与箱体接触，箱心高 0.6685～0.7107 m，未掉箱，续搬后正常放箱。
+
+- 暂停段首末采样间，箱心沿 X 前移 15.05 cm，骨盆前移 13.18 cm。最后 0.5 s 箱心相对该窗口首帧的最大水平位移为 1.52 cm。
+- `pause_to_stand` 和 `_compute_pause_cmd_bfs` 固定高层抓握参考，TC-05～07 已验证该层。Tracker 仍逐帧输出 PD 目标，暂停 100 步的 SDK 15～28 目标均能在 DDS 抓包中匹配，218 包臂部 `kp` 均为正。SDK 18 的 `q_cmd_sdk` 峰峰值 0.448 rad，实测角峰峰值 0.419 rad。**抓握保持通过，若要求逐关节目标角完全不变，则不满足。**
+
+### 20.4 R10-2 阻尼切换和回环抓包
+
+在 `SAFE_STAND` 后等待约 2.5 s 按 `o`。三局的第一个后续控制帧即为 `DAMPING_HOLD`，退出原因为 `operator_o_key`。原生提示挂稳后按 Enter，实际保留约 2 s 再按 Enter 保存，三局均恢复了 PTY 设置。下表时间从 PTY 写键起算，首帧取 NPZ 的 `t_s`，首包取 `lo` 入站时间。两个计时点都早于终端阻尼提示。
+
+| 会话 | o 至阻尼帧 ms | o 至首个纯阻尼包 ms | 按键后、首帧前正 kp 包 | 阻尼包数 | 阻尼后异常包 | 均频 Hz | 间隔中位 / 最大 ms |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1-01 | 3.281 | 7.504 | 1 | 205 | 0 | 100.59 | 10.161 / 12.128 |
+| S1-02 | 14.085 | 16.950 | 2 | 204 | 0 | 99.68 | 10.298 / 11.400 |
+| S1-03 | 13.942 | 17.885 | 3 | 205 | 0 | 100.66 | 10.198 / 11.044 |
+
+被动采集回环入站 RTPS，按 Unitree IDL 解码，复核 CRC、原始字段和序号。共 8,864 个 LowCmd，三局均无序号缺口、重复或内核丢包。按键写入至下一控制帧开始前共 6 个正 `kp` 站立包。**从阻尼帧开始未再观察到正 `kp`，后续 614/614 包的 29 个关节均为 `kp=0, kd=8.0`，速度与力矩前馈均为 0。** 写键与状态切换之间仍有最多一个控制周期的等待。
+
+频率按首末纯阻尼包间隔与序号差计算。S1-01 搬运期、S1-03 阻尼期分别观测到系统时钟回拨约 595.07、537.39 ms。按 RTPS 序号和同步记录的系统时钟与单调时钟之差分段校正抓包时间。两次回拨均未落在按 `o` 到首个阻尼包之间。
+
+### 20.5 R10-2 黑匣子统计与仿真真值
+
+逐局运行 `analyze_run_npz.py <run.npz> --sim_truth <r10_truth.json>` 和 `--json`，6 份输出复算一致。三局状态新鲜度 `LowState Age` 的 p99 和最大值均为 0 ms，`TX Watchdog Trips / Write Fails` 每局 0 / 0，桥端 `rx_watchdog_latched=false`。无障碍场景确认障碍数和杂物接触均为 0。仿真 `motor_temp_max_c` 全为 0 °C，仅验证列存在，三档温保依靠离线注入验证。
+
+| 会话 | 步数 / 时长 s | FSM p99 ms | Loop p50 / p99 / max ms | 全程 ≥20 ms 步 | 搬运 p99 ms | 搬运 ≥20 ms / 步 | 规划请求 / 交付 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1-01 | 1212 / 24.23 | 8.215 | 5.947 / 13.187 / 30.167 | 2 | 10.276 | 0 / 670 | 28 / 28 |
+| S1-02 | 1212 / 24.23 | 11.050 | 6.062 / 16.403 / 22.625 | 2 | 17.820 | 2 / 666 | 28 / 28 |
+| S1-03 | 1323 / 26.45 | 10.000 | 6.245 / 15.272 / 25.474 | 3 | 16.261 | 3 / 672 | 29 / 29 |
+
+| 会话 | 异步视觉 p50 / p99 ms | 关节速度峰值 rad/s | 跟踪误差峰值 rad | 踝高频抖动 ° | 最小估计目标距离 cm / 最大接触意图 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| S1-01 | 9.941 / 118.282 | 2.829 | 1.731 | 0.103 | 0.42 / 1.00 |
+| S1-02 | 9.712 / 174.090 | 3.392 | 1.644 | 0.101 | 6.55 / 1.00 |
+| S1-03 | 10.827 / 190.768 | 4.060 | 1.647 | 0.124 | 1.47 / 1.00 |
+
+全程和 `CARRY_ACTIVE` 的 Loop p99 均 < 20 ms，FSM p99 均 < 14 ms。全程仍有 7/3,747 步 ≥20 ms，其中 S1-01 锁站 2 步，S1-02 和 S1-03 搬运分别 2 和 3 步。三局搬运合计 5/2,008 步。最慢一步为 S1-01 idx 1153，`read_ms / kin_vis_ms / compute_ms` 为 1.135 / 13.127 / 15.809 ms。
+
+骨盆高度采用 TC-11 的 `min_pelvis_z_active_m > 0.38 m`。第 3.5 节未单独规定落点数值，本轮借用第 7.2 节的 XY < 15 cm、C2 < 15° 作对照。按 `o` 前取锁站期最后一个姿态，最终值取仿真桥 `summary_json`。三局两种口径均达标。
+
+| 会话 | 蹲前最大位移 cm | 按 o 前 XY cm / C2 ° | 桥端最终 XY cm / C2 ° | 主动最低骨盆 m | 全程最低骨盆 m | 最高箱心 m |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1-01 | 5.44 | 1.66 / 7.13 | 1.66 / 7.13 | 0.4442 | 0.0968 | 0.7114 |
+| S1-02 | 2.12 | 10.02 / 1.15 | 9.44 / 1.33 | 0.4434 | 0.0926 | 0.7174 |
+| S1-03 | 3.06 | 2.18 / 9.75 | 2.18 / 9.75 | 0.4460 | 0.0912 | 0.7129 |
+
+- **接近箱子时仍有脚底接触。** 沿用第 19 节骨盆首次低于 0.62 m 前的水平位移口径。三局在仿真 11.352 / 11.502 / 11.602 s 分别采到右脚底接触箱子。按指南第 7.1 节 ≤4 cm 的附加参考线为 2/3，S1-01 超出 1.44 cm。姿态缓冲只读采样共 1,625 帧，序号连续。20 Hz 回放可能漏掉短时接触。
+- **区分锁站和按键后的阻尼阶段。** 三局在锁站观察期间箱子均未移动。虚拟吊架在落地后已释放，按 `o` 后纯阻尼导致机体下沉，全程骨盆最低值出现在此阶段。S1-02 在 26.402～26.552 s 采到右腿接触已放置的箱子，箱心相对按键前水平移动约 9.2 mm，因此评估放箱精度优先看按键前的 10.02 cm。
