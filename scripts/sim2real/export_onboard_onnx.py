@@ -670,6 +670,7 @@ def main() -> None:
     parser.add_argument("--out_dir", type=str, default=str(_FUSION_ROOT / "sim2real" / "models" / "v35b_onnx"))
     parser.add_argument("--opset", type=int, default=16)
     parser.add_argument("--ddim_steps", type=int, default=4)
+    parser.add_argument("--tracker_only", action="store_true", help="Export only tracker.onnx + tracker_meta.json (e.g. v3.5c delay-DR FT)")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -680,6 +681,9 @@ def main() -> None:
         % (t_res["audit"]["size_bytes"], t_res["audit"]["trt85_safe"], t_res["max_abs_err"]),
         flush=True,
     )
+    if args.tracker_only:
+        print("TRACKER-ONLY ONNX EXPORT & EQUIVALENCE CHECK PASSED -> %s" % out_dir, flush=True)
+        return
 
     print("=== Exporting v3.5b Generator (opset %d, DDIM=%d) ===" % (args.opset, args.ddim_steps), flush=True)
     g_res = export_generator_onnx(
