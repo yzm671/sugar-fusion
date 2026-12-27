@@ -3316,3 +3316,56 @@ Calibrated gemini335_calib.yaml (rpy=(1.25,5.52,0.00)deg, tilt=0.397deg, h=-5.2m
 | S4-05 | 45 | 2975/2975 | 0 | 18.493 | 11.981 | 18.897 / 32.772 | 24 | `SAFE_STAND` · 65.372 |
 
 S4 合并前 4/5 完成，3/5 同时满足单局条件。02 在举箱前失稳，箱心最高 0.1504 m。其余 4 局起身均越过 0.50 m，按 01、03、04、05 排列，落点 XY cm / C2 ° 分别为 20.92 / 4.62、5.14 / 3.31、22.00 / 2.70、18.05 / 5.64。S2 首按 `c` 成功，`frames=3, fallback=False`，标定窗口 18 步中 1 步 ≥20 ms。全程 / 搬运段 Loop p99 为 13.471 / 12.901 ms，31.595 s 进入 `SAFE_STAND`，落点 4.08 cm / 4.28°。标定文件已清理。
+
+---
+
+## 16. Round 8 开发机审核、100 Hz 错峰桥端降载与抬箱直立门禁加固（2026-12-27）
+
+> 对应审核对象：远程 Ubuntu 22.04 WSL2（`i5-10210U` 4 核、插电最佳性能、真实 `unitree_sdk2py 1.0.1` + `cyclonedds 0.10.2`、零 PyTorch、`--no_stl --noise_scale 1.0 --action_delay_ms 12.0`）在 `commit a169d46` 提交的 Section 15（Round 7 `acfb69c` 6 局对照 + Round 7b `d011142` 10 局原生 DDS 实测）。
+
+### 16.1 Round 7 / 7b 远程对照审核（关键 A/B 结论）
+
+- **已收口项目（`d011142`）**：
+  - **`R7-0` 离线门禁 (`PASS`)**：9/9 通过（`22.379 s`，含 `TC-12` 第 11～13 项），原版 `orin_check` 通过（`tracker p99 = 3.369 ms`、`generator p99/max = 23.75 / 23.83 ms`、`astar p50 = 1.285 ms`、`loop_compute p99 = 6.606 ms`）。
+  - **`R7-2` S2 标定 (`PASS`)**：首按 `c` 一次成功，原生日志清晰输出 `frames=3, fallback=False`，保存误差 `-0.0527° / +0.0034°`，落点 **`6.78 cm / 1.63°`**。
+  - **`R7-3` S5 暂停恢复 (`PASS`, 3/3)**：加入 `_tx_wake_evt` 即时唤醒后，3/3 恢复双向 **`0/1,509` 条 `kp>0` 漏包**，锁存后 **`0/9,006`** 个物理步施加非零增益。
+  - **降晃方向成立**：`LowState` 入站到包间隔 p99 从 `9.486 ms` 降至 **`3.556 ms`**，S1 / S2 / S4 全程踝部高频抖动分别下降 **`-6.2% / -11.3% / -9.4%`**（`0.1254° / 0.1343° / 0.1537°`），7 局 16,930 步 `LowState Age` 均为 `0.00 ms`。
+- **关键 A/B 根因暴露（为何 `acfb69c` 上 S4 达 `4/5`，而 `d011142` 反降为 `2/5` 且 S1 `Loop p99` 反升至 `20.930 ms`）**：
+  1. **4 核 CPU 下 500 Hz DDS `LowState` + 250 Hz 唤醒争用**：`d011142` 将仿真桥 `time.sleep` 从 `step_idx % 10 == 0`（50 Hz）提频至 `step_idx % 2 == 0`（250 Hz），同时保留每 2 ms（500 Hz）发布一次 DDS `LowState`。在 4 核 WSL2 上，500 Hz DDS 序列化与主控 RX 线程唤醒被彻底铺开并与 50 Hz Tracker / Generator / 20 Hz 渲染抢核，导致 `S2` 搬运 `Loop p99` 由 `12.901 ms`（`acfb69c`）涨至 `17.550 ms`（`d011142`），`S1` 搬运 `Loop p99` 涨至 `20.930 ms`，`S4` 通过率从 **`4/5`**（`acfb69c`，含 `seed=45` 2/2 零碰撞完成）跌至 **`2/5`**。
+  2. **`S4-02` 抬箱直立门禁在半起身中段过早放行**：Section 15.2 实测 `S4-02` 零杂物接触、最后 1 s `Loop max = 14.970 ms`，但在 `t=34.452~34.552 s` 骨盆仅升至 `0.617 m`、箱心仅 `0.449 m`（躯干仍前倾 ~20°）时触碰旧门槛（`0.62 m / 0.44 m`）提前失稳横滚（`-47.1°`），且旧版 `run.npz` 尚未记录 `_lift_stand_complete` / `_lift_rise_steps` / 估计箱高 / 绕障目标，无法逐帧复盘。
+
+### 16.2 Round 8 修复清单（已合入代码）
+
+| 编号 | 对应问题 | Round 8 修复内容（已合入代码） |
+| :--- | :--- | :--- |
+| **F8-1** | 4 核 CPU 上 500 Hz DDS `LowState` + 250 Hz 桥端唤醒造成抢核（`S1 Loop p99 = 20.930 ms`、`S2 Loop p99` 由 `12.90 -> 17.55 ms`、`S4` 由 `4/5 -> 2/5`） | **`scripts/sim2real/virtual_g1_sim_bridge.py`**：保持 500 Hz 物理仿真与 500 Hz `LowCmd` 轮询不变，将 `LowState` 发布与实时节拍统一改为 **100 Hz 错峰对齐（`step_idx % 5 == 0`，每 10 ms 一次）**——在 5 个物理子步完成后**立即**发布最新 `LowState`、随后进入 ~8.5 ms 休眠：<br>1. 相比 500 Hz 削减 **80%** DDS 序列化与主控 RX 唤醒开销，同时仍为 50 Hz 控制器的 2× 刷新率；<br>2. 消除旧版“先睡完再发旧状态”的发布等待，并让主控 ONNX Tracker 在仿真桥休眠窗口内错峰执行，大幅缓解 4 核争用。<br>3. 完整保留 `deploy_g1_onboard.py` 中已验证通过（S5 3/3）的 `_tx_wake_evt` 即时 TX 唤醒（真机 Orin NX 同样直接受益）。 |
+| **F8-2** | `S4-02` 在 `pelvis_z=0.617 m / box_z=0.449 m` 半起身阶段失稳横滚，且 `run.npz` 缺少抬箱门禁与绕障审计列（响应 Section 15.2 建议） | 1. **`scripts/sim2real/policy_runtime.py`**：将 `_lift_stand_complete` 直立门槛由 `pelvis_z >= 0.62 m, est_obj_z >= rest_z + 0.30 m (0.44 m)`（保底 55 步）抬高至 **`pelvis_z_m >= 0.68 m` 且 `est_obj_z_m >= rest_obj_z_m + 0.42 m (0.56 m)`**（保底 **`75` 步 / `1.5 s`**），确保彻底站直后再切入携箱绕障；同时暴露 `last_nav_detouring` 与 `last_nav_target_b`。<br>2. **`scripts/sim2real/deploy_g1_onboard.py`**：在 `run.npz` 中新增 6 列逐帧审计字段：`lift_stand_complete (int8)`、`lift_rise_steps (int16)`、`est_obj_z_m (float32)`、`pelvis_z_m (float32)`、`nav_detouring (int8)`、`nav_target_b (float32, (N,2))`。<br>3. **`tests/test_sim2real_deployment.py` (`TC-12` 第 11 项)**：新增 `S4-02` 半起身点位回归断言（`pelvis_z=0.62 m, est_obj_z=0.45 m` 必须保持 `_lift_stand_complete == False` 且 `det_mid == False`，直至 `0.70 m / 0.60 m` 方才放行）。 |
+
+### 16.3 Round 8 本地验收数据（Windows 11, CPU ONNX, `--no_stl`, 单线程 OMP/MKL/OpenBLAS）
+
+- **6/6 自动化测试套件全过**（Suite 1~3 经 `sitecustomize.py` 严格屏蔽 `torch / sugar_rl / sugar_il`）：
+  - `tests/test_sim2real_deployment.py`：**9/9 PASS**（`28.462 s`；`TC-08` `695` 步锁定 `err = 13.4 cm`；`TC-10` 标定 `res_tilt = 0.002°`；`TC-11` 双进程 `325` 步 `fsm_p99 = 5.05 ms`、`loop_p99 = 8.50 ms`、`wd = 0`；`TC-12` 全部 13 项含 `S4-02` 半起身点位锁止回归通过）
+  - `scripts/sim2real/orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: checked=14 ok=True`，3/3 `opset=16, trt85_safe=True`，`tracker p50/p99 = 1.860 / 2.466 ms`，`generator p50/p99/max = 18.51 / 23.90 / 24.13 ms`，`astar p50 = 1.149 ms`，`loop_compute p50/p99 = 3.956 / 6.657 ms`）
+  - `scripts/sim2real/build_g1_runner_bundle.py`：**PASS**（`23 files | 53.45 MiB | SHA256=6b3144c9...`）
+  - `test_gemini335_onboard_perception.py`、`test_v35_omni_upgrade.py`、`test_mujoco_sim2sim.py`：**3/3 PASS**
+- **本地双进程 S1（`straight`, seed=42, UDP+LIO+SHM, `noise_scale=1.0`, `action_delay_ms=12.0`）**：
+  - 顺利进入 `SAFE_STAND`（并稳定站立 `350` 步 / `7.0 s`），落点 **`6.27 cm / 5.82°`**，`max_obj_z = 0.693 m`，`min_pz_active = 0.444 m`；
+  - `FSM p50/p99 = 3.53 / 10.38 ms`，`Loop p50 = 5.75 ms`，`TX WD = 0/0`，`GC = [3, 0, 0]`；`SAFE_STAND` 腿/腰/臂高频抖动 `d2 = 0.0615° / 0.0458° / 0.0339°`；
+  - 新版抬箱门禁核验：`lift_stand_complete` 在 `idx=517`（`rise_steps = 43`、`pelvis_z_m = 0.682 m`、`est_obj_z_m = 0.638 m`）真正直立后才放行。
+- **本地双进程 S4（`rot90_clutter`, seed=43, UDP+LIO+SHM, `noise_scale=1.0`, `action_delay_ms=12.0`, `--enable_avoidance --move_xy 1.0 -0.6`）**：
+  - 状态机：`PRE_HANGING -> GROUND_VERIFY -> SEARCH_AND_STAND -> CARRY_ACTIVE -> SAFE_STAND`（`3,694` 步 / `73.98 s`，稳定站立 `522` 步 / `10.44 s`）；
+  - **实时性大幅提升**：`FSM p50/p99/max = 3.17 / 5.71 / 13.72 ms`（全程 0 步 ≥ 14 ms），**`Full Loop p50/p99 = 4.87 / 9.28 ms`**（较 Round 7 的 `7.35 / 14.11 ms` 降幅 **`-34%`**），**搬运段 `Loop p99 = 8.86 ms`**（≥20 ms 仅 `3/2,879` 步 = `0.10%`），`TX WD = 0/0`，`GC = [3, 0, 0]`；
+  - **避障与落点**：`Confirmed World Obstacles = 4`，**`clutter_contact_substeps = 0`**，**`final_err = 8.20 cm`**，**`c2_err = 0.84°`**，`max_obj_z = 0.711 m`，`min_pz_active = 0.442 m`；
+  - **6 项 NPZ 新审计字段全通过**：`keys_ok = True`，`lift_stand_complete` 在 `idx=1376`（`rise_steps = 44`、**`pelvis_z_m = 0.681 m`**、**`est_obj_z_m = 0.629 m`**）直立后放行，`nav_detouring` 活跃步数 `1,295`。
+  - *注*：Windows 11 默认 `15.6 ms` 系统时钟粒度下，10 ms 休眠偶发过睡导致本地 UDP `LowState Age p99 = 6.55~7.76 ms`；Linux（WSL2 Ubuntu / Orin NX）`clock_nanosleep` 精度 `< 0.05 ms`，100 Hz 发布可稳定在每 20 ms 控制拍提供 2 帧新 `LowState`，请以远程原生 DDS 实测为准。
+
+### 16.4 Round 8 远程主机极简收口复测清单（请追加至 Section 17，勿改动 Section 1~16）
+
+> `R7-2 (S2)` 与 `R7-3 (S5)` 已在 `d011142` 全量通过（本次未改标定与 TX 唤醒核心逻辑），本轮仅需验证离线门禁 + **S4 完整收口** + **S1 延迟回落复核**（共 6~7 局即可）：
+
+| 编号 | 复测项 | 核心验收指标 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **R8-0** | 零 PyTorch 离线门禁 (`TC-01~TC-12` + `orin_check.py --mode all --ddim_steps 4`) | `9/9 PASS`（含 `TC-12` 第 11 项 `S4-02` 半起身锁止回归）+ 原版 `orin_check` 通过 | 必测 |
+| **R8-1** | **S4 `rot90_clutter` 原生 DDS（3~5 局，覆盖 seed 42 与 45）** | 核对 `obs == 4`、`clutter_contact_substeps == 0`、**搬运段 `Loop p99 < 20 ms`**（确认 100 Hz 错峰桥端回血 4 核余量）、**起身零翻倒**并进入 `SAFE_STAND`；直接用 `run.npz` 新增列（`lift_stand_complete / lift_rise_steps / pelvis_z_m / est_obj_z_m / nav_detouring`）核对首次放行时是否已直立（`>= 0.68 m / 0.56 m`） | 必测（F8-1 + F8-2 收口） |
+| **R8-2** | **S1 `straight` 原生 DDS（1~2 局）** | 核对搬运段 `Loop p99` 由 `d011142` 的 `20.930 ms` 回落至 **`< 15~16 ms`**、`LowState Age == 0`、维持低踝部抖动并 `SAFE_STAND` | 必测（F8-1 延迟回落确认） |
+| **实机/Orin** | `R1~R6`、`B1~B3`、Jetson Orin NX `trtexec` FP16 引擎编译 | 保持 **`PENDING_REAL`** | `PENDING_REAL` |

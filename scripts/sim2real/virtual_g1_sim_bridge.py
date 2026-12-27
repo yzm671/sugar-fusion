@@ -663,18 +663,6 @@ def main() -> None:
             if args.max_sec > 0.0 and sim_t >= float(args.max_sec):
                 break
 
-            # Publish current 500 Hz LowState BEFORE polling LowCmd (strictly non-blocking, zero mutual wait!)
-            q_meas = mj_data.qpos[sdk_qpos_adrs].copy()
-            qd_meas = mj_data.qvel[sdk_dof_adrs].copy()
-            imu_q = mj_data.qpos[pel_q + 3 : pel_q + 7].copy()
-            imu_g = mj_data.qvel[pel_v + 3 : pel_v + 6].copy()
-            if float(args.imu_gyro_noise) > 0.0:
-                imu_g = imu_g + rng.normal(0.0, float(args.imu_gyro_noise), size=3)
-            transport.publish_lowstate(q_meas, qd_meas, imu_q, imu_g)
-            t_pub = time.perf_counter()
-            max_lowstate_dt_ms = max(max_lowstate_dt_ms, (t_pub - last_ls_pub_t) * 1000.0)
-            last_ls_pub_t = t_pub
-
             rx_cmds = transport.poll_lowcmd_all()
             now_m = time.monotonic()
             if rx_cmds:
@@ -764,11 +752,23 @@ def main() -> None:
                     flush=True,
                 )
 
-            # Smooth 4 ms (2-substep) real-time pacing instead of 20 ms burst-sleep:
-            # eliminates 0..20 ms LowState staleness + 0..20 ms LowCmd wait beat jitter that pushed
-            # dual-process closed-loop delay past 35 ms (into Tracker oscillation margin) while keeping CPU idle!
-            if step_idx % 2 == 0:
-                next_tick += 2.0 * sim_dt
+            # Balanced 10 ms (5-substep / 100 Hz) real-time pacing aligned with 100 Hz LowState publish:
+            # Publish fresh LowState IMMEDIATELY after 5 physics substeps (BEFORE sleeping ~8.5 ms), so:
+            #  1) DDS serialization & RX-thread wakeups drop 80% vs 500 Hz on 4-core CPUs;
+            #  2) Controller ONNX Tracker executes while bridge is asleep (minimal 4-core CPU overlap);
+            #  3) Fresh LowCmd arrives during bridge sleep and is applied immediately upon wakeup!
+            if step_idx % 5 == 0:
+                q_meas = mj_data.qpos[sdk_qpos_adrs].copy()
+                qd_meas = mj_data.qvel[sdk_dof_adrs].copy()
+                imu_q = mj_data.qpos[pel_q + 3 : pel_q + 7].copy()
+                imu_g = mj_data.qvel[pel_v + 3 : pel_v + 6].copy()
+                if float(args.imu_gyro_noise) > 0.0:
+                    imu_g = imu_g + rng.normal(0.0, float(args.imu_gyro_noise), size=3)
+                transport.publish_lowstate(q_meas, qd_meas, imu_q, imu_g)
+                t_pub = time.perf_counter()
+                max_lowstate_dt_ms = max(max_lowstate_dt_ms, (t_pub - last_ls_pub_t) * 1000.0)
+                last_ls_pub_t = t_pub
+                next_tick += 5.0 * sim_dt
                 rem = next_tick - time.perf_counter()
                 if rem > 0.0:
                     time.sleep(rem)

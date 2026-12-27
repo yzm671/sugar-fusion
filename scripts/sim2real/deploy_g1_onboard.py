@@ -1736,6 +1736,12 @@ class OnboardSessionFSM:
             "vision_ms": [],
             "lowstate_age_ms": [],
             "known_obstacles": [],
+            "lift_stand_complete": [],
+            "lift_rise_steps": [],
+            "est_obj_z_m": [],
+            "pelvis_z_m": [],
+            "nav_detouring": [],
+            "nav_target_b": [],
         }
         self._pending_loop_total_ms: float = 0.0
         self._pending_read_ms: float = 0.0
@@ -2201,7 +2207,16 @@ class OnboardSessionFSM:
             self.fault_reason = s_res.fault_reason
             self.runtime.planner.cancel()
 
-        self._record(lowstate, s_res, fused.tracker_obj_pos_b, rt_out.goal_dist_xy_m, rt_out.contact_intent, t0)
+        self._record(
+            lowstate,
+            s_res,
+            fused.tracker_obj_pos_b,
+            rt_out.goal_dist_xy_m,
+            rt_out.contact_intent,
+            t0,
+            est_obj_z_m=float(fused.est_obj_z_above_floor_m),
+            pelvis_z_m=float(kin.pelvis_height_above_floor_m),
+        )
         return s_res
 
     def _record(
@@ -2212,6 +2227,9 @@ class OnboardSessionFSM:
         gdist: float,
         contact: float,
         t0: float,
+        *,
+        est_obj_z_m: float = 0.0,
+        pelvis_z_m: float = 0.0,
     ) -> None:
         self.log_rows["t_s"].append(float(lowstate.timestamp_s))
         self.log_rows["fsm_state"].append(str(self.state))
@@ -2228,6 +2246,12 @@ class OnboardSessionFSM:
         self.log_rows["vision_ms"].append(float(self._pending_vision_ms))
         self.log_rows["lowstate_age_ms"].append(float(lowstate.age_ms))
         self.log_rows["known_obstacles"].append(len(self.get_confirmed_obstacles_w()))
+        self.log_rows["lift_stand_complete"].append(1 if bool(getattr(self.runtime, "_lift_stand_complete", False)) else 0)
+        self.log_rows["lift_rise_steps"].append(int(getattr(self.runtime, "_lift_rise_steps", 0)))
+        self.log_rows["est_obj_z_m"].append(float(est_obj_z_m))
+        self.log_rows["pelvis_z_m"].append(float(pelvis_z_m))
+        self.log_rows["nav_detouring"].append(1 if bool(getattr(self.runtime, "last_nav_detouring", False)) else 0)
+        self.log_rows["nav_target_b"].append(np.asarray(getattr(self.runtime, "last_nav_target_b", np.zeros(2)), dtype=np.float32).reshape(2))
 
     def save_run_npz(self, out_path: Path) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2248,6 +2272,12 @@ class OnboardSessionFSM:
             vision_ms=np.asarray(self.log_rows["vision_ms"], dtype=np.float32),
             lowstate_age_ms=np.asarray(self.log_rows["lowstate_age_ms"], dtype=np.float32),
             known_obstacles=np.asarray(self.log_rows["known_obstacles"], dtype=np.int32),
+            lift_stand_complete=np.asarray(self.log_rows["lift_stand_complete"], dtype=np.int8),
+            lift_rise_steps=np.asarray(self.log_rows["lift_rise_steps"], dtype=np.int16),
+            est_obj_z_m=np.asarray(self.log_rows["est_obj_z_m"], dtype=np.float32),
+            pelvis_z_m=np.asarray(self.log_rows["pelvis_z_m"], dtype=np.float32),
+            nav_detouring=np.asarray(self.log_rows["nav_detouring"], dtype=np.int8),
+            nav_target_b=np.asarray(self.log_rows["nav_target_b"], dtype=np.float32),
             fault_reason=np.asarray(self.fault_reason),
             planner_req=np.asarray(self.runtime.planner.req_count, dtype=np.int32),
             planner_delivered=np.asarray(self.runtime.planner.delivered_count, dtype=np.int32),

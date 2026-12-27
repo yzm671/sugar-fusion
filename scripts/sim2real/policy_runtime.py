@@ -483,6 +483,8 @@ class PolicyRuntime:
         self._nav_obs_count: int = 0
         self._nav_last_replan_step: int = -100
         self._active_empty_avoid_pose_b: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self.last_nav_detouring: bool = False
+        self.last_nav_target_b: np.ndarray = np.zeros(2, dtype=np.float32)
 
     def _bfs_cmd_to_pol(self, cmd_bfs: np.ndarray) -> np.ndarray:
         out = np.empty(36, dtype=np.float32)
@@ -714,7 +716,7 @@ class PolicyRuntime:
             self.has_lifted_box
             and (
                 self._lift_stand_complete
-                or (float(inp.pelvis_z_m) >= 0.62 and float(inp.est_obj_z_m) >= float(self.cfg.rest_obj_z_m) + 0.30)
+                or (float(inp.pelvis_z_m) >= 0.68 and float(inp.est_obj_z_m) >= float(self.cfg.rest_obj_z_m) + 0.42)
             )
         )
         if carry_ready:
@@ -875,6 +877,9 @@ class PolicyRuntime:
         if self.generator.c2_canonicalize_obj and float(o6_out[0]) < 0.0:
             o6_out = -o6_out
         t6_out = _quat_to_6d_col_np(t_ori_b)
+
+        self.last_nav_detouring = bool(is_detouring)
+        self.last_nav_target_b = np.asarray(t_pos_b[:2], dtype=np.float32).copy()
 
         return (
             {
@@ -1196,8 +1201,8 @@ class PolicyRuntime:
         elif not self._lift_stand_complete:
             self._lift_rise_steps += 1
             if (
-                (float(inp.pelvis_z_m) >= 0.62 and float(inp.est_obj_z_m) >= float(self.cfg.rest_obj_z_m) + 0.30)
-                or self._lift_rise_steps >= 55
+                (float(inp.pelvis_z_m) >= 0.68 and float(inp.est_obj_z_m) >= float(self.cfg.rest_obj_z_m) + 0.42)
+                or self._lift_rise_steps >= 75
             ):
                 self._lift_stand_complete = True
         est_box_w = inp.T_W_torso[:3, :3] @ inp.obj_pos_b + inp.T_W_torso[:3, 3]

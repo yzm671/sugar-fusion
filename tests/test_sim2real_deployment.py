@@ -1117,6 +1117,32 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertFalse(det_squat)
         self.assertNotEqual(rt_s4._nav_phase, "carry")
 
+        # Round 7 S4-02 regression: mid-rise (`pelvis_z=0.62, est_obj_z=0.45`, still leaning forward ~20 deg)
+        # MUST keep `_lift_stand_complete=False` until truly upright (`>= 0.68 m / >= 0.56 m`)!
+        T_north_mid = T_north.copy()
+        T_north_mid[2, 3] = 0.62
+        inp_midrise = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=T_north_mid,
+            obj_pos_b=np.array([0.36, 0.0, -0.17]),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.array([0.36, 0.0, -0.17]),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.45,
+            est_obj_speed_mps=0.05,
+            pelvis_z_m=0.62,
+            max_ankle_z_m=0.04,
+            fusion_state="BLIND_FK_LOCK",
+            obstacles_w=obs_s4,
+        )
+        rt_s4.step(inp_midrise, active_carry=False)
+        self.assertFalse(rt_s4._lift_stand_complete)
+        _, det_mid = rt_s4._build_generator_inputs(inp_midrise, inp_midrise.gen_obj_pos_b, inp_midrise.gen_obj_quat_b)
+        self.assertFalse(det_mid)
+
         T_north_up = T_north.copy()
         T_north_up[2, 3] = 0.72
         inp_upright = RuntimeStepInput(
@@ -1131,7 +1157,7 @@ class TestSim2RealDeployment(unittest.TestCase):
             gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
             est_obj_z_m=0.60,
             est_obj_speed_mps=0.05,
-            pelvis_z_m=0.68,
+            pelvis_z_m=0.70,
             max_ankle_z_m=0.04,
             fusion_state="BLIND_FK_LOCK",
             obstacles_w=obs_s4,
