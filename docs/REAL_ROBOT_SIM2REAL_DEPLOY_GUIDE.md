@@ -2,7 +2,7 @@
 
 > **文档定位**：本手册面向**实机部署控制主机 / 机载 Jetson Orin NX（PC2）/ 协作部署代理**，提供从代码拉取、自校验打包、传感器空测、龙门架悬空测试、在线标定、落地站立延迟体检、无障碍搬箱（`R1~R6`）到软障碍避障（`B1~B3`）以及后续 `v3.5c` 延迟微调权重无缝热替换的**完整端到端 SOP**。
 >
-> **基线代码版本**：分支 `v2-speed-opt`，Round 9 已在原生 `unitree_sdk2py 1.0.1 + cyclonedds 0.10.2` 双进程 Sim2Sim 完成全面收口（离线 9/9 PASS、`S1 3/3`、`S2 3/3`、`S4 4/5` 零碰撞零踢箱、`S5 10/10` 双向零 `kp>0` 漏包，详见 [TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md) Section 13~19）。
+> **基线代码与权重版本**：分支 `v2-speed-opt`；**`sim2real/models/v35b_onnx/tracker.onnx` 已热替换为 `v3.5c` 延迟 DR 微调版**（`0/20/40 ms` 动作延迟 + `40/60 ms` 相机延迟 @ 25 Hz ZOH，SHA256 `9683697b...16f231`，零改动兼容原冻结 `Generator`）。Round 9~10 已在原生 `unitree_sdk2py 1.0.1 + cyclonedds 0.10.2` 双进程 Sim2Sim 完成全面收口（离线 9/9 PASS、`S1 3/3`、`S2 3/3`、`S4 4/5`、`S5 10/10`、Round 10 手动启停 `3/3`；`v3.5c` A/B 多延迟 `0~40 ms` 通关率 `8/8 (100%)`，实景噪声 `S1@30ms` 落点 `8.4 cm / 0.3°`、`S4@12ms` 落点 `7.7 cm / 1.1°` 零碰撞，详见 [TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md) Section 13~20）。
 >
 > **严禁跳步**：本文档阶段 0 → 阶段 5 必须**按顺序逐级解锁**；任一门禁未通过时严禁进入下一阶段。
 
@@ -385,9 +385,9 @@ EOF
 | 室内灯光下检不出纸箱或置信度 `< 0.4` | 实际纸箱表面色温/反光偏离 `CARDBOARD_COLOR_PRIOR` | 空场测试可先将 `use_rgb_prior: false` 验证纯几何检测；避障前采集实景 RGB 校准颜色阈值 |
 | `Loop p99 > 20 ms` | CPU 被后台服务抢占或未设置单线程环境变量 | 强制 `export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`，关闭无关可视化/录屏进程，切 Orin NX `nvpmodel -m 0` + `jetson_clocks` |
 
-### 9.3 服务端 `v3.5c` 延迟 DR 微调权重热替换流程（零代码改动）
+### 9.3 服务端 `v3.5c` 延迟 DR 微调权重说明与后续热替换流程（零代码改动）
 
-当 GPU 服务器跑完 [scripts/server/run_v3_5c_delay_dr_tracker.sh](../scripts/server/run_v3_5c_delay_dr_tracker.sh) 并经本地 Sim2Sim 验收通过后，升级到实机 PC2 仅需 **3 步**（无需修改任何部署代码、也无需重训 Generator）：
+当前仓库 `sim2real/models/v35b_onnx/tracker.onnx`（SHA256 前缀 `9683697b`）**已内置 `v3.5c` 延迟 DR 微调权重**（`TRK_ENVS=2048` 601 iters，动作延迟 `0/20/40 ms` + 相机延迟 `40/60 ms` @ 25 Hz ZOH，实景 `30 ms` 高延迟下由 `v3.5b` 侧翻提升为 `8.4 cm / 0.3°` 稳过 `SAFE_STAND`）。后续如需继续热替换新版 Tracker，仅需 **3 步**（无需修改任何部署代码、也无需重训 Generator）：
 1. 备份旧权重并将新版 `tracker.onnx` 与 `tracker_meta.json` 覆盖到 `sim2real/models/v35b_onnx/`；
 2. 重新执行 `bash run_real.sh preflight && bash run_real.sh check --ddim_steps 4`（及重新 `build_g1_runner_bundle.py` 更新 `SHA256SUMS` 并用 `trtexec` 复编 `tracker_fp16.engine`）；
 3. 直接从阶段 3（`R3` 落地站立）开始复测，对比换权重前后的 `Ankle High-Freq Jitter` 与 `SAFE_STAND` 腿/腰/臂 `d2` 抖动指标。
@@ -396,7 +396,7 @@ EOF
 
 ## 10. 实机测试结果回传规范
 
-请将实机测试结果**追加**到 [docs/TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md) 的 **Section 20**（勿改动 Section 1~19），包含：
+请将实机测试结果**追加**到 [docs/TEST_RESULTS_REPORT.md](./TEST_RESULTS_REPORT.md) 的 **Section 21**（勿改动 Section 1~20），包含：
 1. PC2 实际环境（JetPack / Python / `onnxruntime` / `unitree_sdk2py` / `cyclonedds` / `TensorRT` / `pyorbbecsdk2` 版本与相机取流方式 `shm` 或 `orbbec`）；
 2. `orin_check.py` 与 3 个 `trtexec --fp16` GPU 实测耗时；
 3. `R1 ~ R6`（及可选 `B1 ~ B3`）每局的 `analyze_run_npz.py` 表格、新增 8 列审计摘要、实际卷尺落点误差，以及任何现场异常现象（如站立晃动频率、光照漏检、箱体打滑等）；
