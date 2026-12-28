@@ -3887,3 +3887,14 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 - `analyze_run_npz.py` 两局 LowState Age p99 / max 均为 0 / 0 ms，TX WD 均为 0/0，RX 未锁存。按键至首阻尼包间分别有 0 / 2 条非零 kp 指令。自首阻尼包起分别 203 / 204 包，29 路均为 `kp=0, kd=8.0`，无异常回跳。阻尼后桥端最终 XY / C2 分别为 9.52 cm / 4.78°、7.27 cm / 3.45°。
 - 原版 `build_g1_runner_bundle.py` 生成 `sim2real/dist/fusion-g1-runner-v35b.tar.gz`，**SHA-256** `ca02306cb74f1ba45a1c4bba85d56660003d8589c5236d68e29083b5f4c10d92`。清单 22/22，`tracker.onnx` 与 21.1 的 v3.5c 指纹一致，默认 `--manual_start`。源树外 `preflight`、`check` 通过。原包直接跑全套为 7/9，缺 TC-08、TC-11 的仿真依赖。在独立测试副本补入本提交的 `scripts/sim2sim/{__init__,scene_builder}.py`、`scripts/sim2real/virtual_g1_sim_bridge.py` 和 `sim2real/assets/CarryBoxUnified/box_spec.json` 后 9/9，原包未改。
 - 本轮仅复核空场仿真，未重测 S4。PC2 尚未接入，机载阶段 0、Orin NX `trtexec` FP16、实机 R1～R6 和 B1～B3 均为 `PENDING_REAL`。
+
+**同版独立复测（2026-12-28，`a77e9f0`，电池供电）。** 当前 i5-10210U / WSL2 环境，沿用上述零 PyTorch、单线程与原生 DDS 参数。原电源模式直跑 7/9（TC-03/04 期望搬运时处于 `SAFE_STAND`，TC-09 超预算）。切至 Windows 最佳性能后，未改代码、未重定向 stdin，直跑 **9/9 PASS**，含 TC-11 与 TC-12 的 `[ARMED]` 去抖回归。TC-08 落点 8.7 cm。
+
+| seed | 等待 / 首按 g 到起运日志 | 蹲前位移 / 最小脚底间隙 cm | 起箱前位移 cm | 按 o 前 XY cm / C2 ° | Loop p99 全程 / 搬运 ms | 按 o 至首阻尼包 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 42 | 4.002 s / 7.05 ms | 0.00 / 11.17 | 3.38 | 8.97 / 2.39 | 31.465 / 31.365 | 5.056 |
+| 43 | 4.002 s / 19.48 ms | 0.00 / 5.68 | 3.19 | 7.10 / 3.60 | 34.028 / 35.244 | 1.599 |
+
+- **首按起运、自动锁站和阻尼切换 2/2，时延未达标。** 两局均无撤防，20 Hz 共 1,060 帧，蹲前均未见踢箱。`SAFE_STAND` 约 3 s 后按 `o`，至首阻尼包前分别有 1 / 0 条非零 kp，随后各 204 包均为 29 路 `kp=0, kd=8.0`。seed 42 阻尼后约 0.45、0.55 s 各一帧出现右膝和髋部与箱体接触。
+- 两局搬运段 ≥20 ms 分别 23 / 30 步。LowState 时间戳重复 5 / 2 步，Age p99 均为 0 ms，最大 25.105 / 22.083 ms。TX WD 均 0/0，RX 未锁存。
+- 重建 `fusion-g1-runner-v35b.tar.gz` 的 SHA-256 为 `981a2bec00641683b4daebaf85f82ce918cad3f9f2d001915716583e0851e66b`，清单 22/22、v3.5c 权重、默认 `--manual_start`、源树外 `preflight` 和 `check` 均通过。未测 S4。PC2 未连通，未分发，阶段 0、Orin NX FP16、R1～R6 与 B1～B3 仍为 `PENDING_REAL`。
