@@ -4136,3 +4136,36 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 - `R5`（`90°` 横向箱与斜向目标）：`PENDING_REAL`
 - `R6`（持箱 `p` 锁臂暂停续搬与换位重捕）：`PENDING_REAL`
 - `B1` ~ `B3`（Stage B 杂物避障）：`PENDING_REAL`
+
+---
+
+## 25. 面向实机 Section 24 `R4` 阻塞项（P0-4 / P1-5 / P1-6）的纯代码修复与回归（2026-12-28）
+
+> 本次修复**纯代码完成、无需重训或微调权重**，沿用 `v3.5c` 延迟 DR 微调版 `tracker.onnx`（SHA-256 保持 `9683697b77140235e5374cae15fe08699797a6ce9d77e863ba612fb3e616f231` 不变），末端保持 Unitree G1 原厂橡胶手基线。
+
+### 25.1 逐项根因修复清单
+
+1. **`P0-4`（头部 Mid-360S `+0.41618 m` 杆臂扣除 + 地面 `z_W=0` 零点对齐 + 视觉时间戳严格配对）**（`scripts/sim2real/deploy_g1_onboard.py`、`docs/REAL_ROBOT_SIM2REAL_DEPLOY_GUIDE.md`）：
+   - **杆臂扣除**：在 `FastLioUdpReceiver.drain()` 中，针对真机 68 字节 `GLIO` 数据（默认启用 `lever_arm_in_torso = URDF_MID360_POS_TORSO = [0.00028, 0.00003, 0.41618] m`，`R4 #2` 53° 深蹲实测吻合 `< 6 mm`；Sim2Sim 56 字节直传 `torso_link` 保持 `apply_lever_arm_on_56b=False` 不受影响），收到新 LIO 包时先做 `R_x(π)` 倒装共轭，再采用俯仰/横滚不变的 `R_err = T_base[:3,:3] @ R_torso_imu.T` 提取航向偏置得到 50 Hz 融合躯干姿态 `R_W_torso`，并严格执行 `p_W_torso = p_W_mid - R_W_torso @ URDF_MID360_POS_TORSO` 扣除头部杆臂后再做速度和外推（彻底消除深蹲期间假前冲速度与 `33.8 cm` 目标距离塌缩）。
+   - **地面 `z_W = 0` 零点对齐**：当传入 50 Hz `torso_z_fk_m = -kin.z_floor_in_g_torso` 时，强制 `T_W_torso[2, 3] = torso_z_fk_m`，彻底解决真机 FAST-LIO2 头部零点（`z_W_lio=0`）与地面目标 `target_pos_w[2] = rest_center_z_m = 0.14 m`、`BoxPoseFusionFSM` `force_ground_z=True` 及 `DepthBoxEstimator` 之间的 `~79 cm` 垂向基准错位，同时消除深蹲期间 `est_obj_z_m` 上漂至 `0.265 m` 的伪影。
+   - **视觉帧与躯干姿态严格时间配对**：将主控向隔离视觉子进程推送的 `"state"` 频率从 `15 Hz`（`65 ms` 节流）提升至 `~30 Hz`（`32 ms`，附带墙钟时间戳 `t_wall_s`），并在 `_vision_worker_proc` 内新增 `state_hist` 40 帧滑窗，按 `frame.timestamp_s` 对 `R_g_torso`、`z_floor_in_g_torso` 与 `T_W_torso` 执行 SLERP 线性插值配对 `kin_lite`（配合主循环 `PoseHistoryBuffer.lookup(frame_ts_s)`），避免深蹲快速俯仰时把当前躯干姿态与旧深度帧混配。
+2. **`P1-5`（深蹲近景满屏深度图 `vision_ms` 13~23 倍加速）**（`scripts/sim2real/depth_box_perception.py`）：
+   - **根因定位**：`848×480` 近景深蹲时箱体占满视野（`~15,000` 个工作区点），原 `cKDTree.sparse_distance_matrix` 在密集点云上产生 `100 万+` 条 COO 稀疏边（单帧吃掉 `107~200+ ms`），叠加 `_fit_known_box_xy` 的 `(90, 1740)` 百分位排序（`33 ms`）与 `_filter_self_arms_in_torso` 的 3D 广播临时张量（`21 ms`），共同在 Orin NX 上推高至 `138~369 ms`。
+   - **优化方案**：
+     1. 工作区预过滤合并为单次 `R_gt_opt` 矩阵乘，并在近景超密时采用向上取整步长上限 `<= 4000` 点（远距 `< 2000` 点完全不丢点）；
+     2. `_filter_self_arms_in_torso` 改为逐球原地收缩活跃掩码（消除 `(N, K, 3)` 内存膨胀）；
+     3. `_pick_best_cluster_3d` 与 `_extract_non_box_obstacles_b` 在 `cKDTree` 前引入 **3D/2D 体素网格去重聚合**（`2.0 cm / 3.5 cm` 体素质心聚类后通过 `vox_labels[inv_idx]` 映射回原始精确坐标），将近景图边数压降 200+ 倍（`107 ms → ~2 ms`）；
+     4. `_fit_known_box_xy` 在旋转卡壳与 90° 搜索前保留边界点并上限采样至 `<= 320` 点，同时以纯 NumPy Andrew 单调链替换 2D `ConvexHull` 消除每次调用的 `qhull / mkstemp` 磁盘开销。
+   - **本机 `848×480` 深蹲近景压测对比**：
+     - `50°` 深蹲贴近箱体（`x=0.45 m`）：**`180.72 ms → 13.24 ms`**（`p95=15.22 ms`, `max=15.88 ms`，提速 **13.6×**，精度差异 `< 3 mm`）；
+     - 满屏近景最坏情况（`0.55 m` 全屏有效深度）：**`286.81 ms → 12.21 ms`**（`p95=13.57 ms`, `max=14.34 ms`，提速 **23.5×**）。
+3. **`P1-6`（`GROUND_VERIFY` LIO 断流节流告警）**（`scripts/sim2real/deploy_g1_onboard.py`）：
+   - 在 `GROUND_VERIFY` 状态下当 `lio_age_ms > lio_timeout_ms` 且地面校验已通过或等待超过 `0.5 s` 时，每 `2.0 s` 节流打印 `[WAIT] LIO offline (age=...ms > ...ms, ground_ok=..., wait=...s); check livox/fastlio_udp_bridge on UDP 28510.`，彻底消除 `livox` 静默退出导致的“无提示卡死”误判。
+
+### 25.2 本机严格零 PyTorch 回归验证结果
+
+- **`P0-4` 60° 俯仰杆臂不变性专项验证**（68B `GLIO` + `inverted_roll_pi=True`，`yaw=+25°`，`pitch=0° → 60° → 0°` 全程扫描）：`p_W_torso` 最大漂移 **`0.0000 mm`**、`goal_dist_xy`（`0.90 m` 静止箱）最大漂移 **`0.0000 mm`**（远优于 `< 1 cm` 门禁）；零点 `z_mid=0` 下地面对齐 `T_W_torso[2, 3] = 0.7900 m` 精确无误。
+- `tests/test_sim2real_deployment.py`：**9/9 PASS**（`30.38 s`，含新增 `TC-12` 第 24 项 60° 俯仰杆臂不变性与零点地面 Z 对齐、第 25 项 `848×480` 深蹲近景 `< 50 ms` 基准、第 26 项 `GROUND_VERIFY` LIO 断流告警与恢复）；`TC-08` 落点 `4.2 cm`，`TC-11` 双进程 `fsm_p99=5.65 ms / loop_p99=8.65 ms / ls_age_max=8.2 ms / wd=0`。
+- `orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: checked=14 ok=True`，`tracker_p99=2.775 ms`、`generator_max=20.03 ms`、`loop_compute_p99=5.243 ms`，3 个 ONNX 均为 `opset=16 / trt85_safe=True`）。
+- 本地 Stage A 空场双进程 `--manual_start` 完整搬箱回归：`PRE_HANGING → GROUND_VERIFY → SEARCH_AND_STAND [ARMED 3.0s] → CARRY_ACTIVE → SAFE_STAND [2.0s] → DAMPING_HOLD`（`operator_o_key`，零 `LocoClient.Damp()` / `SelectMode("ai")` 回退），`FSM p99=5.23 ms`、`Loop p99=7.51 ms`（`max=18.17 ms`，`0` 步 ≥20 ms）、`Async Vision p50/p99=8.14/15.04 ms`、`LowState Age p99=0.00 ms`、`TX WD=0/0`、`Min Carry Goal Dist=4.4 cm`。
+- **实机待复测项（`PENDING_REAL`）**：PC2 拉取新提交重新打包后，直接复测 **`R4` 空场 `0°` 正摆直行 `0.90 m` 搬箱**（重点核对深蹲期 `goal_dist_xy_m` 稳定无 `33 cm` 塌缩、`est_obj_z_m` 稳定在 `~0.14 m`、近景 `vision_ms < 50 ms` 及完整起箱→搬运→落箱 `SAFE_STAND`），通过后按规范推进 `R5` / `R6` 与 Stage B。

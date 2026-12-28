@@ -66,6 +66,7 @@ from scripts.sim2real.gemini335_camera import (  # noqa: E402
 from scripts.sim2real.kinematics_np import (  # noqa: E402
     G1NumpyKinematics,
     OnboardKinematicsState,
+    URDF_MID360_POS_TORSO,
     make_se3,
     quat_to_rotmat_np,
     rotmat_to_quat_np,
@@ -341,6 +342,8 @@ def _vision_worker_proc(
         use_process_for_orbbec=False,
     )
     latest_state: Optional[Tuple[Any, ...]] = None
+    # Short 50 Hz history `(t_wall_s, R_gt, z_fl, arm_sp, T_W_torso)` for exact camera capture-time kin pairing (`P0-4`)
+    state_hist: Deque[Tuple[float, np.ndarray, float, np.ndarray, Optional[np.ndarray]]] = deque(maxlen=40)
     last_work_t = 0.0
     try:
         conn.send(("ready", True, ""))
@@ -355,8 +358,8 @@ def _vision_worker_proc(
         while True:
             do_calib_kin: Optional[Any] = None
             got_stop = False
-            # Block briefly if idle, otherwise non-blocking drain keeping only the freshest state
-            wait_t = 0.015 if (latest_state is None or latest_state[0] == "idle") else 0.002
+            # Block briefly if idle, otherwise poll up to 10 ms (wakes immediately on Pipe arrival!) keeping freshest state
+            wait_t = 0.015 if (latest_state is None or latest_state[0] == "idle") else 0.010
             if conn.poll(wait_t):
                 while True:
                     try:
@@ -376,6 +379,9 @@ def _vision_worker_proc(
                         )
                     elif tag == "state":
                         latest_state = msg[1:]
+                        t_st_w = float(msg[10]) if len(msg) >= 11 else 0.0
+                        if t_st_w > 0.0:
+                            state_hist.append((t_st_w, msg[2], float(msg[3]), msg[4], msg[5]))
                     if not conn.poll(0.0):
                         break
             if got_stop:
@@ -406,7 +412,7 @@ def _vision_worker_proc(
 
             if latest_state is None:
                 continue
-            mode, R_gt, z_fl, arm_sp, t_cap, reaq, reaq_blk, h_pos, h_quat = latest_state
+            mode, R_gt, z_fl, arm_sp, t_cap, reaq, reaq_blk, h_pos, h_quat = latest_state[:9]
             if mode == "idle":
                 continue
             # Mode-aware pacing to keep 4-core CPU headroom for 50 Hz Tracker + 500 Hz simulator:
@@ -426,10 +432,39 @@ def _vision_worker_proc(
             frame, is_new = adapter._pull_latest_frame()
             if frame is None or not is_new:
                 continue
+            # Strictly pair `kin_lite` & fallback `t_cap` to `frame.timestamp_s` so fast squat pitching NEVER mixes
+            # a current torso tilt with a 40-100 ms older depth frame (`P0-4`)!
+            R_gt_use, z_fl_use, arm_sp_use, t_cap_use = R_gt, float(z_fl), arm_sp, t_cap
+            f_ts = float(frame.timestamp_s)
+            if f_ts > 0.0 and state_hist:
+                age_f = state_hist[-1][0] - f_ts
+                if -0.05 <= age_f <= 0.65:
+                    if f_ts <= state_hist[0][0]:
+                        _, R_gt_use, z_fl_use, arm_sp_use, t_cap_use = state_hist[0]
+                    elif f_ts >= state_hist[-1][0]:
+                        _, R_gt_use, z_fl_use, arm_sp_use, t_cap_use = state_hist[-1]
+                    else:
+                        for i_h in range(len(state_hist) - 1, 0, -1):
+                            t0_h, R0_h, z0_h, a0_h, T0_h = state_hist[i_h - 1]
+                            t1_h, R1_h, z1_h, a1_h, T1_h = state_hist[i_h]
+                            if t0_h <= f_ts <= t1_h:
+                                dt_h = t1_h - t0_h
+                                al_h = 0.0 if dt_h <= 1e-9 else max(0.0, min(1.0, (f_ts - t0_h) / dt_h))
+                                q_i = slerp_quat_np(rotmat_to_quat_np(R0_h), rotmat_to_quat_np(R1_h), al_h)
+                                R_gt_use = quat_to_rotmat_np(q_i)
+                                z_fl_use = (1.0 - al_h) * z0_h + al_h * z1_h
+                                arm_sp_use = a0_h if al_h < 0.5 else a1_h
+                                if T0_h is not None and T1_h is not None:
+                                    p_ti = (1.0 - al_h) * T0_h[:3, 3] + al_h * T1_h[:3, 3]
+                                    q_ti = slerp_quat_np(rotmat_to_quat_np(T0_h[:3, :3]), rotmat_to_quat_np(T1_h[:3, :3]), al_h)
+                                    t_cap_use = make_se3(quat_to_rotmat_np(q_ti), p_ti)
+                                else:
+                                    t_cap_use = T0_h if al_h < 0.5 else T1_h
+                                break
             kin_lite = SimpleNamespace(
-                R_g_torso=R_gt,
-                z_floor_in_g_torso=float(z_fl),
-                arm_sphere_centers_torso=arm_sp,
+                R_g_torso=R_gt_use,
+                z_floor_in_g_torso=float(z_fl_use),
+                arm_sphere_centers_torso=arm_sp_use,
             )
             tv0 = time.perf_counter()
             det_out: Optional[BoxDetectionResult] = None
@@ -453,7 +488,7 @@ def _vision_worker_proc(
             vms = (time.perf_counter() - tv0) * 1000.0
             last_work_t = time.perf_counter()
             try:
-                conn.send(("vis_res", det_out, t_cap, gchk_out, creaq_out, vms, float(frame.timestamp_s)))
+                conn.send(("vis_res", det_out, t_cap_use, gchk_out, creaq_out, vms, float(frame.timestamp_s)))
             except Exception:
                 break
     finally:
@@ -871,15 +906,18 @@ class GeminiLiveVisionAdapter:
         reacquire_blocked: bool = False,
         hint_pos_b: Optional[np.ndarray] = None,
         hint_quat_b: Optional[np.ndarray] = None,
+        t_wall_s: Optional[float] = None,
     ) -> None:
         """Non-blocking (<0.03ms) deposit of latest kinematics + capture-time `T_W_torso` for background vision worker."""
         if self._proc_conn is not None:
             self._req_kin = kin
             now = time.perf_counter()
             mode_s = str(mode)
-            if mode_s != self._proc_last_mode or (mode_s != "idle" and (now - self._proc_last_send_t) >= 0.065):
+            # Push ~30 Hz (32 ms, matching 30 fps Gemini 335) pose/kin snapshots so worker interpolates `kin_lite(frame.timestamp_s)` (`P0-4`)
+            if mode_s != self._proc_last_mode or (mode_s != "idle" and (now - self._proc_last_send_t) >= 0.032):
                 self._proc_last_mode = mode_s
                 self._proc_last_send_t = now
+                ts_w = time.time() if t_wall_s is None else float(t_wall_s)
                 try:
                     self._proc_conn.send(
                         (
@@ -893,6 +931,7 @@ class GeminiLiveVisionAdapter:
                             bool(reacquire_blocked),
                             None if hint_pos_b is None else np.asarray(hint_pos_b, dtype=np.float64),
                             None if hint_quat_b is None else np.asarray(hint_quat_b, dtype=np.float64),
+                            ts_w,
                         )
                     )
                 except Exception:
@@ -1808,7 +1847,14 @@ def conjugate_rx_pi_se3(T_raw: np.ndarray) -> np.ndarray:
 
 
 class FastLioUdpReceiver:
-    """Non-blocking UDP receiver for 10 Hz `FAST-LIO2` pose (native 68B `GLIO` `<4sd7d>`, 56B `<7d>`, or JSON)."""
+    """Non-blocking UDP receiver for 10 Hz `FAST-LIO2` pose (native 68B `GLIO` `<4sd7d>`, 56B `<7d>`, or JSON).
+
+    For real Unitree G1 EDU 68B `GLIO` packets (inverted head-mounted Mid-360S), applies BOTH:
+      1. `R_x(pi)` conjugation (`P1-3`: `p=(px,-py,-pz), q=(qw,qx,-qy,-qz)`), and
+      2. Exact head-to-torso lever-arm subtraction (`P0-4`: `p_W_torso = p_W_mid - R_W_torso @ URDF_MID360_POS_TORSO`,
+         `URDF_MID360_POS_TORSO = [0.00028, 0.00003, 0.41618] m`, verified `< 6 mm` on real `R4 #2` 53-deg squat!)
+         plus floor-anchored `z_W = 0` alignment via 50 Hz `torso_z_fk_m` so world box/target Z stay invariant!
+    """
 
     def __init__(
         self,
@@ -1816,14 +1862,23 @@ class FastLioUdpReceiver:
         port: int = 28510,
         inverted_roll_pi: bool = True,
         apply_inverted_on_56b: bool = False,
+        lever_arm_in_torso: Optional[Sequence[float]] = None,
+        apply_lever_arm_on_56b: bool = False,
     ) -> None:
         self.host = str(host)
         self.port = int(port)
         self.inverted_roll_pi = bool(inverted_roll_pi)
         self.apply_inverted_on_56b = bool(apply_inverted_on_56b)
+        self.apply_lever_arm_on_56b = bool(apply_lever_arm_on_56b)
+        self.lever_arm_in_torso = (
+            URDF_MID360_POS_TORSO.copy()
+            if lever_arm_in_torso is None
+            else np.asarray(lever_arm_in_torso, dtype=np.float64).reshape(3).copy()
+        )
         self.mapper = Mid360WorldMapper(inverted_roll_pi=inverted_roll_pi)
         self._sock: Optional[socket.socket] = None
         self._last_T_wlio_mid: np.ndarray = np.eye(4, dtype=np.float64)
+        self._last_T_lio_torso: np.ndarray = np.eye(4, dtype=np.float64)
         self._last_rx_t: float = 0.0
         self._prev_rx_t: float = 0.0
         self._last_p_w: Optional[np.ndarray] = None
@@ -1849,8 +1904,13 @@ class FastLioUdpReceiver:
         R_pelvis_torso: Optional[np.ndarray] = None,
         torso_z_fk_m: Optional[float] = None,
     ) -> Tuple[np.ndarray, float]:
-        """Drain queued 10 Hz LIO UDP packets and fuse with 50 Hz torso orientation (`R_pelvis @ R_pelvis_torso`)."""
+        """Drain queued 10 Hz LIO UDP packets, subtract Mid-360S lever arm (`P0-4`), and fuse 50 Hz torso pose."""
         now = time.perf_counter()
+        R_torso_imu: Optional[np.ndarray] = None
+        if imu_quat_wxyz is not None:
+            R_pel = quat_to_rotmat_np(imu_quat_wxyz)
+            R_torso_imu = (R_pel @ np.asarray(R_pelvis_torso, dtype=np.float64)) if R_pelvis_torso is not None else R_pel
+
         got_new = False
         if self._sock is not None:
             while True:
@@ -1876,16 +1936,45 @@ class FastLioUdpReceiver:
                     got_new = True
         age_s = (now - self._last_rx_t) if self.rx_count > 0 else 9.999
         age_ms = age_s * 1000.0
-        T_lio = (
-            self.mapper.map_lio_pose_to_torso_world(self._last_T_wlio_mid)
-            if self.mapper.is_calibrated
-            else self._last_T_wlio_mid.copy()
+
+        use_lever = (
+            (not self.mapper.is_calibrated)
+            and float(np.linalg.norm(self.lever_arm_in_torso)) > 1e-6
+            and (
+                self.last_packet_format == "glio68"
+                or (self.apply_lever_arm_on_56b and self.last_packet_format in ("raw56", "json"))
+            )
         )
-        R_torso_imu: Optional[np.ndarray] = None
-        if imu_quat_wxyz is not None:
-            R_pel = quat_to_rotmat_np(imu_quat_wxyz)
-            R_torso_imu = (R_pel @ np.asarray(R_pelvis_torso, dtype=np.float64)) if R_pelvis_torso is not None else R_pel
         if got_new:
+            T_base = (
+                self.mapper.map_lio_pose_to_torso_world(self._last_T_wlio_mid)
+                if self.mapper.is_calibrated
+                else self._last_T_wlio_mid.copy()
+            )
+            if R_torso_imu is not None:
+                # Pitch/roll-invariant yaw offset `Rz(dyaw) @ R_imu ~= T_base[:3,:3]` (exact even at 60-deg squat!)
+                R_err = T_base[:3, :3] @ R_torso_imu.T
+                if abs(float(R_err[2, 2])) > 0.5:
+                    self._yaw_w_minus_imu = math.atan2(float(R_err[1, 0]), float(R_err[0, 0]))
+                else:
+                    yaw_lio = math.atan2(float(T_base[1, 0]), float(T_base[0, 0]))
+                    yaw_imu = math.atan2(float(R_torso_imu[1, 0]), float(R_torso_imu[0, 0]))
+                    self._yaw_w_minus_imu = ((yaw_lio - yaw_imu + math.pi) % (2.0 * math.pi)) - math.pi
+                self._has_yaw_offset = True
+
+            T_lio = T_base.copy()
+            if use_lever:
+                if R_torso_imu is not None and self._has_yaw_offset:
+                    cy_p = math.cos(self._yaw_w_minus_imu)
+                    sy_p = math.sin(self._yaw_w_minus_imu)
+                    Rz_p = np.array([[cy_p, -sy_p, 0.0], [sy_p, cy_p, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+                    R_w_torso_at_pkt = Rz_p @ R_torso_imu
+                else:
+                    R_w_torso_at_pkt = T_base[:3, :3]
+                T_lio[:3, 3] = T_base[:3, 3] - (R_w_torso_at_pkt @ self.lever_arm_in_torso)
+                T_lio[:3, :3] = R_w_torso_at_pkt
+            self._last_T_lio_torso = T_lio.copy()
+
             p_cur = T_lio[:3, 3].copy()
             if self._last_p_w is not None and self._prev_rx_t > 0.0:
                 dt_lio = self._last_rx_t - self._prev_rx_t
@@ -1895,11 +1984,6 @@ class FastLioUdpReceiver:
                 else:
                     self._vel_xy_w[:] = 0.0
             self._last_p_w = p_cur
-            if R_torso_imu is not None:
-                yaw_lio = math.atan2(float(T_lio[1, 0]), float(T_lio[0, 0]))
-                yaw_imu = math.atan2(float(R_torso_imu[1, 0]), float(R_torso_imu[0, 0]))
-                self._yaw_w_minus_imu = ((yaw_lio - yaw_imu + math.pi) % (2.0 * math.pi)) - math.pi
-                self._has_yaw_offset = True
             if torso_z_fk_m is not None and math.isfinite(float(torso_z_fk_m)):
                 z_diff = float(T_lio[2, 3]) - float(torso_z_fk_m)
                 if not self._has_z_offset:
@@ -1907,6 +1991,15 @@ class FastLioUdpReceiver:
                     self._has_z_offset = True
                 else:
                     self._z_lio_minus_fk = 0.85 * self._z_lio_minus_fk + 0.15 * z_diff
+        else:
+            if self.last_packet_format:
+                T_lio = self._last_T_lio_torso.copy()
+            else:
+                T_lio = (
+                    self.mapper.map_lio_pose_to_torso_world(self._last_T_wlio_mid)
+                    if self.mapper.is_calibrated
+                    else self._last_T_wlio_mid.copy()
+                )
 
         T_W_torso = T_lio.copy()
         if self.rx_count > 0 and R_torso_imu is not None and self._has_yaw_offset:
@@ -1917,8 +2010,12 @@ class FastLioUdpReceiver:
             T_W_torso[:3, :3] = Rz_off @ R_torso_imu
             dt_extrap = min(max(0.0, age_s), 0.12)
             T_W_torso[:2, 3] = T_lio[:2, 3] + self._vel_xy_w * dt_extrap
-            if torso_z_fk_m is not None and self._has_z_offset and math.isfinite(float(torso_z_fk_m)):
-                T_W_torso[2, 3] = float(torso_z_fk_m) + self._z_lio_minus_fk
+            # Keep world Z strictly floor-anchored (`z_W = 0` at support-foot sole, `T_W_torso[2, 3] == torso_z_fk_m`):
+            # matches `rest_center_z_m = 0.14`, `BoxPoseFusionFSM` `force_ground_z`, and `DepthBoxEstimator` with 0 mm drift!
+            if torso_z_fk_m is not None and math.isfinite(float(torso_z_fk_m)):
+                T_W_torso[2, 3] = float(torso_z_fk_m)
+        elif self.rx_count > 0 and torso_z_fk_m is not None and math.isfinite(float(torso_z_fk_m)):
+            T_W_torso[2, 3] = float(torso_z_fk_m)
         return T_W_torso, age_ms
 
     @staticmethod
@@ -2123,6 +2220,8 @@ class OnboardSessionFSM:
         self._geofence_origin_xy_w: Optional[np.ndarray] = None
         self._step_counter: int = 0
         self._last_temp_warn_step: int = -1000
+        self._gv_enter_step: int = 0
+        self._last_lio_wait_warn_step: int = -1000
 
         # Black-box telemetry ring for `run.npz`
         self.log_rows: Dict[str, List[Any]] = {
@@ -2307,6 +2406,8 @@ class OnboardSessionFSM:
                     self._geofence_origin_xy_w = np.asarray(T_W_torso[:2, 3], dtype=np.float64).copy()
                     self.state = "GROUND_VERIFY"
                     self._ground_ok = False
+                    self._gv_enter_step = self._step_counter
+                    self._last_lio_wait_warn_step = -1000
                     self.last_alert = "Entered GROUND_VERIFY (closed-loop 50Hz stand-locked, geofence origin set)."
             if not takeover_accepted:
                 alpha = min(1.0, float(self._hang_step + 1) / 125.0)
@@ -2428,6 +2529,15 @@ class OnboardSessionFSM:
                 else:
                     self.last_alert = (
                         calib_msg + "[READY] Entered SEARCH_AND_STAND. Pre-slack gantry rope 40-45cm before placing box!"
+                    )
+            elif (not calib_msg) and float(lio_age_ms) > float(self.cfg.lio_timeout_ms):
+                gv_steps = max(0, int(self._step_counter - self._gv_enter_step))
+                if (self._ground_ok or gv_steps >= 25) and (self._step_counter - self._last_lio_wait_warn_step) >= 100:
+                    self._last_lio_wait_warn_step = self._step_counter
+                    wait_s = float(gv_steps) * float(self.cfg.control_dt)
+                    self.last_alert = (
+                        "[WAIT] LIO offline (age=%.0fms > %.0fms, ground_ok=%s, wait=%.0fs); check livox/fastlio_udp_bridge on UDP 28510."
+                        % (float(lio_age_ms), float(self.cfg.lio_timeout_ms), self._ground_ok, wait_s)
                     )
 
         # 4. Fuse box pose (`VISION_TRACK <-> BLIND_FK_LOCK <-> RELEASE_HOLD`)
@@ -3357,6 +3467,7 @@ def main() -> None:
                     reacquire_blocked=fsm.reacquire_blocked,
                     hint_pos_b=(fsm.fusion._last_pos_b if use_fusion_hint else None),
                     hint_quat_b=(fsm.fusion._last_quat_b if use_fusion_hint else None),
+                    t_wall_s=now_wall_s,
                 )
                 if fsm.state == "GROUND_VERIFY" and str(key).strip().lower() == "c":
                     vision.request_async_calibration()

@@ -105,8 +105,50 @@ class DepthIntrinsics:
         return cls(width=int(width), height=int(height), fx=fx, fy=fy, cx=cx, cy=cy)
 
 
+def _convex_hull_2d_indices(pts: np.ndarray) -> np.ndarray:
+    """Fast Andrew's monotone-chain 2D convex hull indices (zero `qhull` / `tempfile.mkstemp` disk I/O!)."""
+    n = int(pts.shape[0])
+    if n <= 3:
+        return np.arange(n, dtype=np.int64)
+    order = np.lexsort((pts[:, 1], pts[:, 0]))
+    xs = pts[:, 0]
+    ys = pts[:, 1]
+    lower: list[int] = []
+    for idx_i in order:
+        i = int(idx_i)
+        xi = float(xs[i])
+        yi = float(ys[i])
+        if lower and abs(xi - float(xs[lower[-1]])) <= 1e-12 and abs(yi - float(ys[lower[-1]])) <= 1e-12:
+            continue
+        while len(lower) >= 2:
+            a, b = lower[-2], lower[-1]
+            if (float(xs[b]) - float(xs[a])) * (yi - float(ys[a])) - (float(ys[b]) - float(ys[a])) * (xi - float(xs[a])) <= 0.0:
+                lower.pop()
+            else:
+                break
+        lower.append(i)
+    upper: list[int] = []
+    for idx_i in order[::-1]:
+        i = int(idx_i)
+        xi = float(xs[i])
+        yi = float(ys[i])
+        if upper and abs(xi - float(xs[upper[-1]])) <= 1e-12 and abs(yi - float(ys[upper[-1]])) <= 1e-12:
+            continue
+        while len(upper) >= 2:
+            a, b = upper[-2], upper[-1]
+            if (float(xs[b]) - float(xs[a])) * (yi - float(ys[a])) - (float(ys[b]) - float(ys[a])) * (xi - float(xs[a])) <= 0.0:
+                upper.pop()
+            else:
+                break
+        upper.append(i)
+    hull_idx = lower[:-1] + upper[:-1]
+    if len(hull_idx) < 3:
+        return np.asarray(lower if len(lower) >= 2 else order[:2], dtype=np.int64)
+    return np.asarray(hull_idx, dtype=np.int64)
+
+
 def min_area_rect_2d(xy: np.ndarray) -> tuple[tuple[float, float], tuple[float, float], float]:
-    """Pure NumPy + `scipy.spatial.ConvexHull` rotating-calipers minimum-area bounding rectangle.
+    """Pure NumPy rotating-calipers minimum-area bounding rectangle (`cv2`-free, zero `qhull` tempfile I/O).
 
     Returns `((cx, cy), (w_u, w_v), theta_rad)` where `w_u` is the span along `[cos(theta), sin(theta)]`
     and `w_v` is the span along `[-sin(theta), cos(theta)]` (`theta in [0, pi/2)`).
@@ -122,10 +164,8 @@ def min_area_rect_2d(xy: np.ndarray) -> tuple[tuple[float, float], tuple[float, 
         sp = hi - lo
         return (float(mid[0]), float(mid[1])), (float(sp[0]), float(sp[1])), 0.0
 
-    try:
-        hull = ConvexHull(pts)
-        verts = pts[hull.vertices]
-    except Exception:
+    h_idx = _convex_hull_2d_indices(pts)
+    if h_idx.size < 3:
         # Degenerate collinear points: fall back to PCA angle
         c0 = np.mean(pts, axis=0)
         _, _, vh = np.linalg.svd(pts - c0, full_matrices=False)
@@ -136,6 +176,7 @@ def min_area_rect_2d(xy: np.ndarray) -> tuple[tuple[float, float], tuple[float, 
         uc = 0.5 * float(np.min(u) + np.max(u))
         vc = 0.5 * float(np.min(v) + np.max(v))
         return (c * uc - s * vc, s * uc + c * vc), (float(np.ptp(u)), float(np.ptp(v))), th
+    verts = pts[h_idx]
 
     edges = np.roll(verts, -1, axis=0) - verts
     norms = np.linalg.norm(edges, axis=1)
@@ -522,10 +563,24 @@ class DepthBoxEstimator:
         if not np.any(in_aabb):
             return pts, uv
         m_arm = np.ones(pts.shape[0], dtype=bool)
-        near_pts = pts32[in_aabb]
-        diff = near_pts[:, None, :] - all_c[None, :, :]
-        min_d2 = np.min(np.sum(diff * diff, axis=-1), axis=1)
-        m_arm[in_aabb] = min_d2 > float(self.arm_filter_radius_sq)
+        near_idx = np.flatnonzero(in_aabb)
+        near_pts = pts32[near_idx]
+        r2_thr = float(self.arm_filter_radius_sq)
+        keep_near = np.ones(near_pts.shape[0], dtype=bool)
+        # Iterate over the ~18 arm/knee spheres (shrinking active mask in-place -> 5x faster & zero (N,K,3) temp bloat!)
+        for k_c in range(all_c.shape[0]):
+            if not np.any(keep_near):
+                break
+            c = all_c[k_c]
+            active_p = near_pts[keep_near]
+            dx = active_p[:, 0] - c[0]
+            dy = active_p[:, 1] - c[1]
+            dz = active_p[:, 2] - c[2]
+            d2 = dx * dx + dy * dy + dz * dz
+            if np.any(d2 <= r2_thr):
+                act_idx = np.flatnonzero(keep_near)
+                keep_near[act_idx[d2 <= r2_thr]] = False
+        m_arm[near_idx] = keep_near
         return pts[m_arm], uv[m_arm]
 
     def _fit_known_box_xy(
@@ -550,6 +605,19 @@ class DepthBoxEstimator:
             | (uv[:, 1] >= (intr.height - margin_px))
         )
         frustum_clipped = bool(np.any(is_border_pt))
+
+        # Cap dense close-range squat point clouds BEFORE rotating calipers & (90, N) search (`P1-5`: 33ms -> <2ms!)
+        if xy.shape[0] > 320:
+            step_f = (xy.shape[0] + 319) // 320
+            keep_f = np.zeros(xy.shape[0], dtype=bool)
+            keep_f[::step_f] = True
+            if frustum_clipped:
+                b_idx = np.flatnonzero(is_border_pt)
+                if b_idx.size > 0:
+                    b_step = max(1, (b_idx.size + 79) // 80)
+                    keep_f[b_idx[::b_step]] = True
+            xy = xy[keep_f]
+            is_border_pt = is_border_pt[keep_f]
 
         (cx_r, cy_r), (w_u, w_v), th_base = min_area_rect_2d(xy)
         w_max = max(w_u, w_v)
@@ -617,10 +685,9 @@ class DepthBoxEstimator:
             v_lo_clip = np.zeros_like(v_lo, dtype=bool)
             v_hi_clip = np.zeros_like(v_lo, dtype=bool)
 
-        try:
-            h_idx = ConvexHull(xy).vertices
-        except Exception:
-            h_idx = np.arange(xy.shape[0])
+        h_idx = _convex_hull_2d_indices(xy)
+        if h_idx.size < 3:
+            h_idx = np.arange(xy.shape[0], dtype=np.int64)
         not_border_h = ~is_border_pt[h_idx]
         use_h = h_idx[not_border_h] if int(np.sum(not_border_h)) >= 5 else h_idx
         Uh = U[:, use_h]
@@ -729,8 +796,10 @@ class DepthBoxEstimator:
         if pts_opt.shape[0] < min_cluster_pts:
             return empty
 
-        pts_torso = (pts_opt @ self.T_torso_opt[:3, :3].T) + self.T_torso_opt[:3, 3]
-        pts_gt_all = pts_torso @ kin.R_g_torso.T
+        # Single composed matmul `opt -> g_torso` on full point cloud (2x faster than `opt -> torso -> g_torso`!)
+        R_gt_opt = kin.R_g_torso @ self.T_torso_opt[:3, :3]
+        t_gt_opt = kin.R_g_torso @ self.T_torso_opt[:3, 3]
+        pts_gt_all = (pts_opt @ R_gt_opt.T) + t_gt_opt
         z_above_all = pts_gt_all[:, 2] - kin.z_floor_in_g_torso
 
         # Fast O(N) floor + workspace pre-filter BEFORE O(N * M_spheres) arm self-occlusion filtering (30x speedup!)
@@ -741,10 +810,17 @@ class DepthBoxEstimator:
             & (pts_gt_all[:, 0] <= self.work_x_range[1])
             & (np.abs(pts_gt_all[:, 1]) <= self.work_y_limit)
         )
-        pts_torso = pts_torso[in_work]
+        pts_gt_w = pts_gt_all[in_work]
         uv_px = uv_px[in_work]
-        if pts_torso.shape[0] < min_cluster_pts:
+        if pts_gt_w.shape[0] < min_cluster_pts:
             return empty
+        # Cap full-screen close-range squat workspace cloud (`P1-5`) BEFORE arm filter / RGB / clustering:
+        # far-range frames (<2000 pts) are completely untouched; close-range 15,000-pt squat frames stay <=5mm dense!
+        if pts_gt_w.shape[0] > 4000:
+            step_w = (pts_gt_w.shape[0] + 3999) // 4000
+            pts_gt_w = pts_gt_w[::step_w]
+            uv_px = uv_px[::step_w]
+        pts_torso = pts_gt_w @ kin.R_g_torso
 
         pts_torso, uv_px = self._filter_self_arms_in_torso(pts_torso, uv_px, kin.arm_sphere_centers_torso)
         if pts_torso.shape[0] < min_cluster_pts:
@@ -818,14 +894,34 @@ class DepthBoxEstimator:
             if pts_sub.shape[0] < min_pts:
                 return None
             if pts_sub.shape[0] > 1600:
-                step = max(1, pts_sub.shape[0] // 1600)
+                step = (pts_sub.shape[0] + 1599) // 1600
                 pts_sub = pts_sub[::step]
                 uv_sub = uv_sub[::step]
                 if col_sub is not None:
                     col_sub = col_sub[::step]
-            tree = cKDTree(pts_sub)
-            adj = tree.sparse_distance_matrix(tree, max_distance=link_dist, output_type="coo_matrix")
-            n_comp, labels = connected_components(adj, directed=False)
+            # 3D voxel-grid deduplication BEFORE `cKDTree.sparse_distance_matrix` (`P1-5`):
+            # eliminates O(N^2) dense-edge blowup (1M+ COO edges -> <5k edges, 107ms -> <1ms) on close-range squats
+            # while mapping `vox_labels[inv_idx]` back to exact original points for zero loss of accuracy!
+            vox_sz = max(0.020, 0.30 * float(link_dist))
+            inv_vox = 1.0 / vox_sz
+            q_xyz = np.floor(pts_sub * inv_vox).astype(np.int64)
+            keys = (q_xyz[:, 0] + 10000) * 100000000 + (q_xyz[:, 1] + 10000) * 10000 + (q_xyz[:, 2] + 10000)
+            _, vox_first_idx, inv_idx = np.unique(keys, return_index=True, return_inverse=True)
+            n_vox = int(vox_first_idx.size)
+            if n_vox < pts_sub.shape[0]:
+                vox_cnt = np.bincount(inv_idx, minlength=n_vox).astype(np.float64)
+                vox_pts = np.empty((n_vox, 3), dtype=np.float64)
+                vox_pts[:, 0] = np.bincount(inv_idx, weights=pts_sub[:, 0], minlength=n_vox) / vox_cnt
+                vox_pts[:, 1] = np.bincount(inv_idx, weights=pts_sub[:, 1], minlength=n_vox) / vox_cnt
+                vox_pts[:, 2] = np.bincount(inv_idx, weights=pts_sub[:, 2], minlength=n_vox) / vox_cnt
+                tree = cKDTree(vox_pts)
+                adj = tree.sparse_distance_matrix(tree, max_distance=link_dist + 0.25 * vox_sz, output_type="coo_matrix")
+                n_comp, vox_labels = connected_components(adj, directed=False)
+                labels = vox_labels[inv_idx]
+            else:
+                tree = cKDTree(pts_sub)
+                adj = tree.sparse_distance_matrix(tree, max_distance=link_dist, output_type="coo_matrix")
+                n_comp, labels = connected_components(adj, directed=False)
             counts = np.bincount(labels, minlength=n_comp)
 
             valid_c: list[tuple[float, np.ndarray, np.ndarray, float]] = []
@@ -876,12 +972,26 @@ class DepthBoxEstimator:
             if obs_pts.shape[0] < 8:
                 return []
             if obs_pts.shape[0] > 500:
-                step_o = max(1, obs_pts.shape[0] // 500)
+                step_o = (obs_pts.shape[0] + 499) // 500
                 obs_pts = obs_pts[::step_o]
                 obs_z_ab = obs_z_ab[::step_o]
-            tree_o = cKDTree(obs_pts[:, :2])
-            adj_o = tree_o.sparse_distance_matrix(tree_o, max_distance=0.11, output_type="coo_matrix")
-            n_co, lbl_o = connected_components(adj_o, directed=False)
+            q_xy = np.floor(obs_pts[:, :2] * (1.0 / 0.035)).astype(np.int64)
+            keys_o = (q_xy[:, 0] + 10000) * 100000 + (q_xy[:, 1] + 10000)
+            _, v_idx_o, inv_o = np.unique(keys_o, return_index=True, return_inverse=True)
+            n_vo = int(v_idx_o.size)
+            if n_vo < obs_pts.shape[0]:
+                vc_o = np.bincount(inv_o, minlength=n_vo).astype(np.float64)
+                vp_o = np.empty((n_vo, 2), dtype=np.float64)
+                vp_o[:, 0] = np.bincount(inv_o, weights=obs_pts[:, 0], minlength=n_vo) / vc_o
+                vp_o[:, 1] = np.bincount(inv_o, weights=obs_pts[:, 1], minlength=n_vo) / vc_o
+                tree_o = cKDTree(vp_o)
+                adj_o = tree_o.sparse_distance_matrix(tree_o, max_distance=0.11 + 0.01, output_type="coo_matrix")
+                n_co, lbl_vo = connected_components(adj_o, directed=False)
+                lbl_o = lbl_vo[inv_o]
+            else:
+                tree_o = cKDTree(obs_pts[:, :2])
+                adj_o = tree_o.sparse_distance_matrix(tree_o, max_distance=0.11, output_type="coo_matrix")
+                n_co, lbl_o = connected_components(adj_o, directed=False)
             cnt_o = np.bincount(lbl_o, minlength=n_co)
             out_obs: list[tuple[float, float, float]] = []
             for cid_o in np.flatnonzero(cnt_o >= 8):

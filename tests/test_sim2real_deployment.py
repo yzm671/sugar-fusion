@@ -1727,9 +1727,15 @@ class TestSim2RealDeployment(unittest.TestCase):
 
         # 22. Section 22 P1-3 regression: FastLioUdpReceiver native 68-byte GLIO (`<4sd7d`) + `R_x(pi)` conjugation!
         import socket
-        from scripts.sim2real.deploy_g1_onboard import FastLioUdpReceiver
+        from scripts.sim2real.deploy_g1_onboard import FastLioUdpReceiver, conjugate_rx_pi_se3
+        from scripts.sim2real.kinematics_np import URDF_MID360_POS_TORSO
 
-        lio_test = FastLioUdpReceiver(host="127.0.0.1", port=0, inverted_roll_pi=True)
+        lio_test = FastLioUdpReceiver(
+            host="127.0.0.1",
+            port=0,
+            inverted_roll_pi=True,
+            lever_arm_in_torso=(0.0, 0.0, 0.0),
+        )
         lio_test.bind()
         try:
             assert lio_test._sock is not None
@@ -1811,6 +1817,143 @@ class TestSim2RealDeployment(unittest.TestCase):
             self.assertLess(float(got_g[1]), 0.5)
         finally:
             ad_proc.close()
+
+        # 24. Section 24 P0-4 regression: 60-deg pitch Mid-360S lever-arm invariance (`p_W_torso` & `goal_dist_xy`
+        #     drift < 1 cm across pitch 0 -> 60 -> 0 deg with inverted 68B GLIO + zero-origin FAST-LIO2 floor Z)!
+        lio_arm = FastLioUdpReceiver(host="127.0.0.1", port=0, inverted_roll_pi=True)
+        lio_arm.bind()
+        try:
+            assert lio_arm._sock is not None
+            arm_port = int(lio_arm._sock.getsockname()[1])
+            tx_a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                p_torso_fixed = np.array([0.80, -0.35, 0.75], dtype=np.float64)
+                box_w_fixed = np.array([1.70, -0.35, 0.14], dtype=np.float64)  # exact 0.90 m ahead in XY
+                yaw_w0 = math.radians(25.0)
+                imu_yaw_bias = math.radians(-18.0)
+                p_out_list = []
+                gdist_list = []
+                for pit_deg in (0.0, 15.0, 30.0, 45.0, 53.0, 60.0, 45.0, 30.0, 15.0, 0.0):
+                    R_w_torso = rpy_to_rotmat_np(0.0, math.radians(pit_deg), yaw_w0)
+                    R_pel_imu = rpy_to_rotmat_np(0.0, math.radians(pit_deg * 0.6), yaw_w0 + imu_yaw_bias)
+                    R_pel_to_torso = rpy_to_rotmat_np(0.0, math.radians(pit_deg * 0.4), 0.0)
+                    p_w_mid = p_torso_fixed + R_w_torso @ URDF_MID360_POS_TORSO
+                    T_mid_raw = conjugate_rx_pi_se3(make_se3(R_w_torso, p_w_mid))
+                    q_mid_raw = rotmat_to_quat_np(T_mid_raw[:3, :3])
+                    pkt_a = struct.pack(
+                        "<4sd7d",
+                        b"GLIO",
+                        time.time(),
+                        float(T_mid_raw[0, 3]),
+                        float(T_mid_raw[1, 3]),
+                        float(T_mid_raw[2, 3]),
+                        float(q_mid_raw[0]),
+                        float(q_mid_raw[1]),
+                        float(q_mid_raw[2]),
+                        float(q_mid_raw[3]),
+                    )
+                    tx_a.sendto(pkt_a, ("127.0.0.1", arm_port))
+                    time.sleep(0.008)
+                    T_out, _ = lio_arm.drain(
+                        imu_quat_wxyz=rotmat_to_quat_np(R_pel_imu),
+                        R_pelvis_torso=R_pel_to_torso,
+                        torso_z_fk_m=float(p_torso_fixed[2]),
+                    )
+                    p_out_list.append(T_out[:3, 3].copy())
+                    gdist_list.append(float(np.linalg.norm(box_w_fixed[:2] - T_out[:2, 3])))
+                p_arr = np.stack(p_out_list, axis=0)
+                pos_drift_m = float(np.max(np.linalg.norm(p_arr - p_torso_fixed[None, :], axis=1)))
+                gd_drift_m = float(np.max(np.abs(np.asarray(gdist_list) - 0.90)))
+                self.assertLess(pos_drift_m, 0.01, msg="60-deg pitch lever-arm pos drift=%.4fm >= 1cm" % pos_drift_m)
+                self.assertLess(gd_drift_m, 0.01, msg="60-deg pitch goal_dist_xy drift=%.4fm >= 1cm" % gd_drift_m)
+
+                # Also verify real-robot zero-origin FAST-LIO2 (z_mid=0 at start) stays floor-anchored (`z_W=torso_z_fk`)!
+                T_zero_raw = conjugate_rx_pi_se3(make_se3(np.eye(3), np.zeros(3)))
+                q_z = rotmat_to_quat_np(T_zero_raw[:3, :3])
+                pkt_z0 = struct.pack("<4sd7d", b"GLIO", time.time(), 0.0, 0.0, 0.0, q_z[0], q_z[1], q_z[2], q_z[3])
+                tx_a.sendto(pkt_z0, ("127.0.0.1", arm_port))
+                time.sleep(0.008)
+                T_z0, _ = lio_arm.drain(
+                    imu_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+                    R_pelvis_torso=np.eye(3),
+                    torso_z_fk_m=0.79,
+                )
+                self.assertAlmostEqual(float(T_z0[2, 3]), 0.79, delta=1e-4)
+            finally:
+                tx_a.close()
+        finally:
+            lio_arm.close()
+
+        # 25. Section 24 P1-5 regression: close-range deep-squat 848x480 full-screen depth MUST run in < 50 ms!
+        from scripts.sim2real.depth_box_perception import DepthBoxEstimator, DepthIntrinsics
+
+        q_sq = q0.copy()
+        q_sq[0], q_sq[3], q_sq[4] = -0.8, 1.5, -0.7
+        q_sq[6], q_sq[9], q_sq[10] = -0.8, 1.5, -0.7
+        pit_sq = math.radians(50.0)
+        kin_sq = G1NumpyKinematics().compute_state(
+            q_sq, pelvis_quat_wxyz=np.array([math.cos(0.5 * pit_sq), 0.0, math.sin(0.5 * pit_sq), 0.0])
+        )
+        intr_sq = DepthIntrinsics.gemini335_d2c_848x480()
+        est_sq = DepthBoxEstimator(extract_obstacles=False)
+        uu_s, vv_s = np.meshgrid(np.arange(848, dtype=np.float64), np.arange(480, dtype=np.float64))
+        rays_s = np.stack([(uu_s - intr_sq.cx) / intr_sq.fx, (vv_s - intr_sq.cy) / intr_sq.fy, np.ones_like(uu_s)], axis=-1)
+        R_go_s = kin_sq.R_g_torso @ est_sq.T_torso_opt[:3, :3]
+        cam_s = kin_sq.R_g_torso @ est_sq.T_torso_opt[:3, 3]
+        d_dir_s = np.einsum("ij,hwj->hwi", R_go_s, rays_s)
+        zf_s = float(kin_sq.z_floor_in_g_torso)
+        t_fl_s = (zf_s - cam_s[2]) / np.where(d_dir_s[..., 2] < -1e-4, d_dir_s[..., 2], -1.0)
+        depth_sq = np.where((d_dir_s[..., 2] < -1e-4) & (t_fl_s > 0.2) & (t_fl_s < 3.5), t_fl_s, 0.0)
+        t_top_s = ((zf_s + 0.28) - cam_s[2]) / np.where(d_dir_s[..., 2] < -1e-4, d_dir_s[..., 2], -1.0)
+        p_top_s = cam_s[None, None, :] + t_top_s[..., None] * d_dir_s
+        m_top_s = (t_top_s > 0.2) & (t_top_s < 2.0) & (np.abs(p_top_s[..., 0] - 0.45) <= 0.17) & (np.abs(p_top_s[..., 1]) <= 0.15)
+        depth_sq = np.where(m_top_s & ((depth_sq == 0.0) | (t_top_s < depth_sq)), t_top_s, depth_sq).astype(np.float32)
+        rgb_sq = np.full((480, 848, 3), 120, dtype=np.uint8)
+        rgb_sq[m_top_s] = np.array([185, 140, 95], dtype=np.uint8)
+        prev_sq_b = kin_sq.R_g_torso.T @ np.array([0.45, 0.0, zf_s + 0.14], dtype=np.float64)
+        # Warm cache once then measure 5 close-range squat frames + 3 worst-case full-screen frames
+        det_sq = est_sq.detect(depth_sq, intr_sq, kin_sq, prev_obj_pos_b=prev_sq_b, color_rgb=rgb_sq)
+        self.assertTrue(det_sq.valid)
+        sq_times_ms = []
+        for _ in range(5):
+            ts0 = time.perf_counter()
+            det_sq = est_sq.detect(depth_sq, intr_sq, kin_sq, prev_obj_pos_b=prev_sq_b, color_rgb=rgb_sq)
+            sq_times_ms.append((time.perf_counter() - ts0) * 1000.0)
+        self.assertTrue(det_sq.valid)
+        self.assertLess(float(np.median(sq_times_ms)), 50.0, msg="Close-range squat detect took %.1fms >= 50ms" % float(np.median(sq_times_ms)))
+        depth_full_s = np.full((480, 848), 0.55, dtype=np.float32)
+        rgb_full_s = np.full((480, 848, 3), [185, 140, 95], dtype=np.uint8)
+        full_times_ms = []
+        for _ in range(3):
+            ts0 = time.perf_counter()
+            _ = est_sq.detect(depth_full_s, intr_sq, kin_sq, prev_obj_pos_b=None, color_rgb=rgb_full_s)
+            full_times_ms.append((time.perf_counter() - ts0) * 1000.0)
+        self.assertLess(float(np.median(full_times_ms)), 50.0, msg="Full-screen close depth took %.1fms >= 50ms" % float(np.median(full_times_ms)))
+
+        # 26. Section 24 P1-6 regression: `GROUND_VERIFY` MUST emit throttled `[WAIT] LIO offline` alert when LIO stalls!
+        fsm_lio = OnboardSessionFSM(
+            rt,
+            SafetyGuard(),
+            BoxPoseFusionFSM(),
+            G1NumpyKinematics(),
+            SessionConfig(require_ramp_complete_for_takeover=False),
+        )
+        fsm_lio.step(lowstate=_make_lowstate(q0), T_W_torso=T_st, lio_age_ms=9999.0, vision_det=None, has_new_vision_frame=False, key_pressed="enter")
+        self.assertEqual(fsm_lio.state, "GROUND_VERIFY")
+        fsm_lio.step(
+            lowstate=_make_lowstate(q0),
+            T_W_torso=T_st,
+            lio_age_ms=9999.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+            ground_check_result=(True, 0.20, 0.002),
+        )
+        self.assertEqual(fsm_lio.state, "GROUND_VERIFY")
+        self.assertIn("[WAIT] LIO offline", fsm_lio.last_alert)
+        self.assertIn("9999ms", fsm_lio.last_alert)
+        # Once LIO recovers, MUST immediately transition to `SEARCH_AND_STAND`
+        fsm_lio.step(lowstate=_make_lowstate(q0), T_W_torso=T_st, lio_age_ms=20.0, vision_det=None, has_new_vision_frame=False)
+        self.assertEqual(fsm_lio.state, "SEARCH_AND_STAND")
         rt.close()
 
 
