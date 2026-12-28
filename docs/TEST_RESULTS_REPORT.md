@@ -3898,3 +3898,102 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 - **首按起运、自动锁站和阻尼切换 2/2，时延未达标。** 两局均无撤防，20 Hz 共 1,060 帧，蹲前均未见踢箱。`SAFE_STAND` 约 3 s 后按 `o`，至首阻尼包前分别有 1 / 0 条非零 kp，随后各 204 包均为 29 路 `kp=0, kd=8.0`。seed 42 阻尼后约 0.45、0.55 s 各一帧出现右膝和髋部与箱体接触。
 - 两局搬运段 ≥20 ms 分别 23 / 30 步。LowState 时间戳重复 5 / 2 步，Age p99 均为 0 ms，最大 25.105 / 22.083 ms。TX WD 均 0/0，RX 未锁存。
 - 重建 `fusion-g1-runner-v35b.tar.gz` 的 SHA-256 为 `981a2bec00641683b4daebaf85f82ce918cad3f9f2d001915716583e0851e66b`，清单 22/22、v3.5c 权重、默认 `--manual_start`、源树外 `preflight` 和 `check` 均通过。未测 S4。PC2 未连通，未分发，阶段 0、Orin NX FP16、R1～R6 与 B1～B3 仍为 `PENDING_REAL`。
+
+## 22. 实机部署联调首轮实测（2026-12-28，Jetson Orin NX PC2 · 阶段 0 及 R1~R3）
+
+本节仅记录真实 Unitree G1 EDU 实机及机载 PC2 实测结果；**未执行项全部保留 `PENDING_REAL`，未编造任何数据**。因 `R3` 落地站立出现 `Enter` 接管大迈步 + `0~5 s` 抖动，且 `cam=orbbec` 开启后出现 Python GIL 争用导致 `Loop p99` 逼近 20 ms 预算，经现场操作员确认（方案 1）：**暂停在 `R4` 之前**，先将实测证据、黑匣子指标与根因清单归档回传主开发机修复。
+
+| 阶段 / 项 | 状态 | 关键实测结论 |
+| :--- | :---: | :--- |
+| 阶段 0：PC2 离线自检（`preflight` / `check` / 单测） | PASS | 零 PyTorch；`preflight` RC=0；`check --ddim_steps 4` PASS（`loop_compute_p99=8.581 ms`）；独立包单测 7/9 PASS（缺 `mujoco` / `virtual_g1_sim_bridge.py` 属预期） |
+| 阶段 0：Orin NX `trtexec --fp16`（3 模型） | PASS | TensorRT 8.5.2，3/3 RC=0；`tracker` p99 `0.603 ms`、`obs_encoder` p99 `0.297 ms`、`denoiser` p99 `3.369 ms` |
+| `R1.1`：`rt/lowstate` 只读探针 | PASS | 136 帧，Age p50/p99/max `0.00/0.00/0.00 ms`，`mode_machine=5`，`temp_max=43.0 °C` |
+| `R1.2`：Mid-360S + `FAST-LIO2` UDP `28510` | PASS（经 relay） | 经 `glio_to_56b_relay.py` 做 `68B GLIO -> 56B <7d>` 及 `R_x(π)` 倒装共轭后，推车 `+X +0.113 m`、`+Y +0.112 m`、`+yaw +169.3°` |
+| `R1.3`：Gemini 335 实景检箱 | PASS（无卷尺） | 静态复测 `10/10 top_rect`（`conf=0.85~0.91`，`pos_b≈[0.943~0.946, +0.048~+0.052, -0.705~-0.707] m`）；**现场无卷尺，距离误差未测** |
+| `R2`：悬空上电与双急停（`o` / `L2+B`） | PASS (2/2) | `TX WD=0/0`、`Age=0.00/0.00 ms`、`Ankle Jitter=0.010° / 0.001°`、双急停正常锁存 `DAMPING_HOLD` |
+| `R3`：落地站立、`c` 标定与延迟体检闸门 | **BLOCKED** | `c` 标定残差 `0.0726° / 1.43 mm` 且稳站 `+10 s` 后收敛极稳（`q_leg_std=0.06°~0.11°`）；但存在 `P0-1`（`Enter` 大迈步 + 0~5 s 抖动）与 `P0-2`（`cam=orbbec` GIL 争用致 12 步 ≥20 ms） |
+| `R4` ~ `R6`（Stage A 空场搬箱） | `PENDING_REAL` | 未放行、未执行 |
+| `B1` ~ `B3`（Stage B 杂物避障） | `PENDING_REAL` | 未放行、未执行 |
+
+### 22.1 实机硬件与 PC2 运行环境
+
+- **机器人与末端**：Unitree G1 EDU (29-DoF)，**实机装配为原厂橡胶手（非 Revo 2 灵巧手）**。
+- **传感器**：
+  - Orbbec Gemini 335（USB 3.20，VID:PID `2bc5:0800`，`iProduct Orbbec Gemini 335`，`iSerial CP088630007D`）；主控以 `--camera_source orbbec --camera_serial CP088630007D` 直连运行（`848×480 @ 30 fps`，`use_rgb_prior=True`）。
+  - Livox Mid-360S（`192.168.123.120`，ping 平均 `0.780 ms`、丢包 `0%`），实机为倒装安装（原始点云地面检测 `{'valid': True, 'is_inverted': True, 'dominant_ground_z_m': 1.4170000553131104}`）。
+- **PC2 主机与网络**：主机名 `ubuntu`，`Linux 5.10.104-tegra #8 SMP PREEMPT Mon Oct 19 10:05:21 CST 2026 aarch64`，L4T `R35 (release), REVISION: 3.1, DATE: Sun Mar 19 2023`，`NV Power Mode: MAXN (0)`；`eth0=192.168.123.164/24`，`wlan0=192.168.50.164/24`。
+- **Python 环境**（`/home/unitree/fusion-venv/bin/python`）：Python `3.8.10`（`GCC 9.4.0`），`numpy 1.23.5`、`scipy 1.10.1`、`yaml 5.3.1`、`onnxruntime 1.19.2`（`['AzureExecutionProvider', 'CPUExecutionProvider']`）、`unitree_sdk2py`、`cyclonedds`、`pyorbbecsdk 2.1.3`、`tensorrt 8.5.2.2`、`cv2_installed: True`；**`torch: NOT_INSTALLED`**、`onnx: NOT_INSTALLED`、`mujoco: NOT_INSTALLED`。
+- **部署包与权重校验**：独立部署包 `sim2real/dist/fusion-g1-runner-v35b.tar.gz` 基于提交 `081618b3491d`（代码基线 `a77e9f0`；`62225d7` 仅追加 21.5 文档，代码一致）打包：`23` 个文件、`53.46 MiB`、SHA-256 `8135c85c4775c73380507990fe52062a8461d485cbf23da866282c2fa68926a7`，`build_utc=2026-12-28T08:49:33Z`。PC2 `~/fusion-g1-runner` 下 `sha256sum -c SHA256SUMS` 为 **22/22 OK**，`tracker.onnx`（`26,643,782` bytes）SHA-256 严格等于 `9683697b77140235e5374cae15fe08699797a6ce9d77e863ba612fb3e616f231`。`~/fusion-g1-runner` 源码与配置全程未作任何修改。
+- **机载服务与系统调优**：原 `g1-onboard-teleop.service` 处于 `activating (auto-restart)` 崩溃循环（`status=1/FAILURE`，`/dev/shm/` 为空），经操作员同意后已停至 `inactive`。`R2` 完成后、`R3` 实测前已按授权执行 `sudo jetson_clocks`（CPU 0–7 锁频 `Min=Max=Cur=1984000 kHz`，`WFI=0 c7=0`，GPU `918 MHz`，EMC `3199 MHz`，风扇 `pwm1=255`）及 `sudo sysctl -w net.core.rmem_max=26214400 net.core.wmem_max=26214400 net.core.rmem_default=8388608`。
+
+### 22.2 阶段 0：PC2 离线自检与 TensorRT 8.5.2 FP16 实测
+
+全程设置 `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`（零 PyTorch 运行时）：
+
+- `bash run_real.sh preflight`：`RC=0`，`[PREFLIGHT] Py3.8 AST: checked=13 ok=True`。
+- `bash run_real.sh check --ddim_steps 4`：`RC=0` **PASS**（CPU ONNXRuntime）：
+  - `tracker_p50_ms=2.917`、`tracker_p99_ms=3.073`（预算 `<6.0 ms`）
+  - `generator_p50_ms=40.1`、`generator_p99_ms=42.57`、`generator_max_ms=42.64`（预算 `<120.0 ms`）
+  - `astar_p50_ms=2.021`、`loop_compute_p50_ms=7.141`、`loop_compute_p99_ms=8.581`（预算 `<14.0 ms`）
+  - 3 个 ONNX 均报 `trt85_safe=True | forbidden=[]`（因未安装 `onnx` 包，`opset=None`）。
+- `tests/test_sim2real_deployment.py </dev/null`：**7/9 PASS**（`20.164 s`）：`TC-01`、`TC-02`、`TC-03/04`、`TC-05/06/07`、`TC-09`（`tracker_p50/p99=3.121/3.622 ms`，`generator_p50/p99/max=44.24/44.73/44.75 ms`，`astar_p50=2.152 ms`，`loop_compute_p50/p99=7.634/8.777 ms`）、`TC-10`（`ok=True recovered_rpy=(1.30, 5.52, 0.00)deg res_tilt=0.002deg res_h=-0.0mm`）、`TC-12` 通过；`TC-08`（`ERROR`: `ModuleNotFoundError: No module named 'mujoco'`）与 `TC-11`（`FAIL`: 独立部署包不含 `virtual_g1_sim_bridge.py`）属预期缺失。
+- **`trtexec --fp16` 实测**（`/usr/src/tensorrt/bin/trtexec`，TensorRT `8.5.2`，引擎落盘 `~/fusion-g1-runner/sim2real/models/v35b_trt_fp16/`，日志存 `~/fusion-g1-runner/logs/stage0/`），**3/3 RC=0**：
+
+| Engine 文件 | 体积 | Throughput (qps) | Latency min / mean / median / p99 / max (ms) | GPU Compute min / mean / median / p99 / max (ms) | 备注 |
+| :--- | ---: | ---: | :--- | :--- | :--- |
+| `tracker_fp16.engine` | 14M | 1717.59 | 0.561523 / 0.591344 / 0.59137 / 0.603394 / 0.621216 | 0.551819 / 0.580918 / 0.581055 / 0.59082 / 0.600342 | — |
+| `obs_encoder_fp16.engine` | 1.4M | 4086.74 | 0.244385 / 0.265295 / 0.26416 / 0.297318 / 0.668335 | 0.223389 / 0.242973 / 0.242065 / 0.274307 / 0.327637 | CV `3.26485%` |
+| `denoiser_fp16.engine` | 17M | 381.04 | 2.55499 / 2.60689 / 2.57764 / 3.36865 / 3.71523 | 2.53412 / 2.58352 / 2.55457 / 3.3513 / 3.69504 | CV `5.13604%` |
+
+### 22.3 阶段 1（R1）：三大传感器只读空测（零电机指令）
+
+- **`R1.1` `rt/lowstate`（3 s）**：**PASS**。有效读取 `136` 次，`age_ms p50=0.00 / p99=0.00 / max=0.00 ms`，`mode_machine=5`，`temp_max=43.0 °C (idx=22)`，静态 `imu_q≈[-0.993, -0.003, -0.023, -0.112]`、`rpy_deg≈(0.65, 2.54, 12.83)°`；只读 `CheckMode(auto_release=False)` 返回 `active_mode=ai(status=0,auto_release=False)`。
+- **`R1.2` Mid-360S + `FAST-LIO2` UDP `28510`**：按方案 A 启动 PC2 既有 `~/sugar_orin_bridge/scripts/sim2real/orin_sensor_bridge.sh`（`AUTO_START_CAMERA=0 PC_IP=127.0.0.1 LIO_PORT=28511 ODOM_FRAME=imu ROS_DOMAIN_ID=42`，不碰相机、零电机指令）。实测发现 PC2 端 `fastlio_udp_bridge.py` 输出 68 字节 `<4sd7d` 包（含 `b"GLIO"` 头与时间戳），与 `deploy_g1_onboard.py` 预期 56 字节 `<7d>` 不匹配，且主控未消费 `inverted_roll_pi` 标定：
+  - **直通转发初测**（`~/sugar_orin_bridge/glio_to_56b_relay.py`，`28511 -> 28510`，`124.20 s`，`1,243` 包，`10.00 Hz`，`age=0.0 ms`）：前推 `Peak |dX|=+0.080 m`（`t=56.02 s`），左移 **`Peak |dY|=-0.212 m`（`t=42.12 s`，反号）**，`dZ∈[-0.036, +0.003] m`。
+  - **施加精确 `R_x(π)` 共轭后复测**（`p_W=(px,-py,-pz)`、`q_W=(qw,qx,-qy,-qz)`，`143.10 s`，`1,432` 包，`10.00 Hz`，`age=0.0 ms`）：**PASS**——前推 `Peak |dX|=+0.113 m`（`t=66.66 s`，`dpos=[0.113, 0.032, 0.008]`，`dyaw=+16.7°`），左移 `Peak |dY|=+0.112 m`（`t=71.93 s`，`dpos=[0.016, 0.112, 0.001]`，`dyaw=+11.3°`），原地逆时针左转 `Peak |dYaw|=+169.3°`（`t=83.34 s`，`dpos=[0.010, 0.031, 0.013]`）。稳态 CPU 占用：`livox 20.4%`、`fastlio_mapping 20.2%`、`fastlio_udp_bridge 8.9%`（后续降至 `5.6%`；启动前 5 s 峰值曾达 `644%`）、`glio_relay 0.2%`。
+- **`R1.3` Gemini 335（`CP088630007D`，`848×480 @ 30 fps`，`use_rgb_prior=True`）**：
+  - 初次采样（纸箱尚在摆放调整）：`valid_depth_pct=99.9%`；`LIVE_Q_IMU` 地面 `(True, 5.62°, +0.0131 m)`，`#0~#3` 无检出、`#4~#9` 为 `top_clipped`；`ZERO_Q_MANUAL` `#3~#9` 为 `top_rect`（`conf=0.93~0.98`，`pts=635~669`，`pos_b≈[1.247, 0.177, -0.688] m`，`col_ratio=1.00`）。
+  - 静态复测：`valid_depth_pct=99.7%`；`LIVE_Q_IMU`（`pelvis_h=0.767 m`、`z_floor_torso=-0.811 m`）地面 `(True, 5.67°, +0.0156 m)`，**10/10 `top_rect`**（`conf=0.85~0.91`，`pts=985~1014`，`col_ratio=1.00`，`pos_b≈[0.943~0.946, +0.048~+0.052, -0.705~-0.707] m`，`xy_m=0.944~0.948 m`，`yaw_deg=91.8°~98.3°`）；`ZERO_Q_MANUAL` 地面 `(True, 4.20°, -0.0081 m)`，10/10 `top_rect`（`conf=0.87~0.95`，`pos_b≈[0.948~0.951, +0.050~+0.052, -0.705~-0.706] m`，`yaw_deg=91.6°~95.0°`）。**注：现场未配备卷尺，卷尺距离误差未实测。**
+
+### 22.4 阶段 2（R2）与阶段 3（R3）黑匣子实测汇总
+
+注：`R3` 首次尝试（约 `17:40`）完成 `c` 键 3 帧中值标定并写入 `~/fusion-g1-runner/sim2real/configs/gemini335_calib.yaml`（`calib_delta_rpy_deg: [1.2332, 5.0728, 0.0]`，`verified_tilt_err_deg: 0.0726`，`verified_height_err_mm: 1.43`，`num_inliers: 14362`，`updated_unix_sec: 1798450808.69`），但该局未走 `o -> Enter` 退出流程，未生成 `run.npz`。后续保留的 4 份实机黑匣子汇总如下：
+
+| Session (`run.npz`) | 阶段 / 触发 | 步数 / 时长 | 状态轨迹 | `jetson_clocks` / 相机 | FSM p50/p99/max (ms) | Loop p50/p99/max (ms) | ≥20 ms 步数 | Age p99/max (ms) | TX WD/Fail | max qd (rad/s) / err (rad) | Ankle Jitter (°) | `temp_max` (°C) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- | ---: | ---: |
+| `session_20261228-173455` | `R2`（终端 `o`） | 1682 / 33.62 s | `PRE_HANGING(1681)→DAMPING_HOLD(1)` | 否 / 无视觉 | 0.71 / 1.80 / 8.82 | 7.17 / 17.40 / 20.68 | — | 0.00 / 0.00 | 0/0 | 0.70 / 0.156 | 0.010 | 43.0 |
+| `session_20261228-173556` | `R2`（遥控 `L2+B`） | 1063 / 21.24 s | `PRE_HANGING(1062)→DAMPING_HOLD(1)` | 否 / 无视觉 | 0.71 / 1.73 / 8.88 | 7.36 / 17.30 / 18.79 | 0 | 0.00 / 0.00 | 0/0 | 0.48 / 0.147 | 0.001 | 42.0 |
+| `session_20261228-174908` | `R3`（`GROUND_VERIFY`） | 3879 / 77.56 s | `PRE_HANGING(2225)→GROUND_VERIFY(1653)→DAMPING_HOLD(1)` | 是 / `vision_ms=0` | 0.41 / 6.46 / 9.91（GV `5.49/6.65/9.91`） | 3.75 / 10.75 / 15.75（GV `8.79/11.11/15.75`） | 0 | 0.00 / 0.00 | 0/0 | 3.12 / 0.889 | 0.018 | 42.0 |
+| `session_20261228-175558` | `R3`（`SEARCH_AND_STAND`） | 3241 / 64.81 s | `PRE_HANGING(1303)→GV(6)→SEARCH(1931)→DAMPING_HOLD(1)` | 是 / `orbbec` `CP088630007D` | 5.91 / 13.03 / 14.69（SEARCH `7.21/13.19/14.69`） | 9.82 / 19.27 / 22.16（SEARCH `12.29/19.60/22.16`） | **12** | 0.00 / 0.00 | 0/0 | 3.10 / 0.913 | 0.017 | 41.0 |
+
+补充明细：
+- `R2` 两局在开启 `jetson_clocks` 前 `read/kin_vis/fsm p99` 分别为 `9.22/14.18/1.81 ms`（`173455`、`operator_o_key`）与 `9.29/14.06/1.73 ms`（`173556`、`remote_L2_B`）；开启 `jetson_clocks` 后 `174908` `GROUND_VERIFY` 段 `read/kin_vis p99` 降至 `1.20/3.39 ms`。
+- **`session_20261228-174908`（无视觉）**：`pelvis_z_m` 在 GV 为 `0.726/0.750/0.757 m`。按 `Enter` 前一帧（`idx=2224`）：`L/R knee=+45.6°/+44.7°`（指令 `+38.3°`），`L/R ankleP=-35.4°/-34.4°`（指令 `-20.8°`，承重下垂 `-14.6°/-13.6°`），`W_pitch=-5.2°`。`Enter` 后分窗稳定性：`+0..2 s` `q_leg_std_max=7.48° / ank_d2 p95=0.369°`，`+2..5 s` `4.58° / 0.252°`，`+5..10 s` `0.69° / 0.009°`，`+10..20 s` `0.07° / 0.002°`，`+20..25 s` `0.30° / 0.002°`，`+25..33 s` `0.41° / 0.005°`。稳态 `q_cmd` FFT 主峰位于髋/膝/踝俯仰/腰部 `2.0~2.3 Hz`。
+- **`session_20261228-175558`（`cam=orbbec`，`already_debug_mode`，`--move_xy 0.90 0.0`）**：`GC collections (gen0/1/2)=[11, 0, 0]`；`SEARCH_AND_STAND` 段 `read/kin_vis p99` 升至 `6.09/9.45 ms`，`vision_ms` 非零 `370/1931` 步（`p50/p99/max=68.12/97.71/122.36 ms`）；`obj_pos_b` `1931/1931` 非零，`p50=[0.796, +0.481, -0.573] m`、`std=[0.043, 0.066, 0.010] m`，`fusion_state={'VISION_TRACK': 1931}`，`obstacles=0`，`pelvis_z_m` 为 `0.723/0.750/0.751 m`。终端日志两次出现 `[ARMED]`，并分别伴随 `[DISARMED] Box shifted > 0.10m for 3 frames` 与 `[DISARMED] Box lost from view for 6 frames`（观察期内箱体移动/离场）。按 `Enter` 前一帧（`idx=1302`）：`L/R knee=+44.6°/+43.3°`（误差 `+6.3°/+5.0°`），`L/R ankleP=-37.5°/-35.5°`（误差 `-16.7°/-14.7°`），`W_pitch=-6.5°`。`Enter` 后分窗稳定性：`+0..2 s` `11.70° / 0.368°`，`+2..5 s` `3.07° / 0.181°`，`+5..10 s` `1.07° / 0.057°`，`+10..15 s` `0.11° / 0.003°`，`+15..20 s` `0.06° / 0.002°`，`+20..30 s` `0.26° / 0.002°`，`+30..45 s` `0.16° / 0.003°`。稳态（`+5 s..end`）`q_cmd` FFT：`RhP 2.7 Hz/1.87° (p2p 31.1°)`、`Lk 2.3 Hz/1.00°`、`Rk 2.3 Hz/0.86°`。
+
+### 22.5 现场异常根因剖析与待主开发机修复清单
+
+- **`P0-1`：`Enter` 接管大迈步 + `0~5 s` 抖动（双因子叠加，现场三连复现）**
+  - **因子 A（`PRE_HANGING` 开环下垂）**：吊绳放松落地等待按 `Enter` 时，`PRE_HANGING` 开环 PD 踝刚度（`kp=28.5 Nm/rad`）在整机自重下产生 `-14.6° ~ -16.7°` 踝俯仰下垂（膝偏 `+5.0° ~ +6.3°`，腰俯仰 `-5.2° ~ -6.5°`）。
+  - **因子 B（`v3.5c` `tracker.onnx` 零历史右腿前迈偏置）**：在本地 WSL2 隔离环境下直接对 `v3.5c` `tracker.onnx` 做冷启动测试，即便在 **100% 理想 `default_q`、水平 `proj_g=[0,0,-1]`、`qd=0`、`hist_actions=0`、`obj=[0,0,0]`** 输入下，6 步（`0.10 s`）内策略仍输出 `LhP=-0.257, Lk=+0.767, RhP=-0.598, Rk=+0.772`（`max|qc-def|=0.286 rad`，右腿明显前迈）；给定 `obj=[0.9,0,-0.6]` 时 `LhP=-0.133, RhP=-0.532`；给 `±2.5°` 俯仰时 `RhP=-0.592 / -0.605`；代入实机下垂 `q_sdk[2224]` + `+2.5°` 俯仰后放大至 `LhP=+0.087, RhP=-0.959, Rk=+1.026`（`max|qc-def|=0.647 rad`）。实机 `174908` / `175558` 的 `+0..2 s` 峰值 `qd=3.12 / 3.10 rad/s`，但 `+10 s` 后自然收敛至 `q_leg_std=0.06°~0.11°`、`ank_d2 p95=0.002°~0.003°`（`175558` `+0..10 s` 交叉相关滞后：`L_ankP=0 ms (r=0.879)`、`R_ankP=20 ms (r=0.522)`、`R_knee=80 ms (r=0.606)`、`L_hipP/L_knee/R_hipP=140 ms`，体现带载阶跃响应）。
+  - **修复方向**：核查 `PRE_HANGING` 落地增稳/站立过渡或接管平滑斜坡（避免零历史骤切直接送出大幅迈步），并评估基于原厂橡胶手（非 Revo 2）实机条件与 35° 相机支架 / Mid-360S 布局进行 `v3.5d` Tracker 微调以消除零历史前迈偏置。
+- **`P0-2`：`cam=orbbec` 直连线程导致 Python GIL 争用**
+  - `deploy_g1_onboard.py:381,634,2978` 中 `GeminiLiveVisionAdapter.start_async()` 仅对 `ShmGemini335Reader` 启动独立 `multiprocessing` 子进程；直连 `orbbec` 运行于后台线程（`vision_ms p50/p99/max=68.12/97.71/122.36 ms`），致使 `SEARCH_AND_STAND` 段 `compute_ms p99` 从 `6.65` 升至 `13.19 ms`、`Loop p99` 从 `11.11 ms`（`0` 步 ≥20 ms）恶化至 `19.60 ms`（**`12` 步 ≥20 ms**，`max=22.16 ms`）。
+  - **修复方向**：将 `orbbec` 采集与深度感知也隔离子进程（或提供独立 SHM 守护进程），消除主控 50 Hz 回路 GIL 争用。
+- **`P1-3`：`FastLioUdpReceiver` 协议与倒装标定未闭环**
+  - `deploy_g1_onboard.py:1675,1730` 的 `_parse_packet()` 仅解析 `data[:56]` 的 `<7d>`（或 JSON），未原生支持 PC2 `fastlio_udp_bridge.py` 输出的 68 字节 `GLIO`（`<4sd7d`），也未调用 `Mid360WorldMapper.calibrate_startup_world()` 应用 `inverted_roll_pi=true`。目前仅靠 PC2 端临时中继 `~/sugar_orin_bridge/glio_to_56b_relay.py`（`28511 -> 28510`）绕行。
+  - **修复方向**：在 `FastLioUdpReceiver` 中原生兼容 68B `GLIO` 并接入 `Mid360WorldMapper` `R_x(π)` 倒装标定。
+- **附加配置差异**：`sim2real/configs/g1edu_u2_v6_v35b.yaml:80-81` 写明 `width: 424, height: 240`，而 `deploy_g1_onboard.py:2914-2916` 硬编码 `OrbbecGemini335D2CReader(width=848, height=480, ...)`，建议统一读配置或显式对齐文档。
+- **PC2 原始黑匣子保留路径**（供需要时回传深挖）：
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-173455/run.npz`
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-173556/run.npz`
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-174908/run.npz`
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-175558/run.npz`
+
+### 22.6 实机未执行项（`PENDING_REAL`）
+
+- `R1.3` 卷尺实测距离误差（现场无卷尺）：`PENDING_REAL`
+- `R4`（Stage A 空场直行 `0.90 m` 搬箱）：`PENDING_REAL`
+- `R5`（`90°` 箱与斜向目标）：`PENDING_REAL`
+- `R6`（持箱 `p` 锁臂暂停续搬与换位重捕）：`PENDING_REAL`
+- `B1` ~ `B3`（Stage B 杂物避障，须在 Stage A 全部通过且获操作员批准后方可启动）：`PENDING_REAL`
