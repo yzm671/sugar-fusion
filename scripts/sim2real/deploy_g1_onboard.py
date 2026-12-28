@@ -230,8 +230,57 @@ class ShmGemini335Reader:
         return
 
 
-def _shm_vision_worker_proc(
-    shm_path: str,
+class _SyntheticGroundOrbbecReader:
+    """Offline synthetic floor-plane D2C reader used ONLY by `TC-12` to test isolated `orbbec` subprocess IPC."""
+
+    def __init__(self, *, width: int = 848, height: int = 480) -> None:
+        self._idx = 0
+        self._spec = GEMINI335_D2C_640X480 if (int(width), int(height)) == (640, 480) else GEMINI335_D2C_848X480
+        kin_c = G1NumpyKinematics().compute_state(np.zeros(29), pelvis_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]))
+        T_c = compose_calibrated_gemini_extrinsic((0.0, 0.0, 0.0))
+        uu, vv = np.meshgrid(np.arange(self._spec.width, dtype=np.float64), np.arange(self._spec.height, dtype=np.float64))
+        rays = np.stack([(uu - self._spec.cx) / self._spec.fx, (vv - self._spec.cy) / self._spec.fy, np.ones_like(uu)], axis=-1)
+        R_c = kin_c.R_g_torso @ T_c[:3, :3]
+        cam_c = kin_c.R_g_torso @ T_c[:3, 3]
+        rz = rays[..., 0] * R_c[2, 0] + rays[..., 1] * R_c[2, 1] + rays[..., 2] * R_c[2, 2]
+        z = (float(kin_c.z_floor_in_g_torso) - float(cam_c[2])) / np.where(rz < -1e-4, rz, -1.0)
+        self._dm = np.where((rz < -1e-4) & (z >= 0.45) & (z <= 3.00), z, 0.0).astype(np.float32)
+        self._u16 = np.rint(np.clip(self._dm * 1000.0, 0.0, 65535.0)).astype(np.uint16)
+
+    def start(self) -> None:
+        return
+
+    def get_latest_frame(self) -> Gemini335D2CFrame:
+        self._idx += 1
+        return Gemini335D2CFrame(
+            timestamp_s=time.time(),
+            frame_index=self._idx,
+            depth_y16_mm=self._u16,
+            depth_m=self._dm,
+            color_bgr=None,
+            intrinsics=self._spec,
+            color_rgb=None,
+        )
+
+    def stop(self) -> None:
+        return
+
+
+@dataclass
+class OrbbecCameraConfig:
+    """Picklable config for spawning an isolated zero-GIL `pyorbbecsdk` + perception child process (`P0-2`)."""
+
+    width: int = 848
+    height: int = 480
+    fps: int = 30
+    serial_number: Optional[str] = None
+    decode_color_bgr: bool = True
+    reader_factory: Optional[str] = None  # Optional `module:callable` override for offline unit tests
+
+
+def _vision_worker_proc(
+    source_kind: str,
+    source_cfg: Any,
     box_dims_xyz: Tuple[float, float, float],
     calib_rpy_deg: Tuple[float, float, float],
     use_rgb_prior: bool,
@@ -241,11 +290,44 @@ def _shm_vision_worker_proc(
     min_worker_interval_s: float,
     conn: Any,
 ) -> None:
-    """Isolated child process for SHM Gemini 335 perception & async `c` calibration (ZERO Python GIL impact on 50 Hz loop!)."""
+    """Isolated child process for SHM or direct Orbbec Gemini 335 perception & `c` calib (ZERO Python GIL impact!)."""
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    reader = ShmGemini335Reader(shm_path)
+    reader: Any = None
+    started_reader = False
+    try:
+        if source_kind == "shm":
+            reader = ShmGemini335Reader(str(source_cfg))
+        elif source_kind == "orbbec":
+            cfg_d = dict(source_cfg)
+            factory_spec = cfg_d.pop("reader_factory", None)
+            if factory_spec == "builtin:synthetic_ground":
+                reader = _SyntheticGroundOrbbecReader(width=int(cfg_d.get("width", 848)), height=int(cfg_d.get("height", 480)))
+            elif factory_spec:
+                import importlib
+
+                mod_name, fn_name = str(factory_spec).rsplit(":", 1)
+                mod = importlib.import_module(mod_name)
+                reader = getattr(mod, fn_name)(**cfg_d)
+            else:
+                reader = OrbbecGemini335D2CReader(**cfg_d)
+            if hasattr(reader, "start"):
+                reader.start()
+                started_reader = True
+        else:
+            raise ValueError("Unsupported vision worker source_kind: %s" % source_kind)
+    except Exception as exc:
+        try:
+            conn.send(("ready", False, str(exc)))
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+
     adapter = GeminiLiveVisionAdapter(
         box_dims_xyz=box_dims_xyz,
         calib_rpy_deg=calib_rpy_deg,
@@ -255,12 +337,19 @@ def _shm_vision_worker_proc(
         reader=reader,
         extract_obstacles=extract_obstacles,
         min_worker_interval_s=min_worker_interval_s,
+        use_process_for_shm=False,
+        use_process_for_orbbec=False,
     )
     latest_state: Optional[Tuple[Any, ...]] = None
     last_work_t = 0.0
     try:
-        conn.send(("ready",))
+        conn.send(("ready", True, ""))
     except Exception:
+        if started_reader and reader is not None and hasattr(reader, "stop"):
+            try:
+                reader.stop()
+            except Exception:
+                pass
         return
     try:
         while True:
@@ -368,10 +457,41 @@ def _shm_vision_worker_proc(
             except Exception:
                 break
     finally:
+        if started_reader and reader is not None and hasattr(reader, "stop"):
+            try:
+                reader.stop()
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
             pass
+
+
+def _shm_vision_worker_proc(
+    shm_path: str,
+    box_dims_xyz: Tuple[float, float, float],
+    calib_rpy_deg: Tuple[float, float, float],
+    use_rgb_prior: bool,
+    ground_max_tilt_deg: float,
+    ground_max_height_err_m: float,
+    extract_obstacles: bool,
+    min_worker_interval_s: float,
+    conn: Any,
+) -> None:
+    """Backwards-compatible wrapper forwarding SHM worker invocation to `_vision_worker_proc`."""
+    _vision_worker_proc(
+        "shm",
+        str(shm_path),
+        box_dims_xyz,
+        calib_rpy_deg,
+        use_rgb_prior,
+        ground_max_tilt_deg,
+        ground_max_height_err_m,
+        extract_obstacles,
+        min_worker_interval_s,
+        conn,
+    )
 
 
 class GeminiLiveVisionAdapter:
@@ -391,9 +511,11 @@ class GeminiLiveVisionAdapter:
         ground_max_tilt_deg: float = 1.0,
         ground_max_height_err_m: float = 0.015,
         reader: Any = None,
+        orbbec_cfg: Optional[OrbbecCameraConfig] = None,
         extract_obstacles: bool = True,
         min_worker_interval_s: float = 0.032,
         use_process_for_shm: bool = True,
+        use_process_for_orbbec: bool = True,
     ) -> None:
         self.box_dims_xyz: Tuple[float, float, float] = (
             float(box_dims_xyz[0]),
@@ -410,8 +532,10 @@ class GeminiLiveVisionAdapter:
         self.ground_max_tilt_deg = float(ground_max_tilt_deg)
         self.ground_max_height_err_m = float(ground_max_height_err_m)
         self.reader = reader
+        self.orbbec_cfg = orbbec_cfg
         self.min_worker_interval_s = max(0.0, float(min_worker_interval_s))
         self.use_process_for_shm = bool(use_process_for_shm)
+        self.use_process_for_orbbec = bool(use_process_for_orbbec)
         self.estimator = DepthBoxEstimator(
             box_dims_xyz=box_dims_xyz,
             T_torso_from_opt=compose_calibrated_gemini_extrinsic(self.calib_rpy_deg),
@@ -632,18 +756,38 @@ class GeminiLiveVisionAdapter:
         return det, True
 
     def start_async(self) -> None:
-        """Start background vision worker (isolated child process for SHM -> ZERO Python GIL impact on 50 Hz loop!)."""
-        if self._async_running or self.reader is None:
+        """Start background vision worker (isolated child process for SHM & Orbbec -> ZERO GIL contention on 50 Hz loop!)."""
+        if self._async_running or (self.reader is None and self.orbbec_cfg is None):
             return
         self._async_running = True
+
+        proc_spec: Optional[Tuple[str, Any, float]] = None
         if self.use_process_for_shm and isinstance(self.reader, ShmGemini335Reader):
+            proc_spec = ("shm", str(self.reader.shm_path), 5.0)
+        elif self.use_process_for_orbbec and self.orbbec_cfg is not None:
+            proc_spec = (
+                "orbbec",
+                {
+                    "width": int(self.orbbec_cfg.width),
+                    "height": int(self.orbbec_cfg.height),
+                    "fps": int(self.orbbec_cfg.fps),
+                    "serial_number": self.orbbec_cfg.serial_number,
+                    "decode_color_bgr": bool(self.orbbec_cfg.decode_color_bgr),
+                    "reader_factory": self.orbbec_cfg.reader_factory,
+                },
+                10.0,
+            )
+
+        if proc_spec is not None:
+            src_kind, src_cfg, ready_timeout_s = proc_spec
             ctx = mp.get_context("spawn")
             p_conn, c_conn = ctx.Pipe(duplex=True)
             self._proc_conn = p_conn
             self._proc = ctx.Process(
-                target=_shm_vision_worker_proc,
+                target=_vision_worker_proc,
                 args=(
-                    str(self.reader.shm_path),
+                    src_kind,
+                    src_cfg,
                     self.box_dims_xyz,
                     self.calib_rpy_deg,
                     self.use_rgb_prior,
@@ -653,18 +797,37 @@ class GeminiLiveVisionAdapter:
                     self.min_worker_interval_s,
                     c_conn,
                 ),
-                name="gemini_vision_proc",
+                name="gemini_vision_proc_%s" % src_kind,
                 daemon=True,
             )
             self._proc.start()
             c_conn.close()
-            # Wait for child process Python/NumPy boot BEFORE 100 Hz TX watchdog starts (zero cold-start stall!)
+            # Wait for child process boot + USB open BEFORE 100 Hz TX watchdog starts (zero cold-start stall!)
             try:
-                if self._proc_conn.poll(5.0):
-                    _ = self._proc_conn.recv()
+                if self._proc_conn.poll(ready_timeout_s):
+                    msg = self._proc_conn.recv()
+                    if isinstance(msg, tuple) and len(msg) >= 2 and msg[0] == "ready" and (not bool(msg[1])):
+                        err_s = str(msg[2]) if len(msg) >= 3 else "unknown error"
+                        self.close()
+                        raise RuntimeError("Isolated %s vision worker failed to start: %s" % (src_kind, err_s))
+                elif src_kind == "orbbec":
+                    self.close()
+                    raise RuntimeError("Timed out (%.1fs) waiting for isolated Orbbec Gemini 335 worker process!" % ready_timeout_s)
+            except RuntimeError:
+                raise
             except Exception:
                 pass
             return
+
+        if self.reader is None and self.orbbec_cfg is not None:
+            self.reader = OrbbecGemini335D2CReader(
+                width=int(self.orbbec_cfg.width),
+                height=int(self.orbbec_cfg.height),
+                fps=int(self.orbbec_cfg.fps),
+                serial_number=self.orbbec_cfg.serial_number,
+                decode_color_bgr=bool(self.orbbec_cfg.decode_color_bgr),
+            )
+            self.reader.start()
         self._async_thread = threading.Thread(target=self._async_worker_loop, name="gemini_vision_worker", daemon=True)
         self._async_thread.start()
 
@@ -1629,12 +1792,35 @@ class UnitreeG1LowLevelBridge:
 # 3. Non-Blocking FAST-LIO2 UDP Receiver (`127.0.0.1:28510`)
 # -----------------------------------------------------------------------------
 
-class FastLioUdpReceiver:
-    """Non-blocking UDP receiver for 10 Hz `FAST-LIO2` pose `(px, py, pz, qw, qx, qy, qz)`."""
+_RX_PI_DIAG = np.diag([1.0, -1.0, -1.0]).astype(np.float64)
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 28510, inverted_roll_pi: bool = True) -> None:
+
+def conjugate_rx_pi_se3(T_raw: np.ndarray) -> np.ndarray:
+    """Apply exact `R_x(pi) = diag(1, -1, -1)` conjugation for upside-down Livox Mid-360S (`P1-3`).
+
+    Maps inverted LiDAR world/body pose `(px, py, pz, qw, qx, qy, qz)` -> upright `(px, -py, -pz, qw, qx, -qy, -qz)`,
+    verified on real Unitree G1 EDU `R1.2` (`+X` forward, `+Y` left, `+yaw` CCW).
+    """
+    T = np.asarray(T_raw, dtype=np.float64)
+    p_up = _RX_PI_DIAG @ T[:3, 3]
+    R_up = _RX_PI_DIAG @ T[:3, :3] @ _RX_PI_DIAG
+    return make_se3(R_up, p_up)
+
+
+class FastLioUdpReceiver:
+    """Non-blocking UDP receiver for 10 Hz `FAST-LIO2` pose (native 68B `GLIO` `<4sd7d>`, 56B `<7d>`, or JSON)."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 28510,
+        inverted_roll_pi: bool = True,
+        apply_inverted_on_56b: bool = False,
+    ) -> None:
         self.host = str(host)
         self.port = int(port)
+        self.inverted_roll_pi = bool(inverted_roll_pi)
+        self.apply_inverted_on_56b = bool(apply_inverted_on_56b)
         self.mapper = Mid360WorldMapper(inverted_roll_pi=inverted_roll_pi)
         self._sock: Optional[socket.socket] = None
         self._last_T_wlio_mid: np.ndarray = np.eye(4, dtype=np.float64)
@@ -1647,6 +1833,8 @@ class FastLioUdpReceiver:
         self._z_lio_minus_fk: float = 0.0
         self._has_z_offset: bool = False
         self.rx_count: int = 0
+        self.last_packet_format: str = ""
+        self.last_packet_timestamp_s: float = 0.0
 
     def bind(self) -> None:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1672,9 +1860,16 @@ class FastLioUdpReceiver:
                     break
                 except OSError:
                     break
-                parsed = self._parse_packet(data)
-                if parsed is not None:
-                    self._last_T_wlio_mid = parsed
+                parsed_meta = self._parse_packet_with_meta(data)
+                if parsed_meta is not None:
+                    T_pkt, pkt_fmt, pkt_ts = parsed_meta
+                    if self.inverted_roll_pi and (
+                        pkt_fmt == "glio68" or (self.apply_inverted_on_56b and pkt_fmt in ("raw56", "json"))
+                    ):
+                        T_pkt = conjugate_rx_pi_se3(T_pkt)
+                    self._last_T_wlio_mid = T_pkt
+                    self.last_packet_format = pkt_fmt
+                    self.last_packet_timestamp_s = float(pkt_ts)
                     self._prev_rx_t = self._last_rx_t
                     self._last_rx_t = now
                     self.rx_count += 1
@@ -1727,22 +1922,48 @@ class FastLioUdpReceiver:
         return T_W_torso, age_ms
 
     @staticmethod
-    def _parse_packet(data: bytes) -> Optional[np.ndarray]:
-        if len(data) >= 56:
+    def _parse_packet_with_meta(data: bytes) -> Optional[Tuple[np.ndarray, str, float]]:
+        """Parse PC2 68-byte `GLIO` (`<4sd7d`), 56-byte `<7d>`, or JSON UDP pose packet."""
+        # 1. Native PC2 `fastlio_udp_bridge.py` 68-byte `GLIO` header + timestamp + (px,py,pz,qw,qx,qy,qz)
+        if len(data) >= 68 and data[:4] == b"GLIO":
+            try:
+                vals = struct.unpack("<4sd7d", data[:68])
+                ts_s = float(vals[1])
+                pose_vals = vals[2:9]
+                if math.isfinite(ts_s) and all(math.isfinite(v) for v in pose_vals):
+                    q = np.array(pose_vals[3:7], dtype=np.float64)
+                    if float(np.linalg.norm(q)) > 1e-6:
+                        return make_se3(quat_to_rotmat_np(q), np.array(pose_vals[:3], dtype=np.float64)), "glio68", ts_s
+            except Exception:
+                pass
+            return None
+
+        # 2. Legacy/Sim2Sim 56-byte raw `<7d>` `(px,py,pz,qw,qx,qy,qz)` (never misparse JSON starting with `{`)
+        if len(data) >= 56 and data[:4] != b"GLIO" and data[:1] != b"{":
             try:
                 vals = struct.unpack("<7d", data[:56])
                 if all(math.isfinite(v) for v in vals):
-                    R = quat_to_rotmat_np(np.array(vals[3:7], dtype=np.float64))
-                    return make_se3(R, np.array(vals[:3], dtype=np.float64))
+                    q = np.array(vals[3:7], dtype=np.float64)
+                    if float(np.linalg.norm(q)) > 1e-6:
+                        return make_se3(quat_to_rotmat_np(q), np.array(vals[:3], dtype=np.float64)), "raw56", 0.0
             except Exception:
                 pass
+
+        # 3. JSON fallback `{"pos": [...], "quat_wxyz": [...]}`
         try:
             obj = json.loads(data.decode("utf-8"))
             p = np.asarray(obj["pos"], dtype=np.float64).reshape(3)
             q = np.asarray(obj["quat_wxyz"], dtype=np.float64).reshape(4)
-            return make_se3(quat_to_rotmat_np(q), p)
+            if np.all(np.isfinite(p)) and np.all(np.isfinite(q)) and float(np.linalg.norm(q)) > 1e-6:
+                return make_se3(quat_to_rotmat_np(q), p), "json", float(obj.get("timestamp_s", 0.0))
         except Exception:
             return None
+        return None
+
+    @staticmethod
+    def _parse_packet(data: bytes) -> Optional[np.ndarray]:
+        res = FastLioUdpReceiver._parse_packet_with_meta(data)
+        return None if res is None else res[0]
 
     def close(self) -> None:
         if self._sock is not None:
@@ -1813,6 +2034,16 @@ class SessionConfig:
     geofence_radius_m: float = 3.50
     motor_temp_warn_c: float = 75.0
     motor_temp_soft_c: float = 85.0
+    # `P0-1` anti-sag landing PD gains & gentle damped IMU pitch trim in `PRE_HANGING`
+    prehang_ankle_kp: float = 75.0
+    prehang_ankle_kd: float = 5.0
+    prehang_knee_kp: float = 175.0
+    prehang_knee_kd: float = 5.5
+    prehang_waist_kp: float = 200.0
+    prehang_waist_kd: float = 6.0
+    prehang_ankle_pitch_bias_rad: float = 0.035
+    prehang_ankle_pitch_kp_imu: float = 0.80
+    prehang_ankle_pitch_kd_imu: float = 0.12
     box_settle_sec: float = 1.5
     box_settle_pos_tol_m: float = 0.03
     reanchor_move_thresh_m: float = 0.15
@@ -2085,10 +2316,36 @@ class OnboardSessionFSM:
                         "[READY] PRE_HANGING 2.5s ramp complete! Plant both feet flat on floor and press <Enter> to stand-lock."
                     )
                 q_cmd = (1.0 - alpha) * self._hang_start_q_sdk + alpha * self.runtime.default_q_sdk.astype(np.float64)
+                # `P0-1`: Reinforce static landing stiffness (ankle/knee/waist) + gentle damped IMU pitch trim
+                # smoothly over the 2.5 s ramp so feet-on-floor landing does NOT droop -15 deg at the ankles before Enter!
+                kp_hang = self.runtime.kp_sdk.copy()
+                kd_hang = self.runtime.kd_sdk.copy()
+                for j_ank in (4, 5, 10, 11):
+                    kp_hang[j_ank] = (1.0 - alpha) * kp_hang[j_ank] + alpha * float(self.cfg.prehang_ankle_kp)
+                    kd_hang[j_ank] = (1.0 - alpha) * kd_hang[j_ank] + alpha * float(self.cfg.prehang_ankle_kd)
+                for j_kn in (3, 9):
+                    kp_hang[j_kn] = (1.0 - alpha) * kp_hang[j_kn] + alpha * float(self.cfg.prehang_knee_kp)
+                    kd_hang[j_kn] = (1.0 - alpha) * kd_hang[j_kn] + alpha * float(self.cfg.prehang_knee_kd)
+                for j_w in (13, 14):
+                    kp_hang[j_w] = (1.0 - alpha) * kp_hang[j_w] + alpha * float(self.cfg.prehang_waist_kp)
+                    kd_hang[j_w] = (1.0 - alpha) * kd_hang[j_w] + alpha * float(self.cfg.prehang_waist_kd)
+                _, pit_hang_deg = quat_wxyz_to_roll_pitch_deg(lowstate.imu_quat_wxyz)
+                gy_hang = float(lowstate.imu_gyro_b[1])
+                ank_trim = alpha * float(
+                    np.clip(
+                        float(self.cfg.prehang_ankle_pitch_bias_rad)
+                        + float(self.cfg.prehang_ankle_pitch_kp_imu) * math.radians(pit_hang_deg)
+                        + float(self.cfg.prehang_ankle_pitch_kd_imu) * gy_hang,
+                        -0.08,
+                        0.14,
+                    )
+                )
+                q_cmd[4] += ank_trim
+                q_cmd[10] += ank_trim
                 res = self.safety.filter_command(
                     q_cmd_sdk=q_cmd,
-                    kp_sdk=self.runtime.kp_sdk,
-                    kd_sdk=self.runtime.kd_sdk,
+                    kp_sdk=kp_hang,
+                    kd_sdk=kd_hang,
                     imu_quat_wxyz=lowstate.imu_quat_wxyz,
                     q_meas_sdk=lowstate.q_sdk,
                     qd_meas_sdk=lowstate.qd_sdk,
@@ -2764,6 +3021,13 @@ def main() -> None:
     parser.add_argument("--udp_lowstate_port", type=int, default=28520, help="UDP LowState RX port (`--lowlevel_transport udp`)")
     parser.add_argument("--udp_lowcmd_port", type=int, default=28521, help="UDP LowCmd TX port (`--lowlevel_transport udp`)")
     parser.add_argument("--lio_port", type=int, default=None, help="Override FAST-LIO2 UDP RX port (default 28510)")
+    parser.add_argument(
+        "--lio_inverted_roll_pi",
+        type=str,
+        choices=("auto", "true", "false"),
+        default="auto",
+        help="Apply R_x(pi) inverted Mid-360S conjugation to native 68B GLIO packets (default: YAML config)",
+    )
     parser.add_argument("--camera_source", type=str, choices=("shm", "orbbec", "none"), default="shm", help="Gemini 335 source")
     parser.add_argument("--shm_path", type=str, default=None, help="Override Gemini 335 SHM binary file path")
     parser.add_argument("--camera_serial", type=str, default=None, help="Optional Orbbec serial number (`--camera_source orbbec`)")
@@ -2856,6 +3120,15 @@ def main() -> None:
         geofence_radius_m=geofence_r,
         motor_temp_warn_c=float(s_raw.get("motor_temp_warn_c", 75.0)),
         motor_temp_soft_c=float(s_raw.get("motor_temp_soft_c", 85.0)),
+        prehang_ankle_kp=float(s_raw.get("prehang_ankle_kp", 75.0)),
+        prehang_ankle_kd=float(s_raw.get("prehang_ankle_kd", 5.0)),
+        prehang_knee_kp=float(s_raw.get("prehang_knee_kp", 175.0)),
+        prehang_knee_kd=float(s_raw.get("prehang_knee_kd", 5.5)),
+        prehang_waist_kp=float(s_raw.get("prehang_waist_kp", 200.0)),
+        prehang_waist_kd=float(s_raw.get("prehang_waist_kd", 6.0)),
+        prehang_ankle_pitch_bias_rad=float(s_raw.get("prehang_ankle_pitch_bias_rad", 0.035)),
+        prehang_ankle_pitch_kp_imu=float(s_raw.get("prehang_ankle_pitch_kp_imu", 0.80)),
+        prehang_ankle_pitch_kd_imu=float(s_raw.get("prehang_ankle_pitch_kd_imu", 0.12)),
         box_settle_sec=float(cfg_raw["runtime"]["box_settle_sec"]),
         box_settle_pos_tol_m=float(cfg_raw["runtime"]["box_settle_pos_tol_m"]),
         reanchor_move_thresh_m=float(cfg_raw["runtime"]["reanchor_move_thresh_m"]),
@@ -2900,25 +3173,33 @@ def main() -> None:
         udp_lowcmd_port=int(args.udp_lowcmd_port),
     )
     lio_port = int(cfg_raw["sensors"]["mid360s"]["udp_port"]) if args.lio_port is None else int(args.lio_port)
+    lio_inv = (
+        bool(cfg_raw["sensors"]["mid360s"]["inverted_roll_pi"])
+        if args.lio_inverted_roll_pi == "auto"
+        else (args.lio_inverted_roll_pi == "true")
+    )
     lio_rx = FastLioUdpReceiver(
         host=str(cfg_raw["sensors"]["mid360s"]["udp_host"]),
         port=lio_port,
-        inverted_roll_pi=bool(cfg_raw["sensors"]["mid360s"]["inverted_roll_pi"]),
+        inverted_roll_pi=lio_inv,
     )
     cam_raw = cfg_raw["sensors"]["gemini335"]
     shm_path = str(cam_raw["shm_path"]) if args.shm_path is None else str(args.shm_path)
     cam_reader: Any = None
+    orbbec_cfg: Optional[OrbbecCameraConfig] = None
     if args.camera_source == "shm":
         cam_reader = ShmGemini335Reader(shm_path)
     elif args.camera_source == "orbbec":
-        cam_reader = OrbbecGemini335D2CReader(
-            width=848,
-            height=480,
+        # Read calibrated native D2C resolution from YAML (never hardcoded) & run in isolated child process (`P0-2`)!
+        cam_w = int(cam_raw.get("orbbec_width", cam_raw.get("width", 848)))
+        cam_h = int(cam_raw.get("orbbec_height", cam_raw.get("height", 480)))
+        orbbec_cfg = OrbbecCameraConfig(
+            width=cam_w,
+            height=cam_h,
             fps=int(cam_raw["fps"]),
             serial_number=args.camera_serial,
             decode_color_bgr=bool(cam_raw["use_rgb_prior"]),
         )
-        cam_reader.start()
 
     box_dims = tuple(float(v) for v in cfg_raw["box_spec"]["dims_xyz_m"])
     vision = GeminiLiveVisionAdapter(
@@ -2928,17 +3209,21 @@ def main() -> None:
         ground_max_tilt_deg=sess_cfg.ground_max_tilt_deg,
         ground_max_height_err_m=sess_cfg.ground_max_height_err_m,
         reader=cam_reader,
+        orbbec_cfg=orbbec_cfg,
         extract_obstacles=rt_cfg.enable_avoidance,
     )
     print(
-        "[5_session] Ready (transport=%s domain=%d nic=%s, avoidance=%s, manual_start=%s, cam=%s, ddim=%d, move_xy=%s, geofence=%.1fm). Connecting..."
+        "[5_session] Ready (transport=%s domain=%d nic=%s, lio_port=%d inv_rx_pi=%s, avoidance=%s, manual_start=%s, cam=%s%s, ddim=%d, move_xy=%s, geofence=%.1fm). Connecting..."
         % (
             args.lowlevel_transport,
             dds_domain,
             dds_nic,
+            lio_port,
+            lio_inv,
             rt_cfg.enable_avoidance,
             sess_cfg.manual_start_carry,
             args.camera_source,
+            ("(%dx%d@%d,proc)" % (orbbec_cfg.width, orbbec_cfg.height, orbbec_cfg.fps)) if orbbec_cfg is not None else "",
             ddim,
             sess_cfg.move_xy,
             sess_cfg.geofence_radius_m,

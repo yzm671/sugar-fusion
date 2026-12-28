@@ -1339,8 +1339,16 @@ class PolicyRuntime:
                     self.current_cmd_36_pol = self.gen_cmd_buffer_pol[buf_idx].copy()
 
         # 4. Assemble 510-D Tracker observation vector (sync empty-hand detour mask if active)
-        trk_obj_pos = inp.obj_pos_b.astype(np.float32)
-        trk_obj_6d = sugar_rot6d_from_quat_np(trk_q_b).astype(np.float32)
+        if (not active_carry) and (not self.pause_holding_box):
+            # Empty-hand standing states (`GROUND_VERIFY`, `SEARCH_AND_STAND`, `SAFE_STAND`, empty `PAUSED_STAND`):
+            # Feed the exact training neutral far-field anchor (`d_xy=0.85m >= d_out=0.85m`, `I_6d`) so `tracker.onnx`'s
+            # `empty_obj_mask` outputs the exact neutral standing embedding (`alpha=1.0`) — NEVER `[0,0,0]` (phantom box
+            # inside pelvis) and NEVER biased by an off-center box waiting for `'g'`!
+            trk_obj_pos = np.array([0.85, 0.0, -0.55], dtype=np.float32)
+            trk_obj_6d = np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        else:
+            trk_obj_pos = inp.obj_pos_b.astype(np.float32)
+            trk_obj_6d = sugar_rot6d_from_quat_np(trk_q_b).astype(np.float32)
         if (
             active_carry
             and (not self.is_paused)

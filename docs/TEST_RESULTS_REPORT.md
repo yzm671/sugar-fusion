@@ -3997,3 +3997,33 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 - `R5`（`90°` 箱与斜向目标）：`PENDING_REAL`
 - `R6`（持箱 `p` 锁臂暂停续搬与换位重捕）：`PENDING_REAL`
 - `B1` ~ `B3`（Stage B 杂物避障，须在 Stage A 全部通过且获操作员批准后方可启动）：`PENDING_REAL`
+
+---
+
+## 23. 面向实机 Section 22 阻塞项（P0-1 / P0-2 / P1-3）的纯代码修复与回归（2026-12-28）
+
+> 本次修复**无需重训权重**（沿用 `v3.5c` 延迟 DR 微调版 `tracker.onnx`，SHA-256 仍为 `9683697b77140235e5374cae15fe08699797a6ce9d77e863ba612fb3e616f231`），同时确认训练、运动学与仿真末端已 100% 对齐 **Unitree G1 原厂橡胶手**（`left/right_rubber_hand`，单手 `0.170 kg`，非 Revo 2 灵巧手）。
+
+### 23.1 逐项根因修复清单
+
+1. **`P0-1`（`Enter` 站立接管大迈步 + `0~5 s` 抖动）—— 控制与观测侧双点根治（无需先训 `v3.5d`）**：
+   - **修复 1A（空手站立中性远场锚点）**（`scripts/sim2real/policy_runtime.py`）：根因之一是 `GROUND_VERIFY` / 空手站立（`active_carry=False` 且非持箱暂停）时喂入 `obj_pos_b=[0,0,0]`（`d_xy=0 < d_in=0.60 m`），绕过了 `tracker.onnx` 内部的 `empty_obj_mask` 远场屏蔽，导致策略误判箱子卡在骨盆 `0 m` 处；现强制在空手站立态输入与训练一致的中性远场锚点 `[0.85, 0.0, -0.55]` + `I_6d`（`alpha=1.0`）。
+   - **修复 1B（`PRE_HANGING` 落地防下垂刚度 + 阻尼俯仰微调）**（`scripts/sim2real/deploy_g1_onboard.py`、`sim2real/configs/g1edu_u2_v6_v35b.yaml`）：根因之二是 `PRE_HANGING` 开环落地踝刚度仅 `28.5 Nm/rad`，自重承重下垂 `-15° ~ -16.7°`；现随 2.5 s 斜坡平滑提升落地保持刚度（踝 `kp=75 / kd=5.0`、膝 `175 / 5.5`、腰 `200 / 6.0`）并叠加限幅阻尼俯仰微调 `clip(0.035 + 0.80*pitch + 0.12*gyro_y, -0.08, +0.14)`，按 `Enter` 后切回标准 RL 增益。
+   - **闭环 MuJoCo 落地复现对照（`16 ms` 延迟、无吊绳承重 `1.5 s` 后按 `Enter`）**：
+     - 修复前（旧刚度 + `obj=[0,0,0]`）：`0~2 s` 腿标准差 `15.78°`、`maxFootZ=1.034 m`（失稳大迈步/摔倒）；
+     - 修复后（防下垂刚度/俯仰微调 + 中性锚点）：接管前 `prePit=+1.3°`、`ankSag=-3.2°`，接管后 `0~2 s` 腿标准差降至 **`3.18°`**、`2~5 s` 降至 **`0.35°`**、`5~7 s` 降至 **`0.01°`**、`maxQd=1.88 rad/s`、**`maxFootZ=0.048 m`（双脚贴地零迈步）**、`minPZ=0.732 m`。
+   - *注*：仅当实机复测 `R3` 在本纯代码修复后仍出现肉眼不可接受的初始右腿偏置时，再启动 `v3.5d` 服务端微调。
+2. **`P0-2`（`--camera_source orbbec` 线程 GIL 争用）**：
+   - 将 `deploy_g1_onboard.py` 的 `_shm_vision_worker_proc` 泛化为 `_vision_worker_proc(source_kind, ...)`，新增可序列化 `OrbbecCameraConfig`，使 **`--camera_source orbbec` 与 `--camera_source shm` 均在独立 `multiprocessing`（`spawn`）子进程内完成取流、D2C 对齐与 `DepthBoxEstimator` 聚类**（启动 TX 前完成子进程握手校验，彻底消除主控 50 Hz 回路的 Python GIL 争用）。
+3. **`P1-3`（`FastLioUdpReceiver` 原生支持 68B `GLIO` 与 `R_x(π)` 倒装共轭）**：
+   - 在 `FastLioUdpReceiver._parse_packet_with_meta()` 中原生支持 PC2 `fastlio_udp_bridge.py` 输出的 68 字节 `GLIO`（`<4sd7d`），并在 `inverted_roll_pi=True` 时自动施加 `conjugate_rx_pi_se3()`（`p=(px,-py,-pz), q=(qw,qx,-qy,-qz)`），**不再依赖外部 `glio_to_56b_relay.py` 中继**；同时保持 56 字节 `<7d>`（Sim2Sim 与预共轭流）和 JSON 100% 兼容，新增 `--lio_inverted_roll_pi {auto,true,false}` 开关。
+4. **配置对齐与 TensorRT 评估**：
+   - `sim2real/configs/g1edu_u2_v6_v35b.yaml` 显式对齐 `orbbec_width=848, orbbec_height=480`（与 `width=848, height=480` 标定内参一致）与 `shm_width=424, shm_height=240`，`deploy_g1_onboard.py` 改为读取配置文件分辨率（移除硬编码）。
+   - **TensorRT 评估**：在 Orin NX 开启 `jetson_clocks` 且消除视觉 GIL 后，CPU ONNXRuntime 实测 `FSM Compute p99=6.65 ms`、`Loop p99=11.11 ms`（`0` 步 ≥20 ms），已具备近 2 倍实时余量且零 CUDA Context 并发风险；故当前保持 CPU ORT 为默认，已编译的 3 个 `trtexec --fp16` 引擎保留为后续 Stage B 备选。
+
+### 23.2 本机严格零 PyTorch 回归验证结果
+
+- `tests/test_sim2real_deployment.py`：**9/9 PASS**（`30.17 s`，含新增 `TC-12` 第 21 项 `P0-1` 中性站立与 `PRE_HANGING` 防下垂、第 22 项 `P1-3` 68B `GLIO` + `R_x(π)` 正负号与 56B 兼容、第 23 项 `P0-2` `orbbec` 独立子进程 IPC 回归）；`TC-08` 落点 `4.2 cm`，`TC-11` 双进程 `fsm_p99=5.14 ms / loop_p99=7.36 ms / ls_age_max=0.0 ms / wd=0`。
+- `orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: checked=14 ok=True`，`tracker_p99=2.349 ms`、`generator_max=19.30 ms`、`loop_compute_p99=5.99 ms`，3 个 ONNX 均为 `opset=16 / trt85_safe=True`）。
+- 本地双进程 `--manual_start` 完整搬箱回归（`S1@12ms`）：完整通过 `PRE_HANGING → GROUND_VERIFY → SEARCH_AND_STAND [ARMED] → CARRY_ACTIVE → SAFE_STAND → DAMPING_HOLD`，`FSM p99=5.33 ms`、`Loop p99=7.91 ms`、`LowState Age p99=0.00 ms`、`TX WD=0/0`、`Min Carry Goal Dist=1.6 cm`。
+- **实机待复测项（`PENDING_REAL`）**：PC2 拉取新提交重新打包后，复测 `R1.2`（去掉中继直连 68B `GLIO` 端口 `28510`）、`R3`（`Enter` 站立接管大迈步消除 + `--camera_source orbbec` 独立子进程 `Loop p99 < 14 ms / 0 步 ≥20 ms`），通过后解锁 `R4 ~ R6`。

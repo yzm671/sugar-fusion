@@ -19,7 +19,7 @@
 | **头部深度相机** | 35° 刚性支架固连在 `torso_link`；Orbbec Gemini 335 接 G1 **6 号 USB 3.2 口**，固件 `1.4.60`，VID:PID `2bc5:0800`；**按序列号选设备，严禁写死 `/dev/videoN`**；`pyorbbecsdk2==2.1.3`（V4L2），彩色 `YUYV` + 深度 `Y16 (1 mm/unit, 0=无效)` 均 `30 fps` 帧同步 + `ob.AlignFilter(COLOR_STREAM)` D2C 对齐（畸变取全 0） | [gemini335_camera.py](../scripts/sim2real/gemini335_camera.py) |
 | **相机内参 (D2C)** | `848×480`：`fx=459.826782, fy=460.041077, cx=425.798218, cy=239.922607`（HFOV `85.360°`, VFOV `55.101°`）；`640×480`：`cx=321.798218` 其余相同 | `GEMINI335_D2C_848X480` |
 | **相机外参 (`torso_link`)** | 彩色光心在 `torso_link`（`+X` 前、`+Y` 左、`+Z` 上）平移 `pos = (0.101633, 0.0, 0.402900) m`，光轴向下俯仰 `35.0°`（`0.6108652 rad`）；支架微倾误差通过 `c` 键在线标定写入 `sim2real/configs/gemini335_calib.yaml` | `T_TORSO_GEMINI335_COLOR` |
-| **激光雷达与里程计** | Livox Mid-360S（IP `192.168.123.120`, `dev_type=35`, 倒装 `inverted_roll_pi=true`）+ `FAST-LIO2` 10 Hz 输出到 `UDP 127.0.0.1:28510`（56 字节小端 `<7d>`：`px,py,pz,qw,qx,qy,qz` 或 JSON `{"pos":[...],"quat_wxyz":[...]}`）；主控内部自动与 50 Hz IMU + 腰部/支撑脚 FK 融合为 50 Hz 6-DoF `T_W_torso` | `FastLioUdpReceiver` |
+| **激光雷达与里程计** | Livox Mid-360S（IP `192.168.123.120`, `dev_type=35`, 倒装 `inverted_roll_pi=true`）+ `FAST-LIO2` 10 Hz 输出到 `UDP 127.0.0.1:28510`（**原生兼容 PC2 68 字节 `GLIO` `<4sd7d>` 并自动做 `R_x(π)` 倒装共轭 `p=(px,-py,-pz), q=(qw,qx,-qy,-qz)`**，不再需要外部中继；同时兼容 56 字节 `<7d>` 与 JSON）；主控内部自动与 50 Hz IMU + 腰部/支撑脚 FK 融合为 50 Hz 6-DoF `T_W_torso` | `FastLioUdpReceiver` |
 | **标准搬运纸箱** | `0.34 × 0.30 × 0.28 m`（`+X_box=0.34 m` 长边、`+Y_box=0.30 m` 夹持宽、`H=0.28 m`、`rest_center_z=0.14 m`）；**实机建议配重 `0.5~1.0 kg`** 避免空纸箱被轻微触碰滑走 | `g1edu_u2_v6_v35b.yaml` `box_spec` |
 
 > **若实验室实际纸箱尺寸不同**：上机前实测长×宽×高，修改 [sim2real/configs/g1edu_u2_v6_v35b.yaml](../sim2real/configs/g1edu_u2_v6_v35b.yaml) 中的 `box_spec.dims_xyz_m`（注意第 2 维为双手夹持宽度，建议保持接近 `0.30 m`，范围 `0.26~0.34 m`）与 `box_spec.rest_center_z_m`（箱高的一半）。
@@ -82,7 +82,7 @@
                                                                              [G1 底层 rt/lowcmd (CRC32)]
 ```
 
-> **关于 ONNX Runtime 与 TensorRT 说明**：当前 `deploy_g1_onboard.py` 默认使用 `ONNX Runtime CPUExecutionProvider`（单线程 `intra_threads=1` + 关闭自旋 `allow_spinning=0`），在普通 4 核笔记本 CPU 上已做到 `Tracker p99 ≈ 2.5~3.5 ms`、`Generator DDIM-4 ≈ 18~24 ms`（异步后台线程，预算 `< 120 ms`），完全满足 `INV-11` 实时预算且零 CUDA Context 并发风险。在 Jetson Orin NX 上请同时用 `trtexec` 实测 FP16 引擎编译与 GPU 耗时并记录；仅当 Orin NX ARM CPU 实测 `generator_max_ms > 90 ms` 时，才需切换 Generator 后端为 TRT/CUDA EP。
+> **关于 ONNX Runtime 与 TensorRT 说明**：`deploy_g1_onboard.py` 默认使用 `ONNX Runtime CPUExecutionProvider`（单线程 `intra_threads=1` + 关闭自旋 `allow_spinning=0`），且 **`--camera_source shm` 与 `--camera_source orbbec` 均已隔离到独立 `multiprocessing` 子进程**（彻底消除主控 50 Hz 回路 GIL 争用）。在 Orin NX（开启 `jetson_clocks`）实测 CPU ORT 已做到 `FSM Compute p99 = 6.65 ms`、`Loop p99 = 11.11 ms`（0 步 ≥ 20 ms），`Generator DDIM-4 = 42.6 ms < 120 ms`；因此当前保持零 CUDA Context 风险的 CPU ORT 为默认，3 个 `trtexec --fp16` 引擎（`0.60 / 0.30 / 3.37 ms`）保留作后续 Stage B 性能余量备选。
 
 ---
 

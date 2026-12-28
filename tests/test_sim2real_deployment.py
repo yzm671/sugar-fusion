@@ -1649,6 +1649,168 @@ class TestSim2RealDeployment(unittest.TestCase):
         ok_lo, msg_lo = br_lo.ensure_debug_mode(auto_release=True)
         self.assertTrue(ok_lo)
         self.assertEqual(msg_lo, "sim2sim_loopback_skip")
+
+        # 21. Section 22 P0-1 regression: empty-hand standing (`active_carry=False`) MUST feed neutral far-field anchor
+        #     (never `[0,0,0]` pelvis phantom box), AND `PRE_HANGING` MUST ramp anti-sag landing stiffness + pitch trim!
+        rt_p01 = _load_onnx_runtime(enable_avoidance=False)
+        T_st = np.eye(4, dtype=np.float64)
+        T_st[2, 3] = 0.76
+        rt_p01.init_history_from_measurement(q0, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+        inp_zero = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=T_st,
+            obj_pos_b=np.zeros(3),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.zeros(3),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.14,
+            est_obj_speed_mps=0.0,
+            pelvis_z_m=0.76,
+            max_ankle_z_m=0.04,
+            fusion_state="VISION_TRACK",
+        )
+        out_z0 = rt_p01.step(inp_zero, active_carry=False)
+        self.assertLess(float(np.max(np.abs(out_z0.q_target_sdk - q0))), 0.12)
+        rt_p01.reset_state()
+        rt_p01.init_history_from_measurement(q0, np.zeros(29), np.zeros(3), np.array([0.0, 0.0, -1.0]))
+        inp_neut = RuntimeStepInput(
+            q_sdk=q0,
+            qd_sdk=np.zeros(29),
+            base_ang_vel_b=np.zeros(3),
+            project_gravity_b=np.array([0.0, 0.0, -1.0]),
+            T_W_torso=T_st,
+            obj_pos_b=np.array([0.85, 0.0, -0.55]),
+            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            gen_obj_pos_b=np.array([0.85, 0.0, -0.55]),
+            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0]),
+            est_obj_z_m=0.14,
+            est_obj_speed_mps=0.0,
+            pelvis_z_m=0.76,
+            max_ankle_z_m=0.04,
+            fusion_state="VISION_TRACK",
+        )
+        out_n0 = rt_p01.step(inp_neut, active_carry=False)
+        self.assertTrue(np.allclose(out_z0.q_target_sdk, out_n0.q_target_sdk, atol=1e-6))
+
+        fsm_hang = OnboardSessionFSM(rt_p01, SafetyGuard(), BoxPoseFusionFSM(), G1NumpyKinematics(), SessionConfig())
+        r_hang = None
+        for _ in range(126):
+            r_hang = fsm_hang.step(
+                lowstate=_make_lowstate(q0),
+                T_W_torso=T_st,
+                lio_age_ms=10.0,
+                vision_det=None,
+                has_new_vision_frame=False,
+            )
+        self.assertIsNotNone(r_hang)
+        self.assertAlmostEqual(float(r_hang.kp_sdk[4]), 75.0, places=2)
+        self.assertAlmostEqual(float(r_hang.kp_sdk[10]), 75.0, places=2)
+        self.assertAlmostEqual(float(r_hang.kp_sdk[3]), 175.0, places=2)
+        self.assertAlmostEqual(float(r_hang.kp_sdk[14]), 200.0, places=2)
+        self.assertAlmostEqual(float(r_hang.q_target_sdk[4] - q0[4]), 0.035, delta=1e-3)
+        # Forward torso lean (+5 deg) increases ankle pitch gravity trim smoothly within [+0.035, +0.14] rad
+        pit5 = math.radians(5.0)
+        q_pit5 = np.array([math.cos(0.5 * pit5), 0.0, math.sin(0.5 * pit5), 0.0], dtype=np.float64)
+        r_hang_p = fsm_hang.step(
+            lowstate=_make_lowstate(q0, imu_quat=q_pit5),
+            T_W_torso=T_st,
+            lio_age_ms=10.0,
+            vision_det=None,
+            has_new_vision_frame=False,
+        )
+        self.assertGreater(float(r_hang_p.q_target_sdk[4] - q0[4]), 0.08)
+        self.assertLessEqual(float(r_hang_p.q_target_sdk[4] - q0[4]), 0.1401)
+        rt_p01.close()
+
+        # 22. Section 22 P1-3 regression: FastLioUdpReceiver native 68-byte GLIO (`<4sd7d`) + `R_x(pi)` conjugation!
+        import socket
+        from scripts.sim2real.deploy_g1_onboard import FastLioUdpReceiver
+
+        lio_test = FastLioUdpReceiver(host="127.0.0.1", port=0, inverted_roll_pi=True)
+        lio_test.bind()
+        try:
+            assert lio_test._sock is not None
+            test_port = int(lio_test._sock.getsockname()[1])
+            tx_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                # Push forward (+0.113), push left on inverted Mid-360S (-0.112 -> +0.112), CCW yaw +169.3 (-169.3 raw)
+                yaw_raw = math.radians(-169.3)
+                pkt68 = struct.pack(
+                    "<4sd7d",
+                    b"GLIO",
+                    1234.5,
+                    0.113,
+                    -0.112,
+                    -0.008,
+                    math.cos(0.5 * yaw_raw),
+                    0.0,
+                    0.0,
+                    math.sin(0.5 * yaw_raw),
+                )
+                tx_s.sendto(pkt68, ("127.0.0.1", test_port))
+                time.sleep(0.02)
+                T_lio_up, age_lio = lio_test.drain()
+                self.assertEqual(lio_test.last_packet_format, "glio68")
+                self.assertLess(age_lio, 200.0)
+                self.assertAlmostEqual(float(T_lio_up[0, 3]), 0.113, delta=1e-4)
+                self.assertAlmostEqual(float(T_lio_up[1, 3]), 0.112, delta=1e-4)
+                self.assertAlmostEqual(float(T_lio_up[2, 3]), 0.008, delta=1e-4)
+                yaw_up_deg = math.degrees(math.atan2(float(T_lio_up[1, 0]), float(T_lio_up[0, 0])))
+                self.assertAlmostEqual(yaw_up_deg, 169.3, delta=0.1)
+
+                # Legacy 56-byte Sim2Sim packet MUST stay upright unchanged (`apply_inverted_on_56b=False`)!
+                pkt56 = struct.pack("<7d", 0.50, 0.25, 0.76, 1.0, 0.0, 0.0, 0.0)
+                tx_s.sendto(pkt56, ("127.0.0.1", test_port))
+                time.sleep(0.02)
+                T_lio_56, _ = lio_test.drain()
+                self.assertEqual(lio_test.last_packet_format, "raw56")
+                self.assertAlmostEqual(float(T_lio_56[0, 3]), 0.50, delta=1e-4)
+                self.assertAlmostEqual(float(T_lio_56[1, 3]), 0.25, delta=1e-4)
+            finally:
+                tx_s.close()
+        finally:
+            lio_test.close()
+
+        # 23. Section 22 P0-2 regression: `--camera_source orbbec` MUST run in an isolated `multiprocessing` child
+        #     process (ZERO main-loop GIL contention; non-blocking submit/pop < 5 ms)!
+        from scripts.sim2real.deploy_g1_onboard import OrbbecCameraConfig
+
+        ad_proc = GeminiLiveVisionAdapter(
+            orbbec_cfg=OrbbecCameraConfig(
+                width=848,
+                height=480,
+                fps=30,
+                decode_color_bgr=False,
+                reader_factory="builtin:synthetic_ground",
+            ),
+            use_process_for_orbbec=True,
+            min_worker_interval_s=0.02,
+        )
+        ad_proc.start_async()
+        try:
+            self.assertIsNotNone(ad_proc._proc)
+            self.assertTrue(ad_proc._proc.is_alive())
+            self.assertIsNone(ad_proc._async_thread)
+            t_sub0 = time.perf_counter()
+            ad_proc.submit_async_state(kin_cal, mode="ground", T_W_torso=T_st)
+            sub_ms = (time.perf_counter() - t_sub0) * 1000.0
+            self.assertLess(sub_ms, 10.0)
+            got_g = None
+            deadline_p = time.monotonic() + 5.0
+            while time.monotonic() < deadline_p:
+                _, _, g_chk, _, _, _ = ad_proc.pop_async_result()
+                if g_chk is not None:
+                    got_g = g_chk
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(got_g)
+            self.assertTrue(bool(got_g[0]))
+            self.assertLess(float(got_g[1]), 0.5)
+        finally:
+            ad_proc.close()
         rt.close()
 
 
