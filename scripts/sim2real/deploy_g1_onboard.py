@@ -1884,6 +1884,7 @@ class OnboardSessionFSM:
         self._hang_start_q_sdk: Optional[np.ndarray] = None
         self._hang_step: int = 0
         self._carry_armed: bool = False
+        self._armed_shift_streak: int = 0
         self._armed_anchor_xy_w: Optional[np.ndarray] = None
         self._armed_det_pos_b: Optional[np.ndarray] = None
         self._armed_det_quat_b: Optional[np.ndarray] = None
@@ -2158,6 +2159,7 @@ class OnboardSessionFSM:
                 self._settle_start_t = None
                 self._settle_miss_streak = 0
                 self._carry_armed = False
+                self._armed_shift_streak = 0
                 self._armed_anchor_xy_w = None
                 self._armed_det_pos_b = None
                 self._armed_det_quat_b = None
@@ -2231,23 +2233,50 @@ class OnboardSessionFSM:
             )
             if ok_box and has_new_vision_frame and vision_det is not None:
                 self._settle_miss_streak = 0
-                cur_xy_w = (T_W_torso[:3, :3] @ vision_det.obj_pos_b + T_W_torso[:3, 3])[:2]
-                if self._settle_ref_xy is None or float(np.linalg.norm(cur_xy_w - self._settle_ref_xy)) > self.cfg.box_settle_pos_tol_m:
-                    self._settle_ref_xy = cur_xy_w.copy()
-                    self._settle_steps = 1
-                    self._settle_start_t = float(lowstate.timestamp_s)
-                    self._carry_armed = False
+                cur_xy_w = (T_vis[:3, :3] @ vision_det.obj_pos_b + T_vis[:3, 3])[:2]
+                if self._carry_armed and self._settle_ref_xy is not None:
+                    # Hysteresis + 3-frame debounce once [ARMED]: single-frame Gemini 335 stereo jitter (>6cm)
+                    # MUST NOT silently disarm the operator's 'g' trigger! Only >=3 consecutive real shifts (>10cm) disarm.
+                    shift_m = float(np.linalg.norm(cur_xy_w - self._settle_ref_xy))
+                    disarm_tol_m = max(0.10, 1.5 * float(self.cfg.box_settle_pos_tol_m))
+                    if shift_m > disarm_tol_m:
+                        self._armed_shift_streak += 1
+                        if self._armed_shift_streak >= 3:
+                            self._armed_shift_streak = 0
+                            self._settle_ref_xy = cur_xy_w.copy()
+                            self._settle_steps = 1
+                            self._settle_start_t = float(lowstate.timestamp_s)
+                            self._carry_armed = False
+                            self.last_alert = (
+                                "[DISARMED] Box shifted > %.2fm for 3 frames; re-settling before [ARMED]."
+                                % disarm_tol_m
+                            )
+                    else:
+                        self._armed_shift_streak = 0
+                        if shift_m <= float(self.cfg.box_settle_pos_tol_m):
+                            self._settle_ref_xy = 0.90 * self._settle_ref_xy + 0.10 * cur_xy_w
+                            self._armed_anchor_xy_w = self._settle_ref_xy.copy()
+                            self._armed_det_pos_b = np.asarray(vision_det.obj_pos_b, dtype=np.float64).copy()
+                            self._armed_det_quat_b = np.asarray(vision_det.obj_quat_b, dtype=np.float64).copy()
                 else:
-                    self._settle_ref_xy = 0.90 * self._settle_ref_xy + 0.10 * cur_xy_w
-                    self._settle_steps += 1
+                    self._armed_shift_streak = 0
+                    if self._settle_ref_xy is None or float(np.linalg.norm(cur_xy_w - self._settle_ref_xy)) > self.cfg.box_settle_pos_tol_m:
+                        self._settle_ref_xy = cur_xy_w.copy()
+                        self._settle_steps = 1
+                        self._settle_start_t = float(lowstate.timestamp_s)
+                        self._carry_armed = False
+                    else:
+                        self._settle_ref_xy = 0.90 * self._settle_ref_xy + 0.10 * cur_xy_w
+                        self._settle_steps += 1
                 wall_elapsed = (
                     max(0.0, float(lowstate.timestamp_s) - float(self._settle_start_t))
                     if self._settle_start_t is not None
                     else 0.0
                 )
                 req_steps = max(1, int(round(float(self.cfg.box_settle_sec) / max(1e-3, self.cfg.control_dt))))
-                settled_ok = (self._settle_steps >= req_steps) or (
-                    wall_elapsed >= float(self.cfg.box_settle_sec) and self._settle_steps >= 5
+                settled_ok = (not self._carry_armed) and (
+                    (self._settle_steps >= req_steps)
+                    or (wall_elapsed >= float(self.cfg.box_settle_sec) and self._settle_steps >= 5)
                 )
                 if settled_ok:
                     anchor_xy_w = self._settle_ref_xy.copy() if self._settle_ref_xy is not None else cur_xy_w.copy()
@@ -2272,6 +2301,7 @@ class OnboardSessionFSM:
                         )
                     elif self.cfg.manual_start_carry:
                         self._carry_armed = True
+                        self._armed_shift_streak = 0
                         self._armed_anchor_xy_w = anchor_xy_w.copy()
                         self._armed_det_pos_b = np.asarray(vision_det.obj_pos_b, dtype=np.float64).copy()
                         self._armed_det_quat_b = np.asarray(vision_det.obj_quat_b, dtype=np.float64).copy()
@@ -2298,11 +2328,16 @@ class OnboardSessionFSM:
                         self.last_alert = "CARRY_ACTIVE started (gdist=%.2fm)." % gdist
             elif has_new_vision_frame:
                 self._settle_miss_streak += 1
-                if self._settle_miss_streak >= 3:
+                req_miss = 6 if self._carry_armed else 3
+                if self._settle_miss_streak >= req_miss:
+                    was_armed = bool(self._carry_armed)
                     self._settle_steps = 0
                     self._settle_ref_xy = None
                     self._settle_start_t = None
                     self._carry_armed = False
+                    self._armed_shift_streak = 0
+                    if was_armed:
+                        self.last_alert = "[DISARMED] Box lost from view for %d frames; waiting for box." % req_miss
 
             if self.state == "SEARCH_AND_STAND" and self.cfg.manual_start_carry and key == "g":
                 if self._carry_armed and self._armed_anchor_xy_w is not None and self._armed_det_pos_b is not None:
@@ -2334,6 +2369,7 @@ class OnboardSessionFSM:
                             self._reanchor_streak = 0
                             self._vision_loss_frames = 0
                             self._carry_armed = False
+                            self._armed_shift_streak = 0
                             self.runtime.has_lifted_box = False
                             self.runtime.is_latched = False
                             self.runtime.is_paused = False
@@ -2458,6 +2494,7 @@ class OnboardSessionFSM:
                     self._settle_start_t = None
                     self._settle_miss_streak = 0
                     self._carry_armed = False
+                    self._armed_shift_streak = 0
                     self.state = "SEARCH_AND_STAND"
                     self.last_alert = "Returned to SEARCH_AND_STAND from empty pause."
 
@@ -2470,6 +2507,7 @@ class OnboardSessionFSM:
                 self._settle_start_t = None
                 self._settle_miss_streak = 0
                 self._carry_armed = False
+                self._armed_shift_streak = 0
                 self.state = "SEARCH_AND_STAND"
                 self.last_alert = "Returned to SEARCH_AND_STAND from SAFE_STAND."
 

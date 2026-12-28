@@ -598,6 +598,7 @@ class TestSim2RealDeployment(unittest.TestCase):
                         "--summary_json",
                         str(sum_p),
                     ],
+                    stdin=subprocess.DEVNULL,
                     stdout=fs,
                     stderr=subprocess.STDOUT,
                 )
@@ -629,6 +630,7 @@ class TestSim2RealDeployment(unittest.TestCase):
                         "--log_dir",
                         str(log_dir),
                     ],
+                    stdin=subprocess.DEVNULL,
                     stdout=fd,
                     stderr=subprocess.STDOUT,
                 )
@@ -1423,6 +1425,58 @@ class TestSim2RealDeployment(unittest.TestCase):
         self.assertEqual(fsm_r10.state, "SEARCH_AND_STAND")
         self.assertTrue(fsm_r10._carry_armed)
         self.assertIn("[ARMED]", fsm_r10.last_alert)
+
+        # Round 11 R11-1 regression: single/double stereo depth outlier (+8cm / +15cm) and up to 4 transient
+        # missing frames while [ARMED] MUST NOT silently disarm 'g'! Only >=3 real shift frames or >=6 misses disarm.
+        det_jitter_8cm = _make_det((0.98, 0.0, -0.62))
+        det_jitter_15cm = _make_det((1.05, 0.0, -0.62))
+        for k_j, d_j in enumerate((det_jitter_8cm, det_jitter_15cm, det_jitter_15cm)):
+            fsm_r10.step(
+                lowstate=_make_lowstate(q0, t_s=3.70 + 0.02 * k_j),
+                T_W_torso=T_org,
+                lio_age_ms=10.0,
+                vision_det=d_j,
+                has_new_vision_frame=True,
+            )
+            self.assertTrue(fsm_r10._carry_armed)
+        for k_m in range(4):
+            fsm_r10.step(
+                lowstate=_make_lowstate(q0, t_s=3.80 + 0.02 * k_m),
+                T_W_torso=T_org,
+                lio_age_ms=10.0,
+                vision_det=None,
+                has_new_vision_frame=True,
+            )
+            self.assertTrue(fsm_r10._carry_armed)
+        # 1 good frame resets miss/shift streaks; then 3 consecutive +15cm real relocation frames MUST disarm explicitly!
+        fsm_r10.step(
+            lowstate=_make_lowstate(q0, t_s=3.90),
+            T_W_torso=T_org,
+            lio_age_ms=10.0,
+            vision_det=det_r10,
+            has_new_vision_frame=True,
+        )
+        self.assertTrue(fsm_r10._carry_armed)
+        for k_sh in range(3):
+            fsm_r10.step(
+                lowstate=_make_lowstate(q0, t_s=3.92 + 0.02 * k_sh),
+                T_W_torso=T_org,
+                lio_age_ms=10.0,
+                vision_det=det_jitter_15cm,
+                has_new_vision_frame=True,
+            )
+        self.assertFalse(fsm_r10._carry_armed)
+        self.assertIn("[DISARMED]", fsm_r10.last_alert)
+        # Re-settle at det_r10 so [ARMED] is back for the 'g' test below!
+        for k_s2 in range(10):
+            fsm_r10.step(
+                lowstate=_make_lowstate(q0, t_s=4.00 + 0.02 * k_s2),
+                T_W_torso=T_org,
+                lio_age_ms=10.0,
+                vision_det=det_r10,
+                has_new_vision_frame=True,
+            )
+        self.assertTrue(fsm_r10._carry_armed)
 
         # Press 'g' -> immediately transitions to CARRY_ACTIVE!
         fsm_r10.step(
