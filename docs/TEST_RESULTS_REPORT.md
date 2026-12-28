@@ -4027,3 +4027,112 @@ S1 使用 `straight`，S2 使用 `rot90`，主控均为 `--move_xy 0.90 0.0`。S
 - `orin_check.py --mode all --ddim_steps 4`：**PASS**（`Py3.8 AST: checked=14 ok=True`，`tracker_p99=2.349 ms`、`generator_max=19.30 ms`、`loop_compute_p99=5.99 ms`，3 个 ONNX 均为 `opset=16 / trt85_safe=True`）。
 - 本地双进程 `--manual_start` 完整搬箱回归（`S1@12ms`）：完整通过 `PRE_HANGING → GROUND_VERIFY → SEARCH_AND_STAND [ARMED] → CARRY_ACTIVE → SAFE_STAND → DAMPING_HOLD`，`FSM p99=5.33 ms`、`Loop p99=7.91 ms`、`LowState Age p99=0.00 ms`、`TX WD=0/0`、`Min Carry Goal Dist=1.6 cm`。
 - **实机待复测项（`PENDING_REAL`）**：PC2 拉取新提交重新打包后，复测 `R1.2`（去掉中继直连 68B `GLIO` 端口 `28510`）、`R3`（`Enter` 站立接管大迈步消除 + `--camera_source orbbec` 独立子进程 `Loop p99 < 14 ms / 0 步 ≥20 ms`），通过后解锁 `R4 ~ R6`。
+
+## 24. 实机部署联调第二轮实测（2026-12-28，提交 `0845bf2` · 阶段 0、R1.2、R3 全绿通过及 R4 深蹲杆臂根因定位）
+
+本节仅记录基于提交 `0845bf240bfb` 的真实 Unitree G1 EDU (29-DoF，**原厂橡胶手，非 Revo 2**) 与 Jetson Orin NX PC2 实测结果；**未执行/未通过项均严格标注，未编造任何数据**。本轮已全面验证 Section 23 三项修复（`P0-1`、`P0-2`、`P1-3`）生效，阶段 0、`R1.2`、`R3-A`、`R3-B` 全部满分通过；但在 `R4` 实机搬箱中精确捕获到仿真不可见的 `P0-4`（Mid-360S `0.41618 m` 杆臂未扣除导致深蹲时产生 `33.8 cm` 目标距离系统偏差）与 `P1-5`（深蹲近景 `vision_ms` 飙升至 `138~369 ms`），经操作员同意暂停在 `R4` 归档回传主开发机修复。
+
+| 阶段 / 项 | 状态 | 关键实测结论 |
+| :--- | :---: | :--- |
+| 阶段 0：PC2 `orin_check.py --mode all --ddim_steps 4` | PASS | `RC=0`，零 PyTorch，`Py3.8 AST: checked=13 ok=True`，`loop_compute_p99=7.864 ms`（`<14.0`），3 ONNX `trt85_safe=True` |
+| `R1.2`：原生 68B `GLIO` 直连 UDP `28510`（无中继） | PASS | 停用 `glio_to_56b_relay.py` 与相机 HTTP 服务；`10.00 Hz`、`fmts=['glio68']`、`inv_rx_pi=True`；机体系 `+X/+Y/+yaw` 全正号 |
+| `R3-A`：无视觉落地站立（`session_20261228-195855`） | PASS | `Enter` 前踝下垂由 `-14.6°/-13.6°` 降至 `-5.5°/-5.1°`，`+0..2 s` `q_leg_std=1.41°`（零迈步），`+2..5 s` `0.00°`，`GV Loop p99=9.83 ms`（`0` 步 ≥20 ms） |
+| `R3-B`：`orbbec` 独立子进程（`session_20261228-200334`） | PASS | `SEARCH Loop p99=12.65 ms`、`max=14.18 ms`（**`0` 步 ≥20 ms**）；`vision_ms p50/p99=38.85/45.36 ms`；箱位末 10 s `std=[0.92, 0.74, 0.82] cm` |
+| `R4 #1`：`90°` 横摆误测（`session_20261228-200955`） | 碰箱退出 | `CARRY` `4.52 s`，`Loop p99=13.68 ms`（`0` 步 ≥20 ms）；因 `34 cm` 边朝向机器人（`90°` 横摆），策略主动左转绕边并在 `t=4.18 s` 碰滑箱子 `+24.4 cm` |
+| `R4 #2`：`0°` 正摆实测（`session_20261228-203911`） | **BLOCKED** | 直线走近极稳，`CARRY` `8.92 s`，`Loop p99=13.19 ms`（`0` 步 ≥20 ms）；因 **`P0-4` Mid-360S `0.41618 m` 杆臂误差**（`gd: 0.925→0.587→0.916 m`）叠加 **`P1-5` 近景视觉 `138~369 ms`**，双掌短 `10~15 cm` 抓空边缘 |
+| `R4` 完搬 / `R5` / `R6` / `B1` ~ `B3` | `PENDING_REAL` | 未通过 / 未执行 |
+
+### 24.1 部署包更新与阶段 0 快速自检（`0845bf240bfb`）
+
+- **打包与 PC2 原地同步**：本地仓库对齐 `origin/v2-speed-opt`（`0845bf240bfb`，已核对 `8719969..d6913a2` 无差异），生成 `fusion-g1-runner-v35b.tar.gz`（`23` 文件、`53.46 MiB`、`56,059,994` bytes、SHA-256 `9c8fea40562ea68638f79b7da2970327b09175337188ad47be50e6559fd15fca`）。原地解压至 PC2 `~/fusion-g1-runner`（完整保留 `gemini335_calib.yaml`、`v35b_trt_fp16/` 与历史 `logs/sim2real/`）：
+  - `REVISION.txt`：`bundle=fusion-g1-runner-v35b`、`git_head=0845bf240bfb`、`build_utc=2026-12-28T11:50:43Z`；
+  - `sha256sum -c SHA256SUMS`：**22/22 OK**；
+  - `tracker.onnx` SHA-256：`9683697b77140235e5374cae15fe08699797a6ce9d77e863ba612fb3e616f231`（未重训，保持一致）；
+  - 系统状态：`jetson_clocks` 锁频（`cpu0_min=cpu0_cur=1984000 kHz`）、`net.core.rmem_max=26214400`、`torch_spec=None`（零 PyTorch）。
+- **`orin_check.py --mode all --ddim_steps 4`（单线程环境变量）**：**`RC=0` PASS**（`[PREFLIGHT] Py3.8 AST: checked=13 ok=True`，独立部署包不含 `virtual_g1_sim_bridge.py`）：
+  - `tracker_p50_ms=2.326`、`tracker_p99_ms=2.539`（预算 `<6.0 ms`）
+  - `generator_p50_ms=34.18`、`generator_p99_ms=34.84`、`generator_max_ms=34.85`（预算 `<120.0 ms`）
+  - `astar_p50_ms=2.045`、`loop_compute_p50_ms=6.51`、`loop_compute_p99_ms=7.864`（预算 `<14.0 ms`）
+  - 3 个 ONNX 均报 `trt85_safe=True | forbidden=[]`（PC2 未装 `onnx` 包故 `opset=None`）。
+
+### 24.2 `R1.2` 复测：原生 68B `GLIO` 直连 UDP `28510`（彻底停用旧中继）
+
+- 停掉 PC2 原默认运行的 `orin_gemini335_http_server`（占 65% CPU 且抢占 USB 相机）及指向 `192.168.123.222` 的旧桥接进程；确认无 `glio_to_56b_relay.py` 运行。
+- 以 `AUTO_START_CAMERA=0 PC_IP=127.0.0.1 LIO_PORT=28510 ODOM_FRAME=imu ROS_DOMAIN_ID=42` 重启 `~/sugar_orin_bridge/scripts/sim2real/orin_sensor_bridge.sh`（原始点云 `{'valid': True, 'is_inverted': True, 'dominant_ground_z_m': 1.350000023841858}`）。
+- **3 s 只读静态探针**（直接调用新版 `FastLioUdpReceiver(host="127.0.0.1", port=28510, inverted_roll_pi=True)`）：`rx_count=30`、`elapsed=3.000 s`、`lio_hz=10.00 Hz`、`last_fmt='glio68'`、`inv_rx_pi=True`、`age_ms p50/p99/max=39.99/79.99/79.99 ms`，静置 `pos=(-0.0011, +0.0193, -0.0128) m`、`yaw_deg=-0.15°`。
+- **推车正负号复测**（`n=666`、`elapsed=66.60 s`、`lio_hz=10.00 Hz`、`fmts=['glio68']`、`age_ms p50/p99/max=0.00/0.00/0.00 ms`、`dZ∈[-0.015, +0.033] m`，因初始扶正吊绳先顺转约 `-60°`，按瞬时朝向机体系校验）：
+  - **前推**（`t=20.8~22.8 s`，峰值 `t=21.66 s`）：`dp_body=(+0.081, -0.015) m` → **`+X` 正确**；
+  - **左移**（`t=23.5~27.6 s`，双峰 `t=24.66 / 27.06 s`）：`dp_body=(+0.008, +0.106) m`、`(-0.030, +0.108) m` → **`+Y` 正确**；
+  - **原地逆时针左转**（`t=27.96~31.86 s`）：`dyaw` 由 `-75.7°` 单调增至 `+111.2°`（净增 **`+186.9°`**）→ **`+yaw` 正确**。
+  - 稳态 CPU（连续运行 ~8 分钟后）：`livox 9.0%`、`fastlio_mapping 7.7%`、`fastlio_udp_bridge 1.4%`。
+
+### 24.3 `R3-A` / `R3-B` 落地站立与独立子进程视觉复测（全绿 PASS）
+
+| 指标 | `R3-A` `195855`（无视觉，对照 `174908`） | `R3-B` `200334`（`orbbec` 子进程，对照 `175558`） |
+| :--- | :--- | :--- |
+| 步数 / 时长 / 状态序列 | `1265`（`25.28 s`），`PRE_HANGING(603)→GV(661)→DAMPING_HOLD(1)` | `3793`（`75.84 s`），`PRE_HANGING(1065)→GV(18)→SEARCH(2709)→DAMPING_HOLD(1)` |
+| 退出原因 / `Age` / `TX WD` / `temp_max` | `operator_o_key` / `0.00 ms` / `0/0` / `41.0 °C` | `operator_o_key` / `0.00 ms` / `0/0` / `41.0 °C` |
+| `Enter` 前 `L/R ankP` 下垂 / `W_pitch` | **`-5.5° / -5.1°` / `+1.5°`**（原 `-14.6°/-13.6° / -5.2°`） | **`-6.2° / -6.2°` / `+1.3°`**（原 `-16.7°/-14.7° / -6.5°`） |
+| `Enter` 前 `L/R knee` 下垂 | `+2.3° / +3.1°`（实测 `L/R ankP=-21.1°/-20.6°`） | `+3.9° / +2.7°`（实测 `L/R ankP=-22.0°/-21.9°`） |
+| `+0..2 s` `q_leg_std` / `ank_d2 p95` / `max\|qd\|` | **`1.41° / 0.063° / 0.68 rad/s`**（原 `7.48° / 0.369° / 3.12`） | **`1.80° / 0.086° / 1.07 rad/s`**（原 `11.70° / 0.368° / 3.10`） |
+| `+2..5 s` / `+5..10 s` / `+10..20 s` `q_leg_std` | **`0.00°` / `0.04°` / `0.09°`**（`ank_d2=0.001°`） | **`0.09°` / `0.06°` / `0.06°→0.01°`**（`ank_d2=0.001°`；`+20..30s 0.44°`） |
+| `pelvis_z_m`（min / p50 / max） | `0.7500 / 0.7549 / 0.7557 m` | `0.7446 / 0.7511 / 0.7600 m` |
+| FSM Compute `p50/p99/max`（目标段） | GV `5.14 / 5.99 / 6.24 ms`（ALL `5.05/5.94/6.24`） | SEARCH `5.74 / 7.16 / 7.97 ms`（ALL `5.59/7.08/7.97`） |
+| Loop Total `p50/p99/max`（目标段） | GV **`8.42 / 9.83 / 10.35 ms`**（**`0` 步 ≥20 ms**） | SEARCH **`9.98 / 12.65 / 14.18 ms`**（**`0` 步 ≥20 ms**；原 `19.60 ms / 12 步`） |
+| `vision_ms`（nz / p50 / p99 / max） | `0.00 / 0.00 / 0.00 ms` | `446/2709` **`38.85 / 45.36 / 55.87 ms`**（原 `68.12/97.71/122.36`） |
+| `Ankle Jitter` / `max qd` / `max err` | `0.008°` / `1.15 rad/s` / `0.531 rad` | `0.005°` / `1.10 rad/s` / `0.544 rad` |
+
+- `R3-B` 中 `obj_pos_b` 全程 `2709/2709` 非零（ALL `p50=[1.1063, 0.1683, -0.5286] m, std=[0.0184, 0.0166, 0.0080] m`；末 500 帧 `p50=[1.1051, 0.1618, -0.5277] m, std=[0.0092, 0.0074, 0.0082] m`），`SEARCH fusion_state={'VISION_TRACK': 2709}`，`known_obstacles=0`。
+- `R3-A` 测前确认 `CheckMode` 为 Debug（`name=''`）、`mode_machine=5, mode_pr=0`、`temp_max=40 °C`。
+
+### 24.4 `R4` 空场直行 `0.90 m` 搬箱两局实测与 8 列审计
+
+- **纸箱实测参数**：`0.34 × 0.30 × 0.28 m`，实重约 **`0.65 kg`**（无额外配重）。
+- **中间未起运会话说明**：`session_20261228-200637`（`731` 步）、`200705`（`646` 步）为测试准备中按 `o` 退出；`203003`（`961` 步）、`203132`（`3745` 步）、`203239`（`2281` 步）因 PC2 端 `livox` 驱动异常退出导致 `UDP 28510` 断流（`lio_age=9999 ms`），卡在 `GROUND_VERIFY` 无法进入 `SEARCH_AND_STAND`（期间 `c` 键标定更新 `gemini335_calib.yaml` 为 `[2.0512, 5.4479, 0.0]`、残差 **`0.0568° / 3.01 mm`**、`num_inliers=16921`）。重启 `orin_sensor_bridge.sh` 后恢复正常；`livox.log` 末尾无显式报错行。
+- **`R4 #2` 赛前只读验箱**（`LIVE_Q_IMU`，6/6 `top_rect`）：确认 `30 cm` 面朝向机器人，`pos_b=(+0.926, +0.083, -0.740) m`，`yaw=+3.7°~+5.4°`（`c2≈+4°`），`conf=0.86~0.90`，`pts=984~1014`，`col=1.00`。
+
+| 指标 | `R4 #1` `session_20261228-200955`（`90°` 横摆误测） | `R4 #2` `session_20261228-203911`（`0°` 正摆实测） |
+| :--- | :--- | :--- |
+| 步数 / 总时长 / 退出原因 | `6899`（`137.96 s`）/ `operator_o_key` | `3282`（`65.62 s`）/ `operator_o_key` |
+| 状态轨迹 | `PRE(531)→GV(3133)→SEARCH(3008)→CARRY(226, 4.52 s)→DAMP(1)` | `PRE(313)→GV(4)→SEARCH(2518)→CARRY(446, 8.92 s)→DAMP(1)` |
+| 全程 FSM / Loop `p50/p99/max` | `5.75/7.49/9.88` / `9.96/12.91/15.49 ms` | `5.81/7.52/8.50` / `10.11/12.83/13.86 ms` |
+| **CARRY 段 Loop `p50/p99/max`（≥20 ms）** | **`10.94 / 13.68 / 15.49 ms`（`0` 步）** | **`10.60 / 13.19 / 13.86 ms`（`0` 步）** |
+| **CARRY 段 `read/kin/fsm p99`** | `[1.51, 4.34, 8.59] ms` | `[1.49, 4.37, 7.99] ms` |
+| `Async Vision`（ALL `p50/p99`） | `34.77 / 70.64 ms` | `38.97 / 151.84 ms`（深蹲峰值 **`369.0 ms`**） |
+| `planner req / delivered` / `Age` / `TX WD` | `10 / 10` / `0.00/0.00 ms` / `0/0` | `21 / 19` / `0.00/0.00 ms` / `0/0` |
+| `pelvis_z_m`（CARRY min/p50/max） | `0.511 / 0.749 / 0.761 m` | `0.410 / 0.696 / 0.760 m` |
+| `palm_span_m`（CARRY min/p50/max） | `0.383 / 0.435 / 0.555 m` | `0.045 / 0.232 / 0.522 m`（合拢至空气拍手） |
+| `contact_intent` / `BLIND_FK_LOCK` / `lift_stand_complete` | max `0.013` / `0` / `NONE (rise=0)` | max `1.000`（`>0.5`: `90` 步）/ `0` / `NONE (rise=0)` |
+| `goal_dist_xy_m`（start / min / end） | `0.966 / 0.693 / 0.693 m` | `0.911 / 0.587 / 0.916 m` |
+| `Ankle Jitter` / `max qd` / `max err` / `temp_max` | `0.019°` / `3.28 rad/s` / `0.745 rad` / `42.0 °C` | `0.024°` / `3.52 rad/s` / `1.419 rad` / `44.0 °C` |
+| 现场现象 | `34 cm` 面朝机器人（实际 `90°` 横摆）且初距 `+1.21 m`；靠近后策略主动左转（`RhY cmd=+26°~+29°`，`nav_ang: -4.3°→-67.8°`）绕边，`t=4.18 s` 碰滑箱子 `+24.4 cm` 后怕摔按 `o` | `0°` 正摆直线走近至 `+0.46 m`（`nav_ang` 稳在 `-5°~+3°`）；深蹲合掌时**手位置太靠箱子近边缘而抓空**，防假举保护生效未进 `BLIND_FK_LOCK`，站回重看直至按 `o` |
+
+### 24.5 实机 `R4` 抓空根因剖析与待主开发机修复清单（纯代码修复，无需重训权重）
+
+- **`P0-4`（抓空直接元凶）：`FastLioUdpReceiver` 未扣除头部 Mid-360S 到 `torso_link` 的 `+0.41618 m` 杆臂**
+  - **代码位置**：`scripts/sim2real/deploy_g1_onboard.py:1879-1883` 的 `FastLioUdpReceiver.drain()` 中 `self.mapper.is_calibrated` 始终为 `False`，直接把头部雷达世界坐标当作 `torso_link` 坐标（`URDF_MID360_POS_TORSO = [0.00028, 0.00003, 0.41618] m`，定义于 `kinematics_np.py:338`）。MuJoCo Sim2Sim 直接发布 `torso_link` 真值，故仿真不可见。
+  - **实机 `203911` 铁证（箱子全程静止未动，误差与三角公式 `< 6 mm`）**：
+    - `t=2.88 s`（未深蹲）：`goal_dist_xy = 0.925 m`；
+    - `t=3.12 s`（`pz=0.527 m`, 前倾 `θ≈35°`）：`gd` 凭空骤降至 `0.707 m`（缩 `21.8 cm`，公式预测 `23.9 cm`）；
+    - `t=4.10 s`（`pz=0.452 m`, 前倾 `θ≈53°`）：`gd` 凭空骤降至 **`0.587 m`**（缩 **`33.8 cm`**，公式预测 `0.41618 × sin(53°) = 33.2 cm`）；
+    - `t=6.14~6.26 s`（空手站直，`θ→0°`）：`gd` 自行回弹至 **`0.916 m`**（与初始 `0.911 m` 仅差 `5 mm`）。
+  - **物理后果**：深蹲期间 `t=3.34~4.00 s` 世界系反投影将错位的头部雷达坐标当躯干坐标，把箱子“拉近”约 `15 cm`（喂入 `obj.x=+0.472 m`、`ez` 漂高至 `0.265 m`，真实箱心在 `+0.627 m`），导致双掌伸至 `palm_mid.x=+0.54 m` 处合拢，正好短了 `10~15 cm` 抓在箱子近边缘滑脱（`span` 缩至 `0.049 m`）。
+  - **修复方向**：在 `FastLioUdpReceiver.drain()`（或初始化世界系标定路径）中用 50 Hz 融合 `R_W_torso` 严格扣除雷达相对 `torso_link` 的杆臂偏移 `p_W_torso = p_W_mid - R_W_torso @ URDF_MID360_POS_TORSO`（并核查 `R_x(π)` 共轭后 `mid360_link` 偏移及 `LIVOX_MID360_EXT_T_IMU` 符号一致性；同时在 `deploy_g1_onboard.py` 为视觉时间戳配对 `T_W_torso_vision` 确认无混用）。
+- **`P1-5`：深蹲近景 `vision_ms` 从 `38 ms` 飙升至 `138~369 ms`**
+  - `203911` 中站立走近阶段子进程视觉为 `34~55 ms`，但 `t=2.88~4.56 s` 深蹲贴近目标时飙升至 `138.4 / 143.2 / 152.7 / 169.7 / 188.6 / 369.0 ms`（近景满屏有效深度点致点云处理耗时暴涨），直接放大了深蹲最关键 1 s 的视觉空窗与杆臂漂移。
+  - **修复方向**：优化 `DepthBoxEstimator` 近景降采样/ROI 裁剪/早退上限，将深蹲近景 `vision_ms` 压回 `< 50 ms`。
+- **`P1-6`：`GROUND_VERIFY` LIO 断流静默等待与 `livox` 无报错退出**
+  - `203003/203132/203239` 期间 `livox` 进程退出导致 `UDP 28510` 断流（`livox.log` 末尾无显式报错），但 `GROUND_VERIFY` 仅静默卡住不进入 `SEARCH_AND_STAND`，操作员易误判为“按 Enter 后看不见箱子”。建议增加节流告警日志明确打印 `[WAIT] LIO offline (age=9999ms)`。
+- **PC2 保留黑匣子路径**（供复现波形）：
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-195855/run.npz`（`R3-A` 无视觉）
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-200334/run.npz`（`R3-B` `orbbec` 子进程）
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-200955/run.npz`（`R4 #1` `90°` 横摆碰箱）
+  - `~/fusion-g1-runner/logs/sim2real/session_20261228-203911/run.npz`（`R4 #2` `0°` 正摆杆臂抓空）
+
+### 24.6 实机未执行 / 待复测项（`PENDING_REAL`）
+
+- `R1.3` 卷尺实测距离误差：`PENDING_REAL`
+- `R4`（修复 `P0-4` / `P1-5` 后空场 `0°` 直行 `0.90 m` 完整抱起搬箱至 `SAFE_STAND`）：`PENDING_REAL`
+- `R5`（`90°` 横向箱与斜向目标）：`PENDING_REAL`
+- `R6`（持箱 `p` 锁臂暂停续搬与换位重捕）：`PENDING_REAL`
+- `B1` ~ `B3`（Stage B 杂物避障）：`PENDING_REAL`
